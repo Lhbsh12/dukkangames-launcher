@@ -723,7 +723,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           </div>
         </div>
         <div class="wiz-banner" style="padding:6px 10px;font-size:11.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="vc-badge vc-badge-accent" style="font-size:10px;">${isAr ? formatBidiTokens('الجديد في v3.0.1') : "What's New in v3.0.1"}</span>
+          <span class="vc-badge vc-badge-accent" style="font-size:10px;">${isAr ? formatBidiTokens('الجديد في v3.0.2') : "What's New in v3.0.2"}</span>
           <span>${isAr ? 'ملفات الحفظ والأزرار محفوظة 100% — تجميع المظللات إلزامي عند أول تشغيل.' : 'Saves & keybinds stay 100% safe — shader compilation runs automatically on first launch.'}</span>
         </div>
         ${
@@ -837,7 +837,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           <div style="display:flex;align-items:center;gap:9px;" data-tauri-drag-region>
             <img src="${logoUrl}" alt="" style="width:20px;height:20px;border-radius:5px;" aria-hidden="true" />
             <strong style="font-size:13px;" data-tauri-drag-region>${isAr ? 'معالج إعداد دكّان الألعاب' : 'DukkanGames First-Time Setup'}</strong>
-            <span class="vc-badge vc-badge-muted">${bdi('v3.0.1')}</span>
+            <span class="vc-badge vc-badge-muted">${bdi('v3.0.2')}</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             ${existingGameDetected && activationValid ? `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizSkipBtn" ${busy || prepBusy ? 'disabled' : ''}>${isAr ? 'تخطي للمشغّل' : 'Skip to Launcher'}</button>` : ''}

@@ -703,6 +703,15 @@ fn builtin_menu_set_enabled_inner(
             );
         }
     }
+    let stale_root = mods_dir.join(spec.asi_name);
+    if stale_root != live_path && stale_root.is_file() {
+        if let Err(err) = std::fs::remove_file(&stale_root) {
+            eprintln!(
+                "Failed to remove stale root {}: {err}",
+                stale_root.display()
+            );
+        }
+    }
 
     // 4. Restore stashed companions and seed missing preset companions (never overwriting user configs).
     let mut restored_companions: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -834,12 +843,72 @@ pub fn builtin_menu_set_enabled(
     })())
 }
 
+/// Relocates legacy root built-in menu `.asi` files (and `MangoMenu/` folder assets)
+/// into `mods/plugins/` when `all-off.txt` is inactive and `vise.ini` sets
+/// `plugins_dir = plugins`.
+fn relocate_builtin_root_plugins(mods_dir: &Path) -> io::Result<Vec<String>> {
+    if larp_modman::is_all_off(mods_dir) {
+        return Ok(Vec::new());
+    }
+    let vise_uses_plugins = std::fs::read_to_string(mods_dir.join("vise.ini"))
+        .map(|raw| {
+            raw.lines().any(|line| {
+                let trimmed = line.trim();
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    k.trim().eq_ignore_ascii_case("plugins_dir")
+                        && v.trim().trim_matches('"').eq_ignore_ascii_case("plugins")
+                } else {
+                    false
+                }
+            })
+        })
+        .unwrap_or(false);
+    if !vise_uses_plugins {
+        return Ok(Vec::new());
+    }
+    let plugins_dir = mods_dir.join("plugins");
+    let mut actions = Vec::new();
+    for spec in BUILTIN_MENUS {
+        if spec.id != "vise-menu" && spec.id != "mango-menu" {
+            continue;
+        }
+        let root_asi = mods_dir.join(spec.asi_name);
+        let plugin_asi = plugins_dir.join(spec.asi_name);
+        if root_asi.is_file() {
+            if !plugin_asi.is_file() {
+                move_file_replace(&root_asi, &plugin_asi)?;
+                actions.push(format!(
+                    "relocated {} -> {}",
+                    root_asi.display(),
+                    plugin_asi.display()
+                ));
+            } else {
+                std::fs::remove_file(&root_asi)?;
+                actions.push(format!("removed stale {}", root_asi.display()));
+            }
+        }
+        if spec.id == "mango-menu" {
+            let root_mango = mods_dir.join("MangoMenu");
+            let plugin_mango = plugins_dir.join("MangoMenu");
+            if root_mango.is_dir() {
+                copy_dir_missing_files(&root_mango, &plugin_mango)?;
+                actions.push(format!(
+                    "migrated assets {} -> {}",
+                    root_mango.display(),
+                    plugin_mango.display()
+                ));
+            }
+        }
+    }
+    Ok(actions)
+}
+
 /// Startup upgrade migration for bundled built-in mod menus.
 ///
 /// - Deletes stale `mods/removed/MangoMenu.asi` and `mods/removed/vise-menu.asi`.
 /// - Upgrades existing copies in `mods/`, `mods/plugins/`, or `mods/disabled/`
 ///   in place when their SHA-256 differs from `manifest.json`, respecting `all_off`.
-/// - Relocates an active root `mods/vise-menu.asi` into `mods/plugins/vise-menu.asi`
+/// - Relocates active root `mods/vise-menu.asi` and `mods/MangoMenu.asi` into `mods/plugins/`
 ///   when `vise.ini` configures `plugins_dir = plugins` (unless `all_off`).
 /// - Preserves user config files untouched.
 pub fn migrate_legacy_builtin_menus(
@@ -865,22 +934,7 @@ pub fn migrate_legacy_builtin_menus(
         }
     }
 
-    // 2. Check whether vise.ini uses plugins_dir = plugins.
-    let vise_uses_plugins = std::fs::read_to_string(mods_dir.join("vise.ini"))
-        .map(|raw| {
-            raw.lines().any(|line| {
-                let trimmed = line.trim();
-                if let Some((k, v)) = trimmed.split_once('=') {
-                    k.trim().eq_ignore_ascii_case("plugins_dir")
-                        && v.trim().trim_matches('"').eq_ignore_ascii_case("plugins")
-                } else {
-                    false
-                }
-            })
-        })
-        .unwrap_or(false);
-
-    // 3. Upgrade existing copies in place and optionally relocate vise-menu.asi.
+    // 2. Upgrade existing copies in place.
     for spec in BUILTIN_MENUS {
         let Some(expected_sha) = manifest
             .files
@@ -906,45 +960,13 @@ pub fn migrate_legacy_builtin_menus(
                 actions.push(format!("upgraded {}", candidate.display()));
             }
         }
-        if !all_off && vise_uses_plugins && (spec.id == "vise-menu" || spec.id == "mango-menu") {
-            let root_asi = mods_dir.join(spec.asi_name);
-            let plugin_asi = plugins_dir.join(spec.asi_name);
-            if root_asi.is_file() {
-                if !plugin_asi.is_file() {
-                    move_file_replace(&root_asi, &plugin_asi).map_err(|e| {
-                        format!(
-                            "Failed to relocate {} to {}: {e}",
-                            root_asi.display(),
-                            plugin_asi.display()
-                        )
-                    })?;
-                    actions.push(format!("relocated {} -> {}", root_asi.display(), plugin_asi.display()));
-                } else {
-                    std::fs::remove_file(&root_asi).map_err(|e| {
-                        format!("Failed to remove stale {}: {e}", root_asi.display())
-                    })?;
-                    actions.push(format!("removed stale {}", root_asi.display()));
-                }
-            }
-            if spec.id == "mango-menu" {
-                let root_mango = mods_dir.join("MangoMenu");
-                let plugin_mango = plugins_dir.join("MangoMenu");
-                if root_mango.is_dir() {
-                    copy_dir_missing_files(&root_mango, &plugin_mango).map_err(|e| {
-                        format!(
-                            "Failed to copy {} to {}: {e}",
-                            root_mango.display(),
-                            plugin_mango.display()
-                        )
-                    })?;
-                    actions.push(format!(
-                        "migrated assets {} -> {}",
-                        root_mango.display(),
-                        plugin_mango.display()
-                    ));
-                }
-            }
-        }
+    }
+
+    // 3. Relocate legacy root built-in menu `.asi` files into `plugins/` unless Clean Mode is active.
+    if !all_off {
+        let relocated = relocate_builtin_root_plugins(mods_dir)
+            .map_err(|e| format!("Failed to relocate legacy built-in menus: {e}"))?;
+        actions.extend(relocated);
     }
 
     Ok(actions)
@@ -1480,6 +1502,10 @@ fn mods_set_all_off_inner_with_presets(
             }
         }
         reconcile_best_effort_with_presets(&dir, Some(&presets));
+        if !off {
+            relocate_builtin_root_plugins(&dir)
+                .context("Relocating legacy built-in menus into plugins")?;
+        }
         snapshot(dir)
     })())
 }
@@ -1570,6 +1596,8 @@ fn mods_enable_inner(config: Config, name: String) -> Reply<ModList> {
             );
         }
         reconcile_best_effort(&config, &dir);
+        relocate_builtin_root_plugins(&dir)
+            .context("Relocating legacy built-in menus into plugins")?;
         snapshot(dir)
     })())
 }
@@ -1677,6 +1705,8 @@ fn mods_enable_many_inner(config: Config, names: Vec<String>) -> Reply<ModList> 
             }
         }
         reconcile_best_effort(&config, &dir);
+        relocate_builtin_root_plugins(&dir)
+            .context("Relocating legacy built-in menus into plugins")?;
         snapshot(dir)
     })())
 }
@@ -3776,6 +3806,152 @@ mod tests {
         assert_eq!(
             fs::read_to_string(mods_dir.join("plugins/MangoMenu/settings.ini")).unwrap(),
             "keep=1\n"
+        );
+    }
+
+    #[test]
+    fn mods_set_all_off_false_relocates_legacy_root_mango_menu_into_plugins() {
+        use sha2::{Digest, Sha256};
+
+        let sha_hex = |data: &[u8]| -> String {
+            let digest = Sha256::digest(data);
+            digest.iter().map(|b| format!("{b:02x}")).collect()
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let port_dir = root.path().join("port");
+        let mods_dir = port_dir.join("mods-vault");
+        let presets = root.path().join("presets").join("standard-mods");
+        let mango_bytes = b"mango-v3";
+        let vise_bytes = b"vise-v3";
+        let hook_bytes = b"hook-v3";
+        let core_bytes = b"core-v3";
+        let luau_bytes = b"luau-v3";
+        let xinput_bytes = b"xinput-v3";
+
+        fs::create_dir_all(presets.join("builtin-menus/mango-menu")).unwrap();
+        fs::create_dir_all(presets.join("builtin-menus/vise-menu")).unwrap();
+        fs::create_dir_all(presets.join("companions/vise-host/plugins")).unwrap();
+        fs::write(presets.join("builtin-menus/mango-menu/MangoMenu.asi"), mango_bytes).unwrap();
+        fs::write(presets.join("builtin-menus/vise-menu/vise-menu.asi"), vise_bytes).unwrap();
+        fs::write(presets.join("companions/vise-host/ViceHook.dll"), hook_bytes).unwrap();
+        fs::write(presets.join("companions/vise-host/vise_core.dll"), core_bytes).unwrap();
+        fs::write(presets.join("companions/vise-host/plugins/vise-luau.asi"), luau_bytes).unwrap();
+        fs::write(presets.join("companions/vise-host/vise.ini"), b"[vise]\nplugins_dir = plugins\n").unwrap();
+        fs::write(presets.join("xinput1_4.dll"), xinput_bytes).unwrap();
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "files": {
+                "builtin-menus/mango-menu/MangoMenu.asi": { "sha256": sha_hex(mango_bytes), "sizeBytes": mango_bytes.len() },
+                "builtin-menus/vise-menu/vise-menu.asi": { "sha256": sha_hex(vise_bytes), "sizeBytes": vise_bytes.len() },
+                "companions/vise-host/ViceHook.dll": { "sha256": sha_hex(hook_bytes), "sizeBytes": hook_bytes.len() },
+                "companions/vise-host/vise_core.dll": { "sha256": sha_hex(core_bytes), "sizeBytes": core_bytes.len() },
+                "companions/vise-host/plugins/vise-luau.asi": { "sha256": sha_hex(luau_bytes), "sizeBytes": luau_bytes.len() },
+                "xinput1_4.dll": { "sha256": sha_hex(xinput_bytes), "sizeBytes": xinput_bytes.len() },
+            }
+        });
+        fs::write(
+            presets.join("builtin-menus/manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        fs::create_dir_all(mods_dir.join("MangoMenu")).unwrap();
+        fs::write(mods_dir.join("all-off.txt"), b"1\n").unwrap();
+        fs::write(mods_dir.join("MangoMenu.asi"), mango_bytes).unwrap();
+        fs::write(mods_dir.join("MangoMenu/settings.ini"), b"theme=vice\n").unwrap();
+        fs::write(mods_dir.join("vise.ini"), b"[vise]\nplugins_dir = plugins\n").unwrap();
+
+        // Boot migration while Clean Mode is active must keep root MangoMenu.asi untouched.
+        migrate_legacy_builtin_menus(&mods_dir, &presets, true).unwrap();
+        assert!(mods_dir.join("MangoMenu.asi").is_file());
+        assert!(!mods_dir.join("plugins/MangoMenu.asi").exists());
+
+        // Disabling Clean Mode in-app must restore ViceHook and relocate root MangoMenu.asi -> plugins/.
+        let mut config = Config::default();
+        config.paths.mods_dir = mods_dir.clone();
+        config.paths.larp_exe = port_dir.join("DukkanGamesEngine.exe");
+        let list = mods_set_all_off_inner_with_presets(config, presets, false).unwrap();
+        assert!(!list.all_off);
+        assert!(!mods_dir.join("all-off.txt").exists());
+        assert!(mods_dir.join("ViceHook.dll").is_file());
+        assert!(mods_dir.join("vise.ini").is_file());
+        assert!(!mods_dir.join("MangoMenu.asi").exists());
+        assert_eq!(fs::read(mods_dir.join("plugins/MangoMenu.asi")).unwrap(), mango_bytes);
+        assert_eq!(
+            fs::read_to_string(mods_dir.join("plugins/MangoMenu/settings.ini")).unwrap(),
+            "theme=vice\n"
+        );
+        let root_asi_count = fs::read_dir(&mods_dir)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| {
+                e.path().is_file()
+                    && e.path()
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("asi"))
+            })
+            .count();
+        assert_eq!(root_asi_count, 0);
+    }
+
+    #[test]
+    fn mods_set_all_off_false_resolves_dual_root_conflict_and_relocates_survivor() {
+        use sha2::{Digest, Sha256};
+
+        let sha_hex = |data: &[u8]| -> String {
+            let digest = Sha256::digest(data);
+            digest.iter().map(|b| format!("{b:02x}")).collect()
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let port_dir = root.path().join("port");
+        let mods_dir = port_dir.join("mods-vault");
+        let presets = root.path().join("presets").join("standard-mods");
+        let mango_bytes = b"mango-v3";
+        let vise_bytes = b"vise-v3";
+
+        fs::create_dir_all(presets.join("builtin-menus/mango-menu")).unwrap();
+        fs::create_dir_all(presets.join("builtin-menus/vise-menu")).unwrap();
+        fs::create_dir_all(presets.join("companions/vise-host")).unwrap();
+        fs::write(presets.join("builtin-menus/mango-menu/MangoMenu.asi"), mango_bytes).unwrap();
+        fs::write(presets.join("builtin-menus/vise-menu/vise-menu.asi"), vise_bytes).unwrap();
+        fs::write(presets.join("companions/vise-host/ViceHook.dll"), b"hook").unwrap();
+        fs::write(presets.join("companions/vise-host/vise.ini"), b"[vise]\nplugins_dir = plugins\n").unwrap();
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "files": {
+                "builtin-menus/mango-menu/MangoMenu.asi": { "sha256": sha_hex(mango_bytes), "sizeBytes": mango_bytes.len() },
+                "builtin-menus/vise-menu/vise-menu.asi": { "sha256": sha_hex(vise_bytes), "sizeBytes": vise_bytes.len() },
+            }
+        });
+        fs::write(
+            presets.join("builtin-menus/manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("all-off.txt"), b"1\n").unwrap();
+        fs::write(mods_dir.join("MangoMenu.asi"), mango_bytes).unwrap();
+        fs::write(mods_dir.join("vise-menu.asi"), vise_bytes).unwrap();
+        fs::write(mods_dir.join("vise.ini"), b"[vise]\nplugins_dir = plugins\n").unwrap();
+
+        let mut config = Config::default();
+        config.paths.mods_dir = mods_dir.clone();
+        config.paths.larp_exe = port_dir.join("DukkanGamesEngine.exe");
+        let list = mods_set_all_off_inner_with_presets(config, presets, false).unwrap();
+        assert!(!list.all_off);
+        assert!(!mods_dir.join("MangoMenu.asi").exists());
+        assert!(!mods_dir.join("vise-menu.asi").exists());
+        let mango_in_plugins = mods_dir.join("plugins/MangoMenu.asi").is_file();
+        let vise_in_plugins = mods_dir.join("plugins/vise-menu.asi").is_file();
+        let mango_disabled = mods_dir.join("disabled/MangoMenu.asi").is_file();
+        let vise_disabled = mods_dir.join("disabled/vise-menu.asi").is_file();
+        assert!(
+            (mango_in_plugins && !vise_in_plugins && vise_disabled)
+                || (vise_in_plugins && !mango_in_plugins && mango_disabled),
+            "expected exactly one survivor in plugins/ and the peer in disabled/"
         );
     }
 

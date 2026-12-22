@@ -308,7 +308,7 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysVerifyGame" ${busy ? 'disabled' : ''}>${isAr ? 'فحص وإصلاح اللعبة' : 'Verify & Repair Game'}</button>
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCheckEngine" ${busy ? 'disabled' : ''}>${isAr ? 'فحص تحديث المحرك' : 'Check Engine Update'}</button>
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenWizard">${isAr ? 'إعادة فتح المعالج' : 'Re-open Setup Wizard'}</button>
-              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysWhatsNew">${isAr ? `ما الجديد في ${bdi('v3.0.1')}` : "What's New in v3.0.1"}</button>
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysWhatsNew">${isAr ? `ما الجديد في ${bdi('v3.0.2')}` : "What's New in v3.0.2"}</button>
             </div>
             <div class="vc-row" style="gap:6px;flex-wrap:wrap;">
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysBuildDiag">${isAr ? 'تقرير مساعدة' : 'Create Help Report'}</button>

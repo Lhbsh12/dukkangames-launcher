@@ -615,12 +615,13 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
           >
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <h2 id="playWhatsNewTitle" style="margin:0;font-size:1.15rem;font-weight:800;">
-                ${isAr ? `ما الجديد في ${bdi('v3.0.1')}` : "What's New in v3.0.1"}
+                ${isAr ? `ما الجديد في ${bdi('v3.0.2')}` : "What's New in v3.0.2"}
               </h2>
-              <span class="vc-badge vc-badge-accent">${bdi('v3.0.1')}</span>
+              <span class="vc-badge vc-badge-accent">${bdi('v3.0.2')}</span>
             </div>
             <ul style="margin:0;padding-inline-start:18px;display:flex;flex-direction:column;gap:6px;font-size:0.86rem;line-height:1.45;color:var(--fg-muted,#dbe4f3);">
-              <li>${isAr ? `قائمتا ${bdi('MangoMenu')} و ${bdi('VISE Menu')} مدمجتان للعمل دون إنترنت (بصفر تأثير عند الإيقاف).` : 'Offline built-in MangoMenu + VISE Menu (zero overhead when off).'}</li>
+              <li>${isAr ? `محرك ${bdi('v1.0.1')} النظيف مع حماية من التقطيع وتوزيع إضاءة رباعي تلقائي على معالجات ${bdi('12+')} مساراً.` : 'Clean Engine v1.0.1 with stutter guard and automatic 4-way lighting split on 12+ thread CPUs.'}</li>
+              <li>${isAr ? `قائمتا ${bdi('MangoMenu')} و ${bdi('VISE Menu')} مدمجتان للعمل دون إنترنت (بصفر تأثير عند الإيقاف) مع إصلاح الترحيل التلقائي.` : 'Offline built-in MangoMenu + VISE Menu (zero overhead when off) with automatic relocation fix.'}</li>
               <li>${isAr ? `تطابق أداء كامل مع المحرك الأصلي ${bdi('LMB v0.8.1')} عند تفعيل وضع الأداء النظيف.` : 'Exact stock LMB v0.8.1 performance parity in Clean Mode.'}</li>
               <li>${isAr ? `إعداد منخفض جداً لبطاقات ${bdi('6 GB')} (${bdi('Ultra Low-Spec')}) لإطارات أكثر ثباتاً.` : 'Tuned 6 GB Ultra Low-Spec preset for tighter VRAM cards.'}</li>
               <li>${esc(isAr ? 'تعريب مدمج وآمن ومعزول (ترجمة فقط أو تعريب كامل) مع اختيار الخط.' : 'Safe isolated built-in Arabic (Subtitles / Full) with font selection.')}</li>

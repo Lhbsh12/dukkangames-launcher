@@ -3,7 +3,7 @@ export const overhaulEn = {
     brand: {
       title: 'DukkanGames',
       subtitle: 'Vice City Edition',
-      version: 'v3.0.1',
+      version: 'v3.0.2',
     },
     nav: {
       play: 'Play',

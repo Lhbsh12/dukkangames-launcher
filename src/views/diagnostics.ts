@@ -34,7 +34,7 @@ export function mountDiagnosticsView(container: HTMLElement, ctx?: { config?: Co
       <section class="card" dir="${isAr ? 'rtl' : 'ltr'}">
         <div class="card-head">
           <h2 class="card-title">${isAr ? 'التشخيص وتحديث المحرك' : 'Diagnostics & Engine Health'}</h2>
-          <span class="status-pill is-ok">${bdi('v3.0.1')}</span>
+          <span class="status-pill is-ok">${bdi('v3.0.2')}</span>
         </div>
         <p class="card-desc">${
           isAr

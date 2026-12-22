@@ -768,6 +768,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_VIGNETTE",
     "LARP_PANEL_SCALE",
     "LARP_NO_ADVISOR",
+    "LARP_DEFER_LISTS",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -838,6 +839,10 @@ fn resolve_effective_pipeline_for_play(
 
 fn should_allow_mimalloc_large_pages(ram_mib: u64) -> bool {
     ram_mib > 16_384
+}
+
+fn should_default_subrender_workers_8(logical_cores: usize) -> bool {
+    logical_cores >= 12
 }
 
 fn should_force_mfg_off_for_hw(
@@ -932,7 +937,11 @@ fn prepare_play_command(
     let data_dir = config::data_dir(&paths.data_dir)?;
     child
         .env("LARP_CACHE_DIR", &resolved_cache)
-        .env("LARP_DATA_DIR", &data_dir);
+        .env("LARP_DATA_DIR", &data_dir)
+        .env("LARP_DEFER_LISTS", "0");
+    if should_default_subrender_workers_8(hw.logical_cores) {
+        child.env("LARP_SUBRENDER_WORKERS", "8");
+    }
 
     if should_allow_mimalloc_large_pages(crate::lmb_settings::total_ram_mib()) {
         child.env("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1");
@@ -1421,8 +1430,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     // LARP_RT_SPARE_SLABS, LARP_RT_OWN_COMPACTION, LARP_RT_WHOLE, LARP_RT_GI_ULTRA,
     // LARP_RT_SUN_ABOVE_LOW, and LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL
     // (rtultra.rs / rt.rs / perf_flags.rs).
-    child.env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
     if kind == Kind::Play {
+        child.env("LARP_DEFER_LISTS", "0");
         apply_unmanaged_user_launch_env(&mut child, config);
     }
     if launch.subrender_workers == 0 {
@@ -3596,6 +3605,39 @@ mod tests {
         assert_eq!(envs.get("LARP_DUALSENSE").map(String::as_str), Some("native"));
         assert_eq!(envs.get("LARP_DS_SDL").map(String::as_str), Some("0"));
         assert_eq!(envs.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("0"));
+        assert_eq!(envs.get("LARP_DEFER_LISTS").map(String::as_str), Some("0"));
+        assert!(is_managed_larp_env("LARP_DEFER_LISTS"));
+        assert_eq!(envs.get("LARP_SUBRENDER_WORKERS").map(String::as_str), Some("8"));
+        assert!(!envs.contains_key("LARP_ULTRAWIDE"), "dead LARP_ULTRAWIDE must not be emitted");
+
+        let hw_8_core = crate::hardware::Hardware {
+            gpu: hw_3070.gpu.clone(),
+            arch: hw_3070.arch.clone(),
+            vendor_id: hw_3070.vendor_id,
+            vram_bytes: hw_3070.vram_bytes,
+            vram_budget_bytes: hw_3070.vram_budget_bytes,
+            vram_current_usage_bytes: hw_3070.vram_current_usage_bytes,
+            logical_cores: 8,
+            cpu: hw_3070.cpu.clone(),
+            os: hw_3070.os.clone(),
+            driver: hw_3070.driver.clone(),
+            monitor_max_width: hw_3070.monitor_max_width,
+            monitor_max_height: hw_3070.monitor_max_height,
+        };
+        let (cmd_8_core, _) = prepare_play_command(
+            &config,
+            &root,
+            &base,
+            &hw_8_core,
+            &doc,
+            &crate::mods::ModLaunchPlan::Vanilla,
+        )
+        .unwrap();
+        let envs_8: std::collections::HashMap<_, _> = cmd_8_core
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert!(!envs_8.contains_key("LARP_SUBRENDER_WORKERS"), "8-thread CPU must keep engine default subrender workers");
         for cleared in [
             "LARP_BINDINGS_INI",
             "LARP_DS_PS5_FEEL",
