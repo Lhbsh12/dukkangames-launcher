@@ -1187,7 +1187,11 @@ mod tests {
 
     #[test]
     fn rtx_20_and_30_need_the_external_unlocker_even_at_2x() {
-        let config = LmbDoc::parse("[graphics]\nfg_backend = 'auto'\nfg_multiplier = '2x'\n");
+        let default_cfg = LmbDoc::parse("[graphics]\nfg_backend = 'auto'\nfg_multiplier = '2x'\n");
+        let default_intent = PipelineIntent::from_lmb(&default_cfg);
+        let config = LmbDoc::parse(
+            "[graphics]\nfg_backend = 'auto'\nfg_multiplier = '2x'\nmfg_unlocker = 'auto'\n",
+        );
         let mut intent = PipelineIntent::from_lmb(&config);
         let mut facts = RawSystemFacts {
             gpu_vendor: GpuVendor::Nvidia,
@@ -1200,7 +1204,14 @@ mod tests {
         };
         for arch in [NvidiaArch::Ampere30, NvidiaArch::Turing20] {
             facts.nvidia_arch = arch;
-            let effective = resolve_pipeline(&intent, &caps_from_facts(&facts));
+            let caps = caps_from_facts(&facts);
+            // v3.0.1 safety: default mfg_unlocker="off" prevents auto-enabling external MFG on RTX 20/30.
+            let default_effective = resolve_pipeline(&default_intent, &caps);
+            assert_ne!(default_effective.fg_backend, FgBackend::DlssStreamline);
+            assert_eq!(default_effective.mfg_unlocker.effective, "off");
+
+            // Explicit opt-in enables Streamline + external unlocker at 2x when the DLL is present.
+            let effective = resolve_pipeline(&intent, &caps);
             assert_eq!(effective.fg_backend, FgBackend::DlssStreamline);
             assert_eq!(effective.fg_multiplier, FgMultiplier::X2);
             assert_eq!(effective.mfg_unlocker.effective, "on");

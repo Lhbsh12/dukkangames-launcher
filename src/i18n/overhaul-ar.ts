@@ -3,7 +3,7 @@ export const overhaulAr = {
     brand: {
       title: 'دكّان الألعاب',
       subtitle: 'إصدار فايس سيتي',
-      version: 'v3.0.0',
+      version: 'v3.0.1',
     },
     nav: {
       play: 'العب',

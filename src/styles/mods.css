@@ -436,20 +436,49 @@
 .mods-builtin-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
 }
 
 .mods-builtin-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
-  padding: 11px 13px;
+  padding: 15px 16px;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--surface-glass, var(--surface));
   backdrop-filter: blur(8px);
   transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.mods-builtin-card.is-paused {
+  border-color: var(--warn-border);
+}
+
+.mods-paused-note {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--warn);
+}
+
+.mods-note-strip {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+
+.mods-note-strip .callout-icon {
+  color: var(--accent);
+  margin-top: 2px;
 }
 
 .mods-builtin-card:hover {
@@ -481,6 +510,7 @@
 }
 
 .mods-hotkey-badge bdi {
+  display: inline-block;
   direction: ltr;
   unicode-bidi: isolate;
 }

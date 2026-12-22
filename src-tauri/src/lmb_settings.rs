@@ -44,7 +44,9 @@ const ULTRA_LOW_6GB_KEYS: &[(&str, &str, &str)] = &[
     ("graphics", "view_distance", "0.75"),
     ("graphics", "low_memory", "on"),
     ("graphics", "vram_limit", "80"),
+    ("raw_block", "small_cull_threshold", "2"),
 ];
+const LOW_RAM_LIMIT_MIB: u64 = 16_384;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -351,9 +353,26 @@ pub fn total_ram_mib() -> u64 {
 }
 
 fn default_fg_backend_for_hw(hw: &Hardware) -> &'static str {
-    match hw.arch.to_ascii_lowercase().as_str() {
+    let arch_lower = hw.arch.to_ascii_lowercase();
+    match arch_lower.as_str() {
         "turing" | "ampere" => "xess",
-        _ => "auto", // ada/blackwell resolve to dlss_streamline/dlss_ngx via pipeline.rs
+        "ada" | "blackwell" => "auto", // resolves to dlss_streamline/dlss_ngx via pipeline.rs
+        _ => {
+            let gpu_lower = hw.gpu.as_deref().unwrap_or("").to_ascii_lowercase();
+            if hw.vendor_id == Some(0x1002)
+                || gpu_lower.contains("radeon")
+                || gpu_lower.contains("amd")
+            {
+                "fsr"
+            } else if hw.vendor_id == Some(0x8086)
+                || gpu_lower.contains("intel")
+                || gpu_lower.contains("arc")
+            {
+                "xess"
+            } else {
+                "auto"
+            }
+        }
     }
 }
 
@@ -442,8 +461,33 @@ fn scalar_matches_def(kind: Kind, actual: &str, expected: &str, default_val: &st
 }
 
 fn matches_ultra_low_6gb(doc: &LmbDoc, hw: &Hardware) -> bool {
-    if doc.section("raw_block").next().is_some() {
+    let expected_raw: Vec<(&str, &str)> = ULTRA_LOW_6GB_KEYS
+        .iter()
+        .filter(|(s, _, _)| *s == "raw_block")
+        .map(|(_, k, v)| (*k, *v))
+        .collect();
+    let actual_raw: Vec<(&str, &LmbValue)> = doc.section("raw_block").collect();
+    if actual_raw.len() != expected_raw.len() {
         return false;
+    }
+    for (key, expected) in &expected_raw {
+        let Some(actual) = doc.get("raw_block", key).and_then(LmbValue::scalar_text) else {
+            return false;
+        };
+        let Some(def) = RAW_BLOCK_REGISTRY.iter().find(|r| r.key == *key) else {
+            return false;
+        };
+        let matches = match def.kind {
+            BlockKind::Bool => parse_tolerant_bool(&actual) == parse_tolerant_bool(expected),
+            BlockKind::F32 => match (actual.trim().parse::<f64>(), expected.parse::<f64>()) {
+                (Ok(a), Ok(b)) => (a - b).abs() < 1e-6,
+                _ => actual.trim().eq_ignore_ascii_case(expected),
+            },
+            _ => actual.trim().eq_ignore_ascii_case(expected),
+        };
+        if !matches {
+            return false;
+        }
     }
     let fg_backend = default_fg_backend_for_hw(hw);
     let expected_override = |section: &str, key: &str| -> Option<&'static str> {
@@ -470,7 +514,36 @@ fn matches_ultra_low_6gb(doc: &LmbDoc, hw: &Hardware) -> bool {
         })
 }
 
+fn normalize_low_spec_8gb_for_ram(doc: &LmbDoc, ram_mib: u64) -> Option<LmbDoc> {
+    if ram_mib <= LOW_RAM_LIMIT_MIB {
+        return None;
+    }
+    let low_mem = doc
+        .get("graphics", "low_memory")
+        .and_then(LmbValue::scalar_text)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
+    let stream_budget = doc
+        .get("graphics", "stream_budget")
+        .and_then(LmbValue::scalar_text)
+        .is_some_and(|v| v.trim() == "0");
+    if !(low_mem && stream_budget) {
+        return None;
+    }
+    let mut normalized = doc.clone();
+    normalized.set("graphics", "low_memory", "on");
+    normalized.set("graphics", "stream_budget", LmbValue::Int(3600));
+    Some(normalized)
+}
+
 fn detect_active_preset_with_overlay(doc: &LmbDoc, hw: &Hardware) -> &'static str {
+    detect_active_preset_with_overlay_for_ram(doc, hw, total_ram_mib())
+}
+
+fn detect_active_preset_with_overlay_for_ram(
+    doc: &LmbDoc,
+    hw: &Hardware,
+    ram_mib: u64,
+) -> &'static str {
     if matches_ultra_low_6gb(doc, hw) {
         return ULTRA_LOW_6GB_ID;
     }
@@ -478,15 +551,20 @@ fn detect_active_preset_with_overlay(doc: &LmbDoc, hw: &Hardware) -> &'static st
     if direct != "Custom" {
         return direct;
     }
-    if default_fg_backend_for_hw(hw) == "xess"
-        && doc
+    let hw_fg = default_fg_backend_for_hw(hw);
+    let mut candidate_doc = doc.clone();
+    let mut changed = false;
+    if matches!(hw_fg, "xess" | "fsr")
+        && candidate_doc
             .get("graphics", "fg_backend")
             .and_then(LmbValue::scalar_text)
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("xess"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(hw_fg))
     {
-        let mut normalized = doc.clone();
-        normalized.set("graphics", "fg_backend", "auto");
-        let candidate = detect_active_preset(&normalized, BUILTIN_PRESETS.as_slice());
+        candidate_doc.set("graphics", "fg_backend", "auto");
+        changed = true;
+    }
+    if changed {
+        let candidate = detect_active_preset(&candidate_doc, BUILTIN_PRESETS.as_slice());
         if let Some(preset) = find_builtin_preset(candidate) {
             let preset_fg_mult = preset
                 .settings
@@ -498,10 +576,29 @@ fn detect_active_preset_with_overlay(doc: &LmbDoc, hw: &Hardware) -> &'static st
             }
         }
     }
+    if let Some(normalized_low) = normalize_low_spec_8gb_for_ram(&candidate_doc, ram_mib)
+        && detect_active_preset(&normalized_low, BUILTIN_PRESETS.as_slice()) == "low_spec_8gb"
+    {
+        return "low_spec_8gb";
+    }
+    if let Some(normalized_low) = normalize_low_spec_8gb_for_ram(doc, ram_mib)
+        && detect_active_preset(&normalized_low, BUILTIN_PRESETS.as_slice()) == "low_spec_8gb"
+    {
+        return "low_spec_8gb";
+    }
     "custom"
 }
 
 fn apply_preset_to_doc(doc: &mut LmbDoc, preset_id: &str, hw: &Hardware) -> Result<()> {
+    apply_preset_to_doc_for_ram(doc, preset_id, hw, total_ram_mib())
+}
+
+fn apply_preset_to_doc_for_ram(
+    doc: &mut LmbDoc,
+    preset_id: &str,
+    hw: &Hardware,
+    ram_mib: u64,
+) -> Result<()> {
     if preset_id == ULTRA_LOW_6GB_ID {
         migrate_in_place(doc);
         for def in REGISTRY
@@ -527,14 +624,21 @@ fn apply_preset_to_doc(doc: &mut LmbDoc, preset_id: &str, hw: &Hardware) -> Resu
         let preset = find_builtin_preset(preset_id)
             .ok_or_else(|| anyhow!("unknown preset '{preset_id}'"))?;
         core_apply_preset(doc, preset);
-        if default_fg_backend_for_hw(hw) == "xess" {
+        if preset_id == "low_spec_8gb" && ram_mib > LOW_RAM_LIMIT_MIB {
+            // Keep vram_limit="85" safety cap on 8 GB VRAM while avoiding forced
+            // low_memory pipeline/prewarm throttling on >16 GiB RAM systems.
+            doc.set("graphics", "low_memory", "auto");
+            doc.set("graphics", "stream_budget", LmbValue::Int(0));
+        }
+        let hw_fg = default_fg_backend_for_hw(hw);
+        if matches!(hw_fg, "xess" | "fsr") {
             let preset_fg_mult = preset
                 .settings
                 .get("graphics", "fg_multiplier")
                 .and_then(LmbValue::scalar_text)
                 .unwrap_or_else(|| "off".into());
             if !preset_fg_mult.trim().eq_ignore_ascii_case("off") {
-                doc.set("graphics", "fg_backend", "xess");
+                doc.set("graphics", "fg_backend", hw_fg);
             }
         }
     }
@@ -1403,9 +1507,129 @@ mod tests {
                 .as_deref(),
             Some("auto")
         );
+        assert_eq!(
+            ada_doc
+                .get("raw_block", "small_cull_threshold")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            ada_doc
+                .get("graphics", "mfg_unlocker")
+                .and_then(LmbValue::scalar_text),
+            None
+        );
+        let amd_hw = Hardware {
+            gpu: Some("AMD Radeon RX 6600".into()),
+            arch: String::new(),
+            vendor_id: Some(0x1002),
+            vram_bytes: Some(6 * 1024 * 1024 * 1024),
+            vram_budget_bytes: None,
+            vram_current_usage_bytes: None,
+            logical_cores: 12,
+            cpu: Some("AMD Ryzen 5 5600".into()),
+            os: "Windows 11".into(),
+            driver: None,
+            monitor_max_width: Some(1920),
+            monitor_max_height: Some(1080),
+        };
+        let amd_state = apply_preset(dir.path(), ULTRA_LOW_6GB_ID, &amd_hw, false).unwrap();
+        assert_eq!(amd_state.active_preset, ULTRA_LOW_6GB_ID);
+        assert_eq!(
+            load_doc(dir.path())
+                .unwrap()
+                .get("graphics", "fg_backend")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("fsr")
+        );
+        let intel_hw = Hardware {
+            gpu: Some("Intel(R) Arc(TM) A580 Graphics".into()),
+            arch: String::new(),
+            vendor_id: Some(0x8086),
+            vram_bytes: Some(6 * 1024 * 1024 * 1024),
+            vram_budget_bytes: None,
+            vram_current_usage_bytes: None,
+            logical_cores: 12,
+            cpu: Some("Intel Core i5-12400F".into()),
+            os: "Windows 11".into(),
+            driver: None,
+            monitor_max_width: Some(1920),
+            monitor_max_height: Some(1080),
+        };
+        let intel_state = apply_preset(dir.path(), ULTRA_LOW_6GB_ID, &intel_hw, false).unwrap();
+        assert_eq!(intel_state.active_preset, ULTRA_LOW_6GB_ID);
+        assert_eq!(
+            load_doc(dir.path())
+                .unwrap()
+                .get("graphics", "fg_backend")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("xess")
+        );
         let mut ada_3x = ada_doc.clone();
         ada_3x.set("graphics", "fg_multiplier", "3x");
         assert_eq!(detect_active_preset_with_overlay(&ada_3x, &ada_hw), "custom");
+    }
+
+    #[test]
+    fn low_spec_8gb_adapts_low_memory_and_stream_budget_to_host_ram() {
+        let rtx3070 = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+        let mut doc_32 = LmbDoc::new();
+        apply_preset_to_doc_for_ram(&mut doc_32, "low_spec_8gb", &rtx3070, 32_768).unwrap();
+        assert_eq!(
+            doc_32.get("graphics", "low_memory").and_then(LmbValue::scalar_text).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            doc_32.get("graphics", "stream_budget").and_then(LmbValue::scalar_text).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            doc_32.get("graphics", "vram_limit").and_then(LmbValue::scalar_text).as_deref(),
+            Some("85")
+        );
+        assert_eq!(
+            detect_active_preset_with_overlay_for_ram(&doc_32, &rtx3070, 32_768),
+            "low_spec_8gb"
+        );
+
+        let mut doc_16 = LmbDoc::new();
+        apply_preset_to_doc_for_ram(&mut doc_16, "low_spec_8gb", &rtx3070, 16_384).unwrap();
+        assert_eq!(
+            doc_16.get("graphics", "low_memory").and_then(LmbValue::scalar_text).as_deref(),
+            Some("on")
+        );
+        assert_eq!(
+            doc_16.get("graphics", "stream_budget").and_then(LmbValue::scalar_text).as_deref(),
+            Some("3600")
+        );
+        assert_eq!(
+            detect_active_preset_with_overlay_for_ram(&doc_16, &rtx3070, 16_384),
+            "low_spec_8gb"
+        );
+    }
+
+    #[test]
+    fn registry_defaults_keep_mfg_off_and_f9_f10_defaults_intact() {
+        let def = |section: &str, key: &str| {
+            REGISTRY
+                .iter()
+                .find(|d| d.section == section && d.key == key)
+                .map(|d| d.default)
+        };
+        assert_eq!(def("graphics", "mfg_unlocker"), Some("off"));
+        assert_eq!(def("ui", "perf_overlay"), Some("mini"));
+        assert_eq!(def("ui", "shader_toast"), Some("on"));
+        assert_eq!(def("ui", "boot_hint"), Some("on"));
+        assert_eq!(def("ui", "pad_chord"), Some("on"));
     }
 
     #[test]

@@ -1,0 +1,8 @@
+# Kerosene scenarios for NPC Inspector > Play Scenario.
+# GTA VI's scenario names aren't public yet. Capture real ones in game with the ViceHook console:
+#   1. press ` (left of 1), type:  trace TASK_START_SCENARIO*
+#   2. walk around where peds lean, sit, smoke, fish...
+#   3. open ViceTrace.log next to ViceHook.dll: the second argument of each call is the scenario hash
+# Then add one line per scenario:  Label|0xHASH   (or Label|scenario_name if you know the name)
+# Example (made-up hash, replace it):
+# Lean on Wall|0x12345678

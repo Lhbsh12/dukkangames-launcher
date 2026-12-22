@@ -1122,6 +1122,7 @@ static TAIL_CACHE: std::sync::OnceLock<std::sync::Mutex<(String, BTreeMap<String
 /// Read-only IPC returning Phase 1 static pre-flight + Phase 2 post-launch log health.
 #[tauri::command]
 pub fn mod_catalog_health(
+    app: tauri::AppHandle,
     _state: State<'_, crate::Launcher>,
     config: Config,
     launch_session_id: String,
@@ -1129,7 +1130,8 @@ pub fn mod_catalog_health(
 ) -> crate::Reply<HealthReport> {
     crate::reply((|| {
         let mods_dir = crate::mods::mods_dir(&config)?;
-        let presets_dir = crate::mods::standard_mods_dir(&config).unwrap_or_default();
+        let presets_dir =
+            crate::mods::resolve_standard_mods_dir_for_app(&app, &config).unwrap_or_default();
         let port_root = config
             .paths
             .larp_exe

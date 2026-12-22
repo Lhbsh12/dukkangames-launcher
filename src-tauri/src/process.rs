@@ -115,10 +115,12 @@ impl Runner {
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 
 fn creation_flags_for(kind: Kind) -> u32 {
     match kind {
-        Kind::Play | Kind::Shaders | Kind::Profile => CREATE_NO_WINDOW,
+        Kind::Play => CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+        Kind::Shaders | Kind::Profile => CREATE_NO_WINDOW,
     }
 }
 
@@ -834,6 +836,26 @@ fn resolve_effective_pipeline_for_play(
     larp_settings_core::pipeline::resolve_pipeline(&intent, &caps)
 }
 
+fn should_allow_mimalloc_large_pages(ram_mib: u64) -> bool {
+    ram_mib > 16_384
+}
+
+fn should_force_mfg_off_for_hw(
+    hw: &crate::hardware::Hardware,
+    doc: &larp_settings_core::toml::LmbDoc,
+    launch: &config::LaunchOptions,
+) -> bool {
+    let arch = hw.arch.to_ascii_lowercase();
+    if !matches!(arch.as_str(), "turing" | "ampere") {
+        return false;
+    }
+    let lmb_explicit_on = doc
+        .get("graphics", "mfg_unlocker")
+        .and_then(larp_settings_core::toml::LmbValue::scalar_text)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true"));
+    !launch.use_mfg_unlocker && launch.mfg_unlocker.as_os_str().is_empty() && !lmb_explicit_on
+}
+
 fn prepare_play_command(
     config: &Config,
     root: &Path,
@@ -912,7 +934,7 @@ fn prepare_play_command(
         .env("LARP_CACHE_DIR", &resolved_cache)
         .env("LARP_DATA_DIR", &data_dir);
 
-    if !crate::lmb_settings::is_low_memory_for_ram(doc, crate::lmb_settings::total_ram_mib()) {
+    if should_allow_mimalloc_large_pages(crate::lmb_settings::total_ram_mib()) {
         child.env("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1");
     }
 
@@ -922,6 +944,9 @@ fn prepare_play_command(
         if !crate::lmb_settings::beer_rr_active(doc, &effective) {
             child.env("LARP_RR_RAW", "0");
         }
+    }
+    if should_force_mfg_off_for_hw(hw, doc, &config.launch) {
+        child.env("LARP_MFG_UNLOCKER", "0");
     }
 
     // Only emit runtime path overrides when resolved outside <exe_dir>.
@@ -1008,12 +1033,12 @@ fn prepare_play_command(
         PlayStationInput::Auto => {}
         PlayStationInput::Native => {
             child
-                .env(UNMANAGED_DUALSENSE, "1")
+                .env(UNMANAGED_DUALSENSE, "native")
                 .env(UNMANAGED_DS_SDL, "0");
         }
         PlayStationInput::Sdl => {
             child
-                .env(UNMANAGED_DUALSENSE, "0")
+                .env(UNMANAGED_DUALSENSE, "auto")
                 .env(UNMANAGED_DS_SDL, "1");
         }
     }
@@ -3504,10 +3529,108 @@ mod tests {
     }
 
     #[test]
-    fn play_kind_uses_create_no_window_only() {
-        assert_eq!(creation_flags_for(Kind::Play), CREATE_NO_WINDOW);
+    fn play_kind_uses_above_normal_priority_and_no_window() {
+        assert_eq!(
+            creation_flags_for(Kind::Play),
+            CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS
+        );
         assert_eq!(creation_flags_for(Kind::Shaders), CREATE_NO_WINDOW);
         assert_eq!(creation_flags_for(Kind::Profile), CREATE_NO_WINDOW);
+    }
+
+    #[test]
+    fn prepare_play_command_parity_env_and_rtx_20_30_mfg_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let base = temp.path().join("base");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        let cache = temp.path().join("cache-v08");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(root.join("DukkanGamesEngine.exe"), b"exe").unwrap();
+        fs::write(game.join(GAME_EXE), b"game").unwrap();
+
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: data,
+                cache_dir: cache,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.ds_input = PlayStationInput::Native;
+        config.launch.input_mode = "auto".into();
+        let hw_3070 = crate::hardware::Hardware {
+            gpu: Some("NVIDIA GeForce RTX 3070".into()),
+            arch: "ampere".into(),
+            vendor_id: Some(0x10DE),
+            vram_bytes: Some(8 * 1024 * 1024 * 1024),
+            vram_budget_bytes: None,
+            vram_current_usage_bytes: None,
+            logical_cores: 16,
+            cpu: Some("Intel Core i5-14400F".into()),
+            os: "Windows 11".into(),
+            driver: Some("621.47".into()),
+            monitor_max_width: Some(1920),
+            monitor_max_height: Some(1080),
+        };
+        let doc = larp_settings_core::toml::LmbDoc::new();
+        let (cmd_native, _) = prepare_play_command(
+            &config,
+            &root,
+            &base,
+            &hw_3070,
+            &doc,
+            &crate::mods::ModLaunchPlan::Vanilla,
+        )
+        .unwrap();
+        let envs: std::collections::HashMap<_, _> = cmd_native
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("LARP_DUALSENSE").map(String::as_str), Some("native"));
+        assert_eq!(envs.get("LARP_DS_SDL").map(String::as_str), Some("0"));
+        assert_eq!(envs.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("0"));
+        for cleared in [
+            "LARP_BINDINGS_INI",
+            "LARP_DS_PS5_FEEL",
+            "LARP_FG_CAMERA",
+            "LARP_RR_RAW_TITLE",
+            "LARP_RT_ULTRA",
+            "LARP_SHARPEN_MODE",
+        ] {
+            assert!(!envs.contains_key(cleared), "{cleared} should stay cleared");
+        }
+
+        config.launch.ds_input = PlayStationInput::Sdl;
+        let (cmd_sdl, _) = prepare_play_command(
+            &config,
+            &root,
+            &base,
+            &hw_3070,
+            &doc,
+            &crate::mods::ModLaunchPlan::Vanilla,
+        )
+        .unwrap();
+        let sdl_envs: std::collections::HashMap<_, _> = cmd_sdl
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(sdl_envs.get("LARP_DUALSENSE").map(String::as_str), Some("auto"));
+        assert_eq!(sdl_envs.get("LARP_DS_SDL").map(String::as_str), Some("1"));
+
+        // Explicit opt-in on RTX 20/30 does not force LARP_MFG_UNLOCKER=0.
+        let mut doc_opt_in = larp_settings_core::toml::LmbDoc::new();
+        doc_opt_in.set("graphics", "mfg_unlocker", "on");
+        assert!(!should_force_mfg_off_for_hw(&hw_3070, &doc_opt_in, &config.launch));
+        assert!(!should_allow_mimalloc_large_pages(0));
+        assert!(!should_allow_mimalloc_large_pages(16_384));
+        assert!(should_allow_mimalloc_large_pages(32_768));
     }
 
     #[test]

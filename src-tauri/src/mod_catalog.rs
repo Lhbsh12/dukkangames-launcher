@@ -20,8 +20,10 @@ use crate::{Launcher, config::Config, mods, settings};
 
 const SEED_CATALOG_JSON: &str =
     include_str!("../../presets/mod-catalog/mods-catalog.seed.json");
+#[allow(dead_code)]
 const REMOTE_CATALOG_URL: &str =
     "https://cdn.dukkangames.com/mods/catalog/mods-catalog-v3.json";
+#[allow(dead_code)]
 const REMOTE_CATALOG_SIG_URL: &str =
     "https://cdn.dukkangames.com/mods/catalog/mods-catalog-v3.json.sig";
 
@@ -137,6 +139,10 @@ const PRESERVED_USER_CONFIGS: &[&str] = &[
     "MangoMenu/vehicles.txt",
     "MangoMenu/peds.txt",
     "MangoMenu/locations.txt",
+    "plugins/MangoMenu/settings.ini",
+    "plugins/MangoMenu/vehicles.txt",
+    "plugins/MangoMenu/peds.txt",
+    "plugins/MangoMenu/locations.txt",
     "vise-menu-settings.json",
     "plugins/vise-menu-settings.json",
     "NativeQuit.ini",
@@ -271,14 +277,17 @@ struct CatalogLoadResult {
     warning: Option<String>,
 }
 
+#[allow(dead_code)]
 static LAST_REMOTE_MANIFEST: OnceLock<Mutex<Option<CatalogManifest>>> = OnceLock::new();
 
+#[allow(dead_code)]
 fn cache_remote_manifest(manifest: &CatalogManifest) {
     let slot = LAST_REMOTE_MANIFEST.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
     *guard = Some(manifest.clone());
 }
 
+#[allow(dead_code)]
 fn cached_remote_manifest() -> Option<CatalogManifest> {
     let slot = LAST_REMOTE_MANIFEST.get_or_init(|| Mutex::new(None));
     slot.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -458,6 +467,7 @@ fn build_http_client(timeout_secs: u64, allow_loopback: bool) -> Result<Client> 
         .context("Building HTTP client for mod catalog")
 }
 
+#[allow(dead_code)]
 fn fetch_remote_manifest(
     manifest_url: &str,
     sig_url: &str,
@@ -492,64 +502,8 @@ fn fetch_remote_manifest(
     )
 }
 
-fn load_catalog(force_refresh: bool) -> Result<CatalogLoadResult> {
-    let test_url = std::env::var("DUKKAN_TEST_CATALOG_URL").ok();
-    if let Some(raw_test_url) = test_url.as_deref() {
-        if let Ok(parsed) = validate_download_url(raw_test_url, true) {
-            if parsed.scheme() == "http" {
-                let sig_url = format!("{raw_test_url}.sig");
-                match fetch_remote_manifest(raw_test_url, &sig_url, true) {
-                    Ok(manifest) => {
-                        return Ok(CatalogLoadResult {
-                            manifest,
-                            source: "remote".into(),
-                            warning: None,
-                        });
-                    }
-                    Err(err) => {
-                        let manifest = load_seed_manifest()?;
-                        return Ok(CatalogLoadResult {
-                            manifest,
-                            source: "embedded".into(),
-                            warning: Some(format!(
-                                "Using offline catalog (test feed failed: {err:#})"
-                            )),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    if force_refresh {
-        match fetch_remote_manifest(REMOTE_CATALOG_URL, REMOTE_CATALOG_SIG_URL, false) {
-            Ok(manifest) => {
-                cache_remote_manifest(&manifest);
-                return Ok(CatalogLoadResult {
-                    manifest,
-                    source: "remote".into(),
-                    warning: None,
-                });
-            }
-            Err(err) => {
-                let manifest = load_seed_manifest()?;
-                return Ok(CatalogLoadResult {
-                    manifest,
-                    source: "embedded".into(),
-                    warning: Some(format!("Using offline catalog ({err:#})")),
-                });
-            }
-        }
-    }
-
-    if let Some(cached) = cached_remote_manifest() {
-        return Ok(CatalogLoadResult {
-            manifest: cached,
-            source: "remote".into(),
-            warning: None,
-        });
-    }
-
+fn load_catalog(_force_refresh: bool) -> Result<CatalogLoadResult> {
+    // v3.0.1: Mods tab ships strictly bundled MangoMenu + VISE Menu with no remote catalog sync.
     Ok(CatalogLoadResult {
         manifest: load_seed_manifest()?,
         source: "embedded".into(),
@@ -1503,6 +1457,7 @@ fn is_preserved_user_config(rel: &str) -> bool {
     }
     let lower = norm.to_ascii_lowercase();
     lower.starts_with("mangomenu/locales/")
+        || lower.starts_with("plugins/mangomenu/locales/")
         || lower.starts_with("scripts/lib/dukkan_locale")
         || (lower.starts_with("locales/") && lower.ends_with(".json"))
 }
@@ -2012,6 +1967,16 @@ fn set_catalog_mod_enabled_in_dir(
     id: &str,
     enabled: bool,
 ) -> Result<()> {
+    set_catalog_mod_enabled_in_dir_with_entry(mods_dir, presets_dir, id, enabled, None)
+}
+
+fn set_catalog_mod_enabled_in_dir_with_entry(
+    mods_dir: &Path,
+    presets_dir: &Path,
+    id: &str,
+    enabled: bool,
+    entry_override: Option<&CatalogModEntry>,
+) -> Result<()> {
     validate_catalog_id(id)?;
     let mods_dir = resolve_catalog_mods_dir(mods_dir);
     let mods_dir = mods_dir.as_path();
@@ -2020,7 +1985,13 @@ fn set_catalog_mod_enabled_in_dir(
         larp_modman::set_all_off(mods_dir, false)
             .context("Clearing all-off.txt to enable mod")?;
     }
-    let res = set_catalog_mod_enabled_in_dir_inner(mods_dir, presets_dir, id, enabled);
+    let res = set_catalog_mod_enabled_in_dir_inner(
+        mods_dir,
+        presets_dir,
+        id,
+        enabled,
+        entry_override,
+    );
     if res.is_err() && was_all_off {
         let _ = larp_modman::set_all_off(mods_dir, true);
     }
@@ -2032,10 +2003,14 @@ fn set_catalog_mod_enabled_in_dir_inner(
     presets_dir: &Path,
     id: &str,
     enabled: bool,
+    entry_override: Option<&CatalogModEntry>,
 ) -> Result<()> {
     let mut state = read_state(mods_dir);
     let Some(target) = state.installed.get(id).cloned() else {
-        let entry = find_manifest_entry(id)?;
+        let entry = match entry_override {
+            Some(e) => e.clone(),
+            None => find_manifest_entry(id)?,
+        };
         let Some((_, rel)) = detect_legacy_local_mod_info(mods_dir, &entry) else {
             bail!("Catalog mod '{id}' is not installed");
         };
@@ -2400,12 +2375,25 @@ fn remove_file_checked(path: &Path) -> Result<()> {
 }
 
 fn remove_catalog_mod_in_dir(mods_dir: &Path, presets_dir: &Path, id: &str) -> Result<()> {
+    remove_catalog_mod_in_dir_with_entry(mods_dir, presets_dir, id, None)
+}
+
+fn remove_catalog_mod_in_dir_with_entry(
+    mods_dir: &Path,
+    presets_dir: &Path,
+    id: &str,
+    entry_override: Option<&CatalogModEntry>,
+) -> Result<()> {
     validate_catalog_id(id)?;
     let mods_dir = resolve_catalog_mods_dir(mods_dir);
     let mods_dir = mods_dir.as_path();
     let mut state = read_state(mods_dir);
     let Some(removed) = state.installed.get(id).cloned() else {
-        if let Ok(entry) = find_manifest_entry(id) {
+        let entry_opt = match entry_override {
+            Some(e) => Ok(e.clone()),
+            None => find_manifest_entry(id),
+        };
+        if let Ok(entry) = entry_opt {
             if let Some((_, rel)) = detect_legacy_local_mod_info(mods_dir, &entry) {
                 if rel.starts_with("scripts/") {
                     let other_owned = owned_by_other_mods(&state, id);
@@ -2598,13 +2586,14 @@ fn build_snapshot(
 
 #[tauri::command]
 pub fn mod_catalog_list(
+    app: AppHandle,
     state: State<'_, Launcher>,
     config: Config,
     force_refresh: Option<bool>,
 ) -> Reply<CatalogSnapshot> {
     reply((|| {
         let mods_dir = resolve_catalog_mods_dir(&mods::mods_dir(&config)?);
-        let presets_dir = mods::standard_mods_dir(&config).unwrap_or_default();
+        let presets_dir = mods::resolve_standard_mods_dir_for_app(&app, &config).unwrap_or_default();
         let load = load_catalog(force_refresh.unwrap_or(false))?;
         let _op = state.op_lock.try_acquire(crate::ops_lock::OpKind::ModCatalogInstall).ok();
         Ok(build_snapshot(&mods_dir, &presets_dir, load, _op.is_some()))
@@ -2631,7 +2620,7 @@ pub fn mod_catalog_install(
         validate_catalog_id(&id)?;
 
         let mods_dir = resolve_catalog_mods_dir(&mods::mods_dir(&config)?);
-        let presets_dir = mods::standard_mods_dir(&config).unwrap_or_default();
+        let presets_dir = mods::resolve_standard_mods_dir_for_app(&app, &config).unwrap_or_default();
         let load = load_catalog(false)?;
         let entry = load
             .manifest
@@ -2773,6 +2762,7 @@ pub fn mod_catalog_install(
 
 #[tauri::command]
 pub fn mod_catalog_set_enabled(
+    app: AppHandle,
     state: State<'_, Launcher>,
     config: Config,
     id: String,
@@ -2786,7 +2776,7 @@ pub fn mod_catalog_set_enabled(
         ensure!(!state.runner.busy(), "Close the game before changing mods");
         validate_catalog_id(&id)?;
         let mods_dir = resolve_catalog_mods_dir(&mods::mods_dir(&config)?);
-        let presets_dir = mods::standard_mods_dir(&config).unwrap_or_default();
+        let presets_dir = mods::resolve_standard_mods_dir_for_app(&app, &config).unwrap_or_default();
         set_catalog_mod_enabled_in_dir(&mods_dir, &presets_dir, &id, enabled)?;
         let load = load_catalog(false)?;
         Ok(build_snapshot(&mods_dir, &presets_dir, load, true))
@@ -2795,6 +2785,7 @@ pub fn mod_catalog_set_enabled(
 
 #[tauri::command]
 pub fn mod_catalog_remove(
+    app: AppHandle,
     state: State<'_, Launcher>,
     config: Config,
     id: String,
@@ -2807,7 +2798,7 @@ pub fn mod_catalog_remove(
         ensure!(!state.runner.busy(), "Close the game before removing mods");
         validate_catalog_id(&id)?;
         let mods_dir = resolve_catalog_mods_dir(&mods::mods_dir(&config)?);
-        let presets_dir = mods::standard_mods_dir(&config).unwrap_or_default();
+        let presets_dir = mods::resolve_standard_mods_dir_for_app(&app, &config).unwrap_or_default();
         remove_catalog_mod_in_dir(&mods_dir, &presets_dir, &id)?;
         let load = load_catalog(false)?;
         Ok(build_snapshot(&mods_dir, &presets_dir, load, true))
@@ -2882,22 +2873,20 @@ mod tests {
     }
 
     #[test]
-    fn seed_catalog_parses_all_19_mods_with_valid_hashes() {
+    fn seed_catalog_is_empty_for_v3_0_1_builtin_menus_only() {
         let manifest = load_seed_manifest().expect("seed catalog should parse and validate");
-        assert_eq!(manifest.mods.len(), 19);
-        for entry in &manifest.mods {
-            assert_eq!(entry.sha256.len(), 64, "bad sha256 length for {}", entry.id);
-            assert!(
-                entry.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-                "non-hex sha256 for {}",
-                entry.id
-            );
-            assert!(
-                validate_download_url(&entry.download_url, false).is_ok(),
-                "invalid url for {}",
-                entry.id
-            );
-        }
+        assert_eq!(manifest.schema_version, 2);
+        assert!(manifest
+            .min_launcher_version
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty()));
+        assert!(
+            manifest.mods.is_empty(),
+            "v3.0.1 seed catalog must contain zero downloadable mods"
+        );
+        let loaded = load_catalog(true).expect("load_catalog must remain offline and empty");
+        assert_eq!(loaded.source, "embedded");
+        assert!(loaded.manifest.mods.is_empty());
     }
 
     #[test]
@@ -3662,14 +3651,21 @@ mod tests {
         fs::write(&asi_path, b"fake-asi").unwrap();
         fs::write(&ini_path, b"check_updates = true\n").unwrap();
 
-        let entry = find_manifest_entry("native-quit").unwrap();
+        let entry = make_entry("native-quit", "root", "", "NativeQuit.asi");
         assert_eq!(
             detect_legacy_local_mod_info(&mods_dir, &entry),
             Some((true, "plugins/NativeQuit.asi".to_owned()))
         );
 
         // Toggle OFF works without "there is no mod named NativeQuit.asi"
-        set_catalog_mod_enabled_in_dir(&mods_dir, &presets_dir, "native-quit", false).unwrap();
+        set_catalog_mod_enabled_in_dir_with_entry(
+            &mods_dir,
+            &presets_dir,
+            "native-quit",
+            false,
+            Some(&entry),
+        )
+        .unwrap();
         assert!(!asi_path.exists());
         let stashed = mods_dir
             .join(CATALOG_STASH_DIR)
@@ -3682,14 +3678,27 @@ mod tests {
 
         // Re-enable restores plugins/NativeQuit.asi and disables check_updates in plugins/NativeQuit.ini
         larp_modman::set_all_off(&mods_dir, true).unwrap();
-        set_catalog_mod_enabled_in_dir(&mods_dir, &presets_dir, "native-quit", true).unwrap();
+        set_catalog_mod_enabled_in_dir_with_entry(
+            &mods_dir,
+            &presets_dir,
+            "native-quit",
+            true,
+            Some(&entry),
+        )
+        .unwrap();
         assert!(!larp_modman::is_all_off(&mods_dir));
         assert!(asi_path.is_file());
         let ini_after = fs::read_to_string(&ini_path).unwrap();
         assert!(ini_after.contains("check_updates = false"));
 
         // Remove cleans active/stashed plugin and state entry while preserving user INI
-        remove_catalog_mod_in_dir(&mods_dir, &presets_dir, "native-quit").unwrap();
+        remove_catalog_mod_in_dir_with_entry(
+            &mods_dir,
+            &presets_dir,
+            "native-quit",
+            Some(&entry),
+        )
+        .unwrap();
         assert!(!asi_path.exists());
         assert!(!stashed.exists());
         assert!(!read_state(&mods_dir).installed.contains_key("native-quit"));
@@ -3705,9 +3714,16 @@ mod tests {
         fs::create_dir_all(&plugins_dir).unwrap();
         fs::create_dir_all(&presets_dir).unwrap();
 
+        let entry = make_entry("native-quit", "root", "", "NativeQuit.asi");
         let asi_path = plugins_dir.join("NativeQuit.asi");
         fs::write(&asi_path, b"fake-asi").unwrap();
-        remove_catalog_mod_in_dir(&mods_dir, &presets_dir, "native-quit").unwrap();
+        remove_catalog_mod_in_dir_with_entry(
+            &mods_dir,
+            &presets_dir,
+            "native-quit",
+            Some(&entry),
+        )
+        .unwrap();
         assert!(!asi_path.exists());
         assert!(mods_dir.join(larp_modman::REMOVED_DIR).join("NativeQuit.asi").is_file());
     }
@@ -3722,13 +3738,20 @@ mod tests {
         fs::create_dir_all(&presets_dir).unwrap();
 
         fs::write(disabled_plugins.join("NativeQuit.asi"), b"fake-asi").unwrap();
-        let entry = find_manifest_entry("native-quit").unwrap();
+        let entry = make_entry("native-quit", "root", "", "NativeQuit.asi");
         assert_eq!(
             detect_legacy_local_mod_info(&mods_dir, &entry),
             Some((false, "plugins/NativeQuit.asi".to_owned()))
         );
 
-        set_catalog_mod_enabled_in_dir(&mods_dir, &presets_dir, "native-quit", true).unwrap();
+        set_catalog_mod_enabled_in_dir_with_entry(
+            &mods_dir,
+            &presets_dir,
+            "native-quit",
+            true,
+            Some(&entry),
+        )
+        .unwrap();
         assert!(mods_dir.join("plugins/NativeQuit.asi").is_file());
         assert!(!disabled_plugins.join("NativeQuit.asi").exists());
     }

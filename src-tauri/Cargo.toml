@@ -1,6 +1,6 @@
 [package]
 name = "dukkan-setup"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 description = "DukkanGames Launcher v3 — Unified GPL-3.0 Setup, Game Downloader, Engine & Mod Manager"
 license = "GPL-3.0-or-later"

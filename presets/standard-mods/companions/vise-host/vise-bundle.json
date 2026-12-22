@@ -1,0 +1,18 @@
+{
+  "schema": "vise.bundle_manifest.v1",
+  "version": "0.9.1",
+  "platform": "windows-x64",
+  "target_build": "1.0.2.1",
+  "abi": "1.1",
+  "vicehook_abi": "0.20.0",
+  "features": ["packages"],
+  "entry_proxy": "xinput1_4.dll",
+  "core_library": "vise_core.dll",
+  "compat_libraries": ["ViceHook.dll"],
+  "bundled_plugins": ["plugins/vise-luau.asi", "plugins/vise-menu.asi", "plugins/vise-mnk.asi", "plugins/vise-textures.asi", "plugins/vise-vfs.asi"],
+  "bundled_kerosene": {
+    "archive": "optional/kerosene.zip",
+    "version": "v0.14.0-alpha"
+  },
+  "preserved_user_files": ["vise.ini", "plugins/vise-menu-settings.json", "plugins/vise-mnk.ini", "plugins/locales/"]
+}

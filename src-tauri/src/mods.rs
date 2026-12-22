@@ -148,10 +148,10 @@ pub const BUILTIN_MENUS: &[BuiltinMenuSpec] = &[
         id: "mango-menu",
         display_name: "MangoMenu",
         asi_name: "MangoMenu.asi",
-        live_dir_rel: "",
+        live_dir_rel: "plugins",
         payload_rel: "builtin-menus/mango-menu/MangoMenu.asi",
         companions_dir_rel: "mango-menu",
-        companion_target_rel: "",
+        companion_target_rel: "plugins",
         stash_dir_rel: ".builtin-companions/mango-menu",
         hotkey: "F4 / L1+R1+↓",
         requires_vise_host: true,
@@ -389,9 +389,10 @@ fn find_active_builtin_menu_paths(mods_dir: &Path, spec: &BuiltinMenuSpec) -> Ve
 
 /// Disables any active built-in/exclusive mod menu other than `keep_asi`,
 /// moving its live `.asi` (root or `plugins/`) to `mods/disabled/` and stashing
-/// non-user-config companion assets. Rolls back on error.
-pub fn disable_other_exclusive_menus(
+/// non-user-config companion assets from `presets_dir`. Rolls back on error.
+pub fn disable_other_exclusive_menus_with_presets(
     mods_dir: &Path,
+    presets_dir: &Path,
     keep_asi: &str,
 ) -> std::result::Result<Vec<String>, String> {
     let mut disabled_names = Vec::new();
@@ -427,31 +428,39 @@ pub fn disable_other_exclusive_menus(
         }
         let stash_dir = disabled_dir.join(spec.stash_dir_rel);
         let target_dir = builtin_companion_target(mods_dir, spec);
-        if let Some(presets_dir) = mods_dir
-            .parent()
-            .map(|p| p.join("presets").join("standard-mods"))
-        {
-            let master = presets_dir.join("companions").join(spec.companions_dir_rel);
-            if let Err(err) = stash_builtin_companions(mods_dir, &target_dir, &stash_dir, "", &master)
-            {
-                let mut rollback_errs = Vec::new();
-                for (from, to) in moved_back.iter().rev() {
-                    if let Err(rb_err) = move_file_replace(from, to) {
-                        let msg = format!("rollback {} -> {}: {rb_err}", from.display(), to.display());
-                        eprintln!("disable_other_exclusive_menus: {msg}");
-                        rollback_errs.push(msg);
-                    }
+        let master = presets_dir.join("companions").join(spec.companions_dir_rel);
+        if let Err(err) = stash_builtin_companions(mods_dir, &target_dir, &stash_dir, "", &master) {
+            let mut rollback_errs = Vec::new();
+            for (from, to) in moved_back.iter().rev() {
+                if let Err(rb_err) = move_file_replace(from, to) {
+                    let msg = format!("rollback {} -> {}: {rb_err}", from.display(), to.display());
+                    eprintln!("disable_other_exclusive_menus: {msg}");
+                    rollback_errs.push(msg);
                 }
-                let mut full = format!("Failed to stash companions for {}: {err}", spec.asi_name);
-                if !rollback_errs.is_empty() {
-                    full.push_str(&format!(" (rollback errors: {})", rollback_errs.join("; ")));
-                }
-                return Err(full);
             }
+            let mut full = format!("Failed to stash companions for {}: {err}", spec.asi_name);
+            if !rollback_errs.is_empty() {
+                full.push_str(&format!(" (rollback errors: {})", rollback_errs.join("; ")));
+            }
+            return Err(full);
         }
         disabled_names.push(spec.asi_name.to_owned());
     }
     Ok(disabled_names)
+}
+
+/// Disables any active built-in/exclusive mod menu other than `keep_asi`,
+/// moving its live `.asi` (root or `plugins/`) to `mods/disabled/` and stashing
+/// non-user-config companion assets. Rolls back on error.
+pub fn disable_other_exclusive_menus(
+    mods_dir: &Path,
+    keep_asi: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let presets_dir = mods_dir
+        .parent()
+        .map(|p| p.join("presets").join("standard-mods"))
+        .unwrap_or_default();
+    disable_other_exclusive_menus_with_presets(mods_dir, &presets_dir, keep_asi)
 }
 
 fn builtin_menu_status_for(
@@ -513,13 +522,14 @@ pub fn builtin_menu_status_list(mods_dir: &Path) -> Vec<BuiltinMenuStatus> {
 
 #[tauri::command]
 pub fn builtin_menus_list(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
 ) -> Reply<Vec<BuiltinMenuStatus>> {
     let _ = state;
     reply((|| {
         let dir = mods_dir(&config)?;
-        let presets = standard_mods_dir(&config)?;
+        let presets = resolve_standard_mods_dir_for_app(&app, &config)?;
         Ok(builtin_menu_status_list_with_presets(&dir, &presets))
     })())
 }
@@ -567,7 +577,8 @@ fn builtin_menu_set_enabled_inner(
     }
 
     // 1. Disable conflicting peer FIRST (propagating errors before touching target).
-    let disabled_peers = match disable_other_exclusive_menus(mods_dir, spec.asi_name) {
+    let disabled_peers =
+        match disable_other_exclusive_menus_with_presets(mods_dir, presets_dir, spec.asi_name) {
         Ok(peers) => peers,
         Err(msg) => {
             if was_all_off {
@@ -809,6 +820,7 @@ fn builtin_menu_set_enabled_inner(
 
 #[tauri::command]
 pub fn builtin_menu_set_enabled(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     id: String,
@@ -817,7 +829,7 @@ pub fn builtin_menu_set_enabled(
     let _op_guard = acquire_mutation_guard(&state)?;
     reply((|| {
         let dir = mods_dir(&config)?;
-        let presets = standard_mods_dir(&config)?;
+        let presets = resolve_standard_mods_dir_for_app(&app, &config)?;
         builtin_menu_set_enabled_inner(&dir, &presets, &id, enabled)
     })())
 }
@@ -894,18 +906,43 @@ pub fn migrate_legacy_builtin_menus(
                 actions.push(format!("upgraded {}", candidate.display()));
             }
         }
-        if !all_off && spec.id == "vise-menu" && vise_uses_plugins {
-            let root_vise = mods_dir.join("vise-menu.asi");
-            let plugin_vise = plugins_dir.join("vise-menu.asi");
-            if root_vise.is_file() && !plugin_vise.is_file() {
-                move_file_replace(&root_vise, &plugin_vise).map_err(|e| {
-                    format!(
-                        "Failed to relocate {} to {}: {e}",
-                        root_vise.display(),
-                        plugin_vise.display()
-                    )
-                })?;
-                actions.push(format!("relocated {} -> {}", root_vise.display(), plugin_vise.display()));
+        if !all_off && vise_uses_plugins && (spec.id == "vise-menu" || spec.id == "mango-menu") {
+            let root_asi = mods_dir.join(spec.asi_name);
+            let plugin_asi = plugins_dir.join(spec.asi_name);
+            if root_asi.is_file() {
+                if !plugin_asi.is_file() {
+                    move_file_replace(&root_asi, &plugin_asi).map_err(|e| {
+                        format!(
+                            "Failed to relocate {} to {}: {e}",
+                            root_asi.display(),
+                            plugin_asi.display()
+                        )
+                    })?;
+                    actions.push(format!("relocated {} -> {}", root_asi.display(), plugin_asi.display()));
+                } else {
+                    std::fs::remove_file(&root_asi).map_err(|e| {
+                        format!("Failed to remove stale {}: {e}", root_asi.display())
+                    })?;
+                    actions.push(format!("removed stale {}", root_asi.display()));
+                }
+            }
+            if spec.id == "mango-menu" {
+                let root_mango = mods_dir.join("MangoMenu");
+                let plugin_mango = plugins_dir.join("MangoMenu");
+                if root_mango.is_dir() {
+                    copy_dir_missing_files(&root_mango, &plugin_mango).map_err(|e| {
+                        format!(
+                            "Failed to copy {} to {}: {e}",
+                            root_mango.display(),
+                            plugin_mango.display()
+                        )
+                    })?;
+                    actions.push(format!(
+                        "migrated assets {} -> {}",
+                        root_mango.display(),
+                        plugin_mango.display()
+                    ));
+                }
             }
         }
     }
@@ -927,7 +964,7 @@ const BUNDLED_LOCALE_UPGRADES: &[BundledLocaleUpgrade] = &[
     },
     BundledLocaleUpgrade {
         companion_rel: "mango-menu/MangoMenu/locales/ar-SA.ini",
-        dest_rel: "MangoMenu/locales/ar-SA.ini",
+        dest_rel: "plugins/MangoMenu/locales/ar-SA.ini",
         prior_sha256: "9c877df8755c396854efbe4f18ba8ba3b9eb0b96bb1c2231c33716c4dc96011e",
     },
 ];
@@ -1258,6 +1295,28 @@ pub(crate) fn standard_mods_dir(config: &Config) -> Result<PathBuf> {
         .join("standard-mods"))
 }
 
+pub(crate) fn resolve_standard_mods_dir(
+    config: &Config,
+    resource_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(res_dir) = resource_dir {
+        let bundled = res_dir.join("presets").join("standard-mods");
+        if bundled.join("builtin-menus").join("manifest.json").is_file() {
+            return Ok(bundled);
+        }
+    }
+    standard_mods_dir(config)
+}
+
+pub(crate) fn resolve_standard_mods_dir_for_app(
+    app: &tauri::AppHandle,
+    config: &Config,
+) -> Result<PathBuf> {
+    use tauri::Manager;
+    let resource_dir = app.path().resource_dir().ok();
+    resolve_standard_mods_dir(config, resource_dir.as_deref())
+}
+
 fn find_standard_payload(presets_dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
     if !presets_dir.is_dir() {
         return Ok(None);
@@ -1284,6 +1343,12 @@ fn ensure_not_engine_managed(name: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn reconcile_best_effort_with_presets(dir: &Path, presets: Option<&Path>) {
+    if let Some(presets_dir) = presets {
+        let _ = crate::mod_catalog::reconcile_engines(dir, presets_dir);
+    }
 }
 
 fn reconcile_best_effort(config: &Config, dir: &Path) {
@@ -1322,11 +1387,20 @@ fn snapshot(dir: PathBuf) -> Result<ModList> {
     })
 }
 
-fn change(config: &Config, operation: impl FnOnce(&Path) -> io::Result<()>) -> Result<ModList> {
+fn change_with_presets(
+    config: &Config,
+    presets: Option<&Path>,
+    operation: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<ModList> {
     let dir = mods_dir(config)?;
     operation(&dir)?;
-    reconcile_best_effort(config, &dir);
+    reconcile_best_effort_with_presets(&dir, presets);
     snapshot(dir)
+}
+
+fn change(config: &Config, operation: impl FnOnce(&Path) -> io::Result<()>) -> Result<ModList> {
+    let presets = standard_mods_dir(config).ok();
+    change_with_presets(config, presets.as_deref(), operation)
 }
 
 fn folder_to_open(config: &Config) -> Result<PathBuf> {
@@ -1342,10 +1416,13 @@ pub fn mods_list(config: Config) -> Reply<ModList> {
     reply(mods_dir(&config).and_then(snapshot))
 }
 
-fn mods_set_all_off_inner(config: Config, off: bool) -> Reply<ModList> {
+fn mods_set_all_off_inner_with_presets(
+    config: Config,
+    presets: PathBuf,
+    off: bool,
+) -> Reply<ModList> {
     reply((|| {
         let dir = mods_dir(&config)?;
-        let presets = standard_mods_dir(&config)?;
         let existing = larp_modman::list(&dir)?;
         if off {
             larp_modman::set_all_off(&dir, true)?;
@@ -1402,19 +1479,30 @@ fn mods_set_all_off_inner(config: Config, off: bool) -> Reply<ModList> {
                 }
             }
         }
-        reconcile_best_effort(&config, &dir);
+        reconcile_best_effort_with_presets(&dir, Some(&presets));
         snapshot(dir)
     })())
 }
 
+#[cfg(test)]
+fn mods_set_all_off_inner(config: Config, off: bool) -> Reply<ModList> {
+    let presets = match standard_mods_dir(&config) {
+        Ok(p) => p,
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    mods_set_all_off_inner_with_presets(config, presets, off)
+}
+
 #[tauri::command]
 pub fn mods_set_all_off(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     off: bool,
 ) -> Reply<ModList> {
     let _op_guard = acquire_mutation_guard(&state)?;
-    mods_set_all_off_inner(config, off)
+    let presets = reply(resolve_standard_mods_dir_for_app(&app, &config))?;
+    mods_set_all_off_inner_with_presets(config, presets, off)
 }
 
 fn mods_enable_inner(config: Config, name: String) -> Reply<ModList> {
@@ -2526,7 +2614,7 @@ pub enum ModLaunchPlan {
     ModsOn {
         mods_dir: PathBuf,
         arabic_dll: Option<PathBuf>,
-        reshade_plus_vise: bool,
+        has_vise: bool,
     },
 }
 
@@ -2545,15 +2633,15 @@ pub fn env_for_launch_plan(plan: &ModLaunchPlan) -> Vec<(&'static str, String)> 
         ],
         ModLaunchPlan::ModsOn {
             mods_dir,
-            reshade_plus_vise,
+            has_vise,
             ..
         } => {
             let mut env = vec![
                 ("LARP_MODS_DIR", mods_dir.display().to_string()),
                 ("LARP_ONLY_MODS_DIR", "1".to_string()),
             ];
-            if *reshade_plus_vise {
-                env.push(("VISE_MENU_OVERLAY", "dx12".to_string()));
+            if *has_vise {
+                env.push(("VISE_MENU_OVERLAY", "d3d11".to_string()));
             }
             env
         }
@@ -2575,7 +2663,9 @@ fn is_syncable_config_rel_path(rel: &Path) -> bool {
     if parts.len() == 1 {
         return last.ends_with(".ini") || last.ends_with(".json") || last.ends_with(".outcomes");
     }
-    if parts[0] == "mangomenu" {
+    if parts[0] == "mangomenu"
+        || (parts.len() >= 3 && parts[0] == "plugins" && parts[1] == "mangomenu")
+    {
         return last.ends_with(".ini") || last.ends_with(".json") || last.ends_with(".txt");
     }
     if parts.len() == 2 && parts[0] == "plugins" {
@@ -2839,14 +2929,14 @@ fn prepare_launch_isolation_with_expected_sha(
         });
     }
 
-    let (has_reshade, has_vise) = copy_enabled_vault_to_staging(&vault, &staging)?;
+    let (_has_reshade, has_vise) = copy_enabled_vault_to_staging(&vault, &staging)?;
     if let Some(ref dll) = arabic_dll {
         stage_active_arabic_into_staging(&arab, &staging, dll)?;
     }
     Ok(ModLaunchPlan::ModsOn {
         mods_dir: staging,
         arabic_dll,
-        reshade_plus_vise: has_reshade && has_vise,
+        has_vise,
     })
 }
 
@@ -3489,7 +3579,7 @@ mod tests {
         );
         assert!(!mods_dir.join("locales/ar.json").exists());
         assert_eq!(
-            fs::read_to_string(mods_dir.join("MangoMenu/locales/ar-SA.ini")).unwrap(),
+            fs::read_to_string(mods_dir.join("plugins/MangoMenu/locales/ar-SA.ini")).unwrap(),
             "new=mango\n"
         );
 
@@ -3499,14 +3589,18 @@ mod tests {
             b"{\"user\":\"custom\"}",
         )
         .unwrap();
-        fs::write(mods_dir.join("MangoMenu/locales/ar-SA.ini"), b"user=custom\n").unwrap();
+        fs::write(
+            mods_dir.join("plugins/MangoMenu/locales/ar-SA.ini"),
+            b"user=custom\n",
+        )
+        .unwrap();
         upgrade_bundled_arabic_locales(&mods_dir, &presets_dir).unwrap();
         assert_eq!(
             fs::read_to_string(mods_dir.join("plugins/locales/ar.json")).unwrap(),
             "{\"user\":\"custom\"}"
         );
         assert_eq!(
-            fs::read_to_string(mods_dir.join("MangoMenu/locales/ar-SA.ini")).unwrap(),
+            fs::read_to_string(mods_dir.join("plugins/MangoMenu/locales/ar-SA.ini")).unwrap(),
             "user=custom\n"
         );
 
@@ -3587,19 +3681,19 @@ mod tests {
         // Enable MangoMenu and add a user config file that must survive switching.
         let r1 = builtin_menu_set_enabled_inner(&mods_dir, &presets, "mango-menu", true).unwrap();
         assert!(r1.conflict_switched.is_none());
-        assert!(mods_dir.join("MangoMenu.asi").is_file());
-        assert!(mods_dir.join("MangoMenu/locales/ar-SA.ini").is_file());
-        fs::write(mods_dir.join("MangoMenu/settings.ini"), b"user=keep\n").unwrap();
+        assert!(mods_dir.join("plugins/MangoMenu.asi").is_file());
+        assert!(mods_dir.join("plugins/MangoMenu/locales/ar-SA.ini").is_file());
+        fs::write(mods_dir.join("plugins/MangoMenu/settings.ini"), b"user=keep\n").unwrap();
 
         // Switch to VISE Menu: MangoMenu disabled first, companions stashed, user config kept.
         let r2 = builtin_menu_set_enabled_inner(&mods_dir, &presets, "vise-menu", true).unwrap();
         assert_eq!(r2.conflict_switched.as_deref(), Some("MangoMenu.asi"));
-        assert!(!mods_dir.join("MangoMenu.asi").exists());
+        assert!(!mods_dir.join("plugins/MangoMenu.asi").exists());
         assert!(mods_dir.join("disabled/MangoMenu.asi").is_file());
         assert!(mods_dir
             .join("disabled/.builtin-companions/mango-menu/MangoMenu/locales/ar-SA.ini")
             .is_file());
-        let mango_ini = fs::read_to_string(mods_dir.join("MangoMenu/settings.ini")).unwrap();
+        let mango_ini = fs::read_to_string(mods_dir.join("plugins/MangoMenu/settings.ini")).unwrap();
         assert!(mango_ini.contains("user=keep\n"), "{mango_ini}");
         assert!(mods_dir.join("plugins/vise-menu.asi").is_file());
         assert!(mods_dir.join("plugins/locales/ar.json").is_file());
@@ -3613,7 +3707,7 @@ mod tests {
         assert!(err.contains("SHA-256 mismatch"), "{err}");
         assert!(mods_dir.join("plugins/vise-menu.asi").is_file());
         assert!(mods_dir.join("plugins/locales/ar.json").is_file());
-        assert!(!mods_dir.join("MangoMenu.asi").exists());
+        assert!(!mods_dir.join("plugins/MangoMenu.asi").exists());
     }
 
     #[test]
@@ -3672,10 +3766,17 @@ mod tests {
             "keep=1\n"
         );
 
-        // With all_off = false: relocates root vise-menu.asi into plugins/.
+        // With all_off = false: relocates root vise-menu.asi, MangoMenu.asi, and MangoMenu/ assets into plugins/.
+        fs::write(mods_dir.join("MangoMenu.asi"), b"old-root-mango").unwrap();
         migrate_legacy_builtin_menus(&mods_dir, &presets, false).unwrap();
         assert!(!mods_dir.join("vise-menu.asi").exists());
         assert_eq!(fs::read(mods_dir.join("plugins/vise-menu.asi")).unwrap(), vise_new);
+        assert!(!mods_dir.join("MangoMenu.asi").exists());
+        assert_eq!(fs::read(mods_dir.join("plugins/MangoMenu.asi")).unwrap(), mango_new);
+        assert_eq!(
+            fs::read_to_string(mods_dir.join("plugins/MangoMenu/settings.ini")).unwrap(),
+            "keep=1\n"
+        );
     }
 
     #[test]
@@ -3826,7 +3927,7 @@ mod tests {
             ModLaunchPlan::ModsOn {
                 mods_dir,
                 arabic_dll,
-                reshade_plus_vise,
+                has_vise,
             } => {
                 assert_eq!(
                     fs::canonicalize(&mods_dir).unwrap(),
@@ -3836,7 +3937,7 @@ mod tests {
                     fs::canonicalize(arabic_dll.expect("expected arabic dll")).unwrap(),
                     fs::canonicalize(arab.join("gta6_arabic_fr.dll")).unwrap()
                 );
-                assert!(reshade_plus_vise);
+                assert!(has_vise);
             }
             other => panic!("expected ModsOn, got {other:?}"),
         }
@@ -3864,7 +3965,7 @@ mod tests {
             ModLaunchPlan::ModsOn {
                 ref mods_dir,
                 ref arabic_dll,
-                reshade_plus_vise,
+                has_vise,
             } => {
                 assert_eq!(
                     fs::canonicalize(mods_dir).unwrap(),
@@ -3874,7 +3975,7 @@ mod tests {
                     fs::canonicalize(arabic_dll.as_ref().expect("expected arabic dll")).unwrap(),
                     fs::canonicalize(arab.join("gta6_arabic_subs.dll")).unwrap()
                 );
-                assert!(reshade_plus_vise);
+                assert!(has_vise);
             }
             ref other => panic!("expected ModsOn, got {other:?}"),
         }
@@ -3903,20 +4004,47 @@ mod tests {
         let staging = mods_staging_dir(&root);
         let vault = mods_vault_dir(&root);
         fs::create_dir_all(staging.join("MangoMenu")).unwrap();
-        fs::create_dir_all(staging.join("plugins")).unwrap();
+        fs::create_dir_all(staging.join("plugins/MangoMenu")).unwrap();
         fs::create_dir_all(&vault).unwrap();
         fs::write(staging.join("user.ini"), b"v=2\n").unwrap();
         fs::write(staging.join("MangoMenu/cfg.txt"), b"ok\n").unwrap();
+        fs::write(staging.join("plugins/MangoMenu/settings.ini"), b"lang=ar\n").unwrap();
         fs::write(staging.join("plugins/p.json"), b"{}").unwrap();
         fs::write(staging.join("gta6_arabic_fr.ini"), b"skip").unwrap();
 
         sync_back_and_clean_staging(&root, None, &ModLaunchPlan::Vanilla).unwrap();
         assert_eq!(fs::read_to_string(vault.join("user.ini")).unwrap(), "v=2\n");
         assert_eq!(fs::read_to_string(vault.join("MangoMenu/cfg.txt")).unwrap(), "ok\n");
+        assert_eq!(
+            fs::read_to_string(vault.join("plugins/MangoMenu/settings.ini")).unwrap(),
+            "lang=ar\n"
+        );
         assert_eq!(fs::read_to_string(vault.join("plugins/p.json")).unwrap(), "{}");
         assert!(!vault.join("gta6_arabic_fr.ini").exists());
         assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_standard_mods_dir_prefers_resource_dir_with_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _) = setup(root.path());
+        let fallback = root.path().join("presets").join("standard-mods");
+        let res = root.path().join("res");
+        let bundled = res.join("presets").join("standard-mods");
+
+        // Without manifest.json in resource_dir, fall back to port_root.
+        fs::create_dir_all(&bundled).unwrap();
+        assert_eq!(resolve_standard_mods_dir(&config, Some(&res)).unwrap(), fallback);
+
+        // Once manifest.json is present in resource_dir, prefer the bundled copy.
+        fs::create_dir_all(bundled.join("builtin-menus")).unwrap();
+        fs::write(
+            bundled.join("builtin-menus").join("manifest.json"),
+            b"{\"schemaVersion\":1,\"files\":{}}",
+        )
+        .unwrap();
+        assert_eq!(resolve_standard_mods_dir(&config, Some(&res)).unwrap(), bundled);
     }
 
     #[test]
@@ -3938,11 +4066,18 @@ mod tests {
         let on = env_for_launch_plan(&ModLaunchPlan::ModsOn {
             mods_dir: PathBuf::from("C:/p/mods"),
             arabic_dll: Some(PathBuf::from("C:/ar/gta6_arabic_fr.dll")),
-            reshade_plus_vise: true,
+            has_vise: true,
         });
         assert!(on.contains(&("LARP_MODS_DIR", "C:/p/mods".to_string())));
         assert!(on.contains(&("LARP_ONLY_MODS_DIR", "1".to_string())));
-        assert!(on.contains(&("VISE_MENU_OVERLAY", "dx12".to_string())));
+        assert!(on.contains(&("VISE_MENU_OVERLAY", "d3d11".to_string())));
         assert!(!on.iter().any(|(k, _)| *k == "LARP_ARABIC_DLL"));
+
+        let no_vise = env_for_launch_plan(&ModLaunchPlan::ModsOn {
+            mods_dir: PathBuf::from("C:/p/mods"),
+            arabic_dll: None,
+            has_vise: false,
+        });
+        assert!(!no_vise.iter().any(|(k, _)| *k == "VISE_MENU_OVERLAY"));
     }
 }

@@ -1,0 +1,291 @@
+# Kerosene weapon list: 0xHASH|English name (from the game's own weapon text table; the menu shows only
+# hashes the running game accepts as weapons, IS_WEAPON_VALID). Add lines to add weapons.
+0x7D031916|.22 LR
+0xD733B1A7|.338 Magnum
+0x92F5E3A1|.357 Magnum
+0x3CCE9A46|.38 Special
+0xFF62BC03|.380 Cal
+0x88DF12FD|.44 Magnum
+0x48E84F9C|.45 Cal
+0xECD5BD09|.50 BFG
+0x3053EF4E|.50 Cal Pistol
+0x9CC2B16E|.50 Magnum
+0x2107ACB4|12-Gauge
+0x01A40E9B|3-Round Burst
+0x6D5E5545|40mm Grenade
+0x2677C539|5.56×45mm
+0x3C4658E4|5.7×28mm
+0xA92F0EF8|6.5mm
+0xC9112B30|66mm Rocket
+0x592042F5|7.62×39mm
+0x3E023216|7.62×51mm
+0x7B7A2465|9mm
+0xD20C3144|AdB FRA
+0xD1882243|AdB M350
+0x78F78BAD|AdB PD-90
+0x534C170A|Advanced Sniper Rifle
+0xA856495A|Aluminum Bat
+0x61C6EF2D|Armurerie de Belgique
+0x2AC4081F|Arras
+0x9C7767FE|Arras Bullhead
+0xCECD88AB|Arras Flasher
+0xA8E92E55|Assault Machine Gun
+0xA13BCF8E|Assault Rifle
+0xB935906B|Assault Rifle
+0xE9203A47|Assault Rifle
+0xDBF16A2E|Assault SMG
+0x886950EC|Auto Shotgun
+0xB6617F6E|Automatic Pistol
+0x5EA6E528|BZI Vatra
+0x185AE7B8|Baseball Bat
+0x29E48687|Baseball Bat
+0x665A20B5|Basketball
+0x304358ED|Baton
+0x433E022D|Battle Rifle
+0x9B1C613C|Binoculars
+0x848F20FB|Bohemia Zbraň Industries
+0x74C2BED3|Bolt Action
+0x901E5FDC|Boomer Launcher
+0xE9578D10|Brass Knuckles
+0x318E1251|Break Action
+0xA50E7DA7|Bullhead Speargun
+0xCD64ED9F|Bullpup Rifle
+0xBB05E17E|Burst Pistol
+0x8D6185FC|Bushcraft Knife
+0xA6023444|Camera
+0xB4CEB6BD|Carbine Rifle
+0x98E79C22|Chef's Knife
+0x3BB4EDF6|Claw Hammer
+0x573FE73A|Claw Hammer
+0xF59F9D17|Claw Hammer
+0xD5B28DE0|Cleaver
+0x92B24A47|Club Hammer
+0x0EF7F5B4|Coil
+0xF591E1D5|Coil Shocker
+0x4969611C|Combat Knife
+0xB2051B12|Combat Machine Gun
+0x0A1A9ED3|Combat Rifle
+0x5C8D3FBB|Combat SMG
+0xF83634D3|Combat Shotgun
+0xDE4AFAD0|Combat Sniper Rifle
+0x88996B66|Compact Assault Rifle
+0xC92DC245|Compact Grenade Launcher
+0x23046C43|Compact Military SMG
+0xC911BFE8|Compact Pistol
+0x7351511C|Compact Revolver
+0x820C695B|Comshot 12 Shotgun
+0xD39BACD9|Crowbar
+0xCC393D09|Deever Tech
+0x3B209582|Deever Tech DSG
+0xF8633A63|Deever Tech DSG SMG
+0x7115D13A|Deever Tech GLR40
+0xEC26DA4A|Diving Knife
+0x9BADFC50|Double Action Revolver
+0xB4465A0D|Double Barrel Sawed-Off
+0xD5CBE3C6|Double Barrel Shotgun
+0x6B44EFE1|Driver
+0x2F756162|Duke
+0x63701876|Duke 1922
+0x79ED8F18|Duke 1922 Pistol
+0x298D4E30|Duke 556
+0x54BE4720|Duke 556 Assault Rifle
+0x63900E61|Duke Mustang .357
+0x98FD64C0|Duke Mustang .357 Revolver
+0xBB98E9A9|EDC Knife
+0xB77A8708|Easter Egg
+0x9A4E3D8B|FF-50 Sniper
+0xE41ED6A6|FF-SR Sniper
+0xF6850EB5|FRA Assault Rifle
+0xF6F083A9|Fairview FF-50
+0x2F824957|Fairview FF-SR
+0x06A216BD|Fairview Firearms
+0x29EB8AE0|Fairview Kalinga .50
+0x1F1A340C|Fillet Knife
+0xCCCA787D|Fishing Rod
+0x82ACE2D4|Flash Grenade
+0xE2256499|Flasher Flare Gun
+0xEBA4BBDE|Flashlight
+0x300AEA9F|Football
+0x322939ED|Fortune & Son
+0x73C0E6BD|Fortune & Son Gorse 425
+0x13A8DC79|Fortune & Son Laird 350
+0xF238661C|Fortune & Son Moreland 850
+0xC24E18BF|Frag Grenade
+0x900714B7|Full Auto
+0xBC1A27DB|GLR40 Launcher
+0xA2FB1CAE|Gas Can
+0x3AA9EF96|Girardi
+0x2E40179C|Girardi AZ1200
+0xDA8C5BF2|Girardi AZ1200 Shotgun
+0xB46F4EFE|Girardi ES18
+0xBA57F42A|Girardi ES18 Pistol
+0x362C337E|Girardi ES9
+0x7A06F871|Girardi ES9 Pistol
+0xA4C51AAE|Girardi Super400
+0x90617EE6|Girardi Super400 Shotgun
+0x218CBD7D|Girardi Verro
+0x1E83BCDB|Girardi Verro Shotgun
+0x0208AC5F|Golf Club
+0x1D1EABBB|Golf Club
+0x2B14D923|Golf Club
+0x6D3C24F6|Golf Club
+0x74FBF8D2|Golf Club
+0x7C9988A1|Goodwin
+0x8A47693C|Goodwin Comshot 12
+0xF2FB85F4|Goodwin LMG 6
+0x57B99612|Gorse 425 Shotgun
+0x29A36C83|H&L .38 Revolver
+0xFA94B2A7|H&L Mediator Rifle
+0x57F8C9B6|H&L Morgan Revolver
+0x86F4CC1D|H-AT Launcher
+0xC9B42369|Hammer
+0x1FEF3CBD|Hauners H-AT
+0xE62BE403|Hauners Industries
+0xC46868A4|Hawk & Little
+0xB0942FB7|Hawk & Little .38
+0xE685E32F|Hawk & Little Mediator
+0x796A1F2A|Hawk & Little Morgan
+0xEF095C0C|Heathen Assault Rifle
+0x8FC7EF8A|Heavy Pistol
+0x3058D715|Heavy Revolver
+0x4CAA58EA|Heavy SMG
+0x3FE3E5E2|Heavy Shotgun
+0xBD56DB74|Heavy Sniper Rifle
+0x9DCF0EA2|Hillinger
+0x9A605B86|Hillinger Boomer
+0x1CDD313E|Hillinger Heathen
+0xACBF3E81|Hillinger M306
+0xCF339C0D|Hillinger M306 TMR
+0x6B992EEE|Hunting Knife
+0xD9B59571|Hunting Sniper Rifle
+0xC85C8AB8|Iron
+0xA4C79BDE|KVGA-12 Shotgun
+0xE1697765|KZ-59 Assault Rifle
+0x83E01A9B|Kalinga .50 Pistol
+0x247975D7|Klose
+0x5875B5DC|Klose K17
+0x58A6DAA2|Klose K17 MCD
+0xA3A53E1C|Klose K17 MCD Pistol
+0x857A5CD9|Klose K17 Pistol
+0x6A3089E9|Knife
+0xC856ABDF|Kozlov
+0x01B42DD9|Kozlov Hind
+0xFE23E55B|Kozlov Hind Assault Rifle
+0x62315124|Kozlov KVGA-12
+0x5DD5E66D|Kozlov KZ-59
+0x331E81BD|LMG 6 Machine Gun
+0x55230E04|Laird 350 Sniper
+0x9232EFAB|Launcher
+0xFE4F1686|M306 Rifle
+0x260E29A8|M306 TMR Rifle
+0xA1A410AF|M350 LMG
+0x731A673B|MK Longshot Shotgun
+0xAFA633BB|MK Shortstraw Shotgun
+0xED6E6008|Machete
+0xAA6E1BAB|Machine Gun
+0x91565D94|Machine Pistol
+0xEAF37D56|Magnum Revolver
+0x72E7B75C|Mallet
+0x49C9C264|Marksman Elite Rifle
+0x5CDDCF5F|Marksman Rifle
+0x49B20F3C|Mason & Keen
+0x6EE185AC|Mason & Keen Longshot
+0xDD26FA33|Mason & Keen Shortstraw
+0xD17E2826|Metal Detector
+0x34AF1DB6|Micro SMG
+0x72D1DA9D|Military Pistol
+0xD993F28B|Military SMG
+0x9BFBEA47|Mini Football
+0x5B5C4885|Mini Putter
+0x517AB3F0|Molotov
+0x0CFB4649|Moreland 850 Shotgun
+0xBD7738E4|Nipper .38 Pistol
+0xE8200B5D|PD-90 SMG
+0x2EDAFB4B|Pipe
+0x2ADA4BA0|Pipe Wrench
+0xDC972F17|Pipe Wrench
+0x7F0243FE|Pistol
+0xBA5C92A6|Pistol
+0x25DCBACC|Pool Cue
+0x015ED820|Pump Action
+0xF802B279|Pump Action Shotgun
+0x2874E26D|Putter
+0x0D8D730A|Revolver
+0xFFE8A461|Rocket Launcher
+0xBCE93FE3|Rotary Grenade Launcher
+0x062A5E7F|SM-69 Sniper
+0xBCD8E602|SMG
+0x7B06C824|SMS-01 Sniper
+0xF0322204|Schlamm
+0x9FCAD864|Schlamm DRX
+0x61608186|Schlamm DRX Pistol
+0x42A2194A|Schlamm DW-9
+0x457BFA09|Schlamm DW-9 SMG
+0xE1FD32E0|Scorpio
+0xA96D4140|Scorpio Akulus
+0x0905EDB5|Scorpio Akulus Revolver
+0xA0F6D6A7|Scorpio Nipper .38
+0xD8C4E146|Semi-Auto
+0x47DA1DB2|Semi-Auto Shotgun
+0xD75ABF0B|Semi-Auto Stubby Shotgun
+0xC79AFBE5|Service Pistol
+0x5BCC9B46|Shocker Stun Gun
+0x4ACFC529|Shotgun
+0xE33BF980|Shotgun
+0xFB1F3128|Shovel
+0xF8F8C23C|Shrewsbury
+0x3A7F4DE1|Shrewsbury Drifter
+0xCF54BB17|Shrewsbury Drifter Shotgun
+0xF6A49C8C|Shrewsbury Hobo
+0x07CF1F5A|Shrewsbury Hobo Shotgun
+0x3DB03763|Shrewsbury SM-69
+0xC4E9D4ED|Shrewsbury SMS-01
+0x862CAD44|Single Shot
+0x027DF103|Sledgehammer
+0x369B15FB|Small Game Rifle
+0xF31CA13A|Small Game Rifle
+0xC5377222|Sniper Rifle
+0x44B3E022|Spade
+0xD25BA34B|Special Carbine
+0x1EA1A5F8|Special Revolver
+0x3A06D479|Sporting Sawed-Off
+0x9FEF19BC|Sporting Shotgun
+0x40A09237|Sporting Sniper Rifle
+0x25EAE03C|Sticky Bomb
+0x632318EC|Stubby Shotgun
+0xA17B7528|Survival Knife
+0x3DEF9F33|Switchblade
+0x3AE85D33|Tactical Pistol
+0x0E1E5FB9|Tactical Rifle
+0x8B79A666|Tactical Rifle
+0xD61F5F2D|Tactical SMG
+0x7B806ACE|Tennis Racket
+0xC64CC482|Torque Wrench
+0x7DA48F3F|Type 9 SMG
+0x5595784F|Unarmed
+0xAC7C117B|VF-G1 Assault Rifle
+0x4BEF5D10|VF5 SMG
+0x7074FFEF|VF5C SMG
+0x24784CF6|Vatra SMG
+0x8A545EC9|Vegetable Knife
+0xC35C9BF1|Volleyball
+0xF52B6B10|Vom Feuer
+0xB371B958|Vom Feuer VF-G1
+0x9B877501|Vom Feuer VF5
+0xEDDA1BF8|Vom Feuer VF5C
+0x243A8090|W-10 SMG
+0x7537DA1A|W-14 Rifle
+0x2B9F448B|W-22 Small Game Rifle
+0xF30B0622|WCR1 Compact Revolver
+0x83B39584|Wedge
+0x48281305|Wheee Disc
+0x2E304DF6|Wortham
+0x241C85A2|Wortham W-10
+0x77080F3E|Wortham W-14
+0x5694B416|Wortham W-22
+0x40C2BFB8|Wortham WCR1
+0x4F9E6ACE|Wrench
+0x535741A4|Wrench
+0x6531E559|Wrench
+0xE39FFE2C|Zhang Wu
+0x817F229B|Zhang Wu Type 9

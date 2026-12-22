@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DukkanGamesLauncher",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "identifier": "com.dukkangames.launcher",
   "build": {
     "frontendDist": "../dist",
@@ -32,6 +32,9 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "resources": {
+      "../presets/standard-mods": "presets/standard-mods"
+    },
     "icon": ["icons/icon.ico"],
     "publisher": "Dukkan Games",
     "copyright": "Copyright (c) 2026 Dukkan Games",

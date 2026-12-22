@@ -1,0 +1,54 @@
+{
+    "schemaVersion":  1,
+    "viseVersion":  "0.9.1",
+    "files":  {
+                  "builtin-menus/mango-menu/MangoMenu.asi":  {
+                                                                 "sha256":  "e7464ed9634fadfaa94a010bf850987fa1e5e578121b3da66f83401706a209e5",
+                                                                 "sizeBytes":  4990976
+                                                             },
+                  "builtin-menus/vise-menu/vise-menu.asi":  {
+                                                                "sha256":  "2db1ee354daaa26da6d6926f8d8605871d31ad52980ad22fe6a9105eb92f1ddc",
+                                                                "sizeBytes":  6422016
+                                                            },
+                  "companions/mango-menu/MangoMenu/locales/ar-SA.ini":  {
+                                                                            "sha256":  "f4b89154a022648367cb6d02a7ac9083b604cc596bd29375413afabcc95309c5",
+                                                                            "sizeBytes":  14274
+                                                                        },
+                  "companions/mango-menu/MangoMenu/locales/en-US.ini":  {
+                                                                            "sha256":  "95b60abe53815b063c88679236be3223f754f889eee8e31ef1ad97b028616454",
+                                                                            "sizeBytes":  981383
+                                                                        },
+                  "companions/vise-host/ViceHook.dll":  {
+                                                            "sha256":  "ab2a948e8aa4b2234919019424a8c4e48b09f4d5c75a05028a805569c3785789",
+                                                            "sizeBytes":  644608
+                                                        },
+                  "companions/vise-host/profiles/1.0.2.1.json":  {
+                                                                     "sha256":  "4716aff968e8541f5920d983673c901961a6a1db96353110e928ff70d6bdfa22",
+                                                                     "sizeBytes":  16974
+                                                                 },
+                  "companions/vise-host/profiles/natives.1.0.2.1.json":  {
+                                                                             "sha256":  "2ae5631f14f1c71ba3309ec6371226841128af288c10c6068c3819b2e24e15fd",
+                                                                             "sizeBytes":  910645
+                                                                         },
+                  "companions/vise-host/vise-bundle.json":  {
+                                                                "sha256":  "08109d2135811e528fe01d259e0f4468463efd8bc6f3a6a79fb7a44527a3c7ea",
+                                                                "sizeBytes":  672
+                                                            },
+                  "companions/vise-host/vise.ini":  {
+                                                        "sha256":  "aa129aa6a7d68683556f05003afb5d89e9786c038587ccf48191b9b4a7886ee4",
+                                                        "sizeBytes":  125
+                                                    },
+                  "companions/vise-host/vise_core.dll":  {
+                                                             "sha256":  "b461c2d9bac32926d1c7d84f6119f20c34b70f283b6fb844102ea81044ece710",
+                                                             "sizeBytes":  3602944
+                                                         },
+                  "companions/vise-menu/locales/ar.json":  {
+                                                               "sha256":  "9117f64bee6337e9fa1b14ed1b2c63c0f8792bf8465ead618d45f8c5a884ba8e",
+                                                               "sizeBytes":  13062
+                                                           },
+                  "xinput1_4.dll":  {
+                                        "sha256":  "d7c99836d98ddc784b886c10105c8ab752dec76d12a0f8d34f92ee90670cac50",
+                                        "sizeBytes":  147968
+                                    }
+              }
+}

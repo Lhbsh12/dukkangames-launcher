@@ -375,7 +375,7 @@ const PACKAGES: &[Package] = &[
         title: "Universal MFG-Unlocker 1.7.3",
         detail: "Enables DLSS frame generation on RTX 20, 30 and 40 series cards.",
         folder: "mfg",
-        optional: false,
+        optional: true,
         source: Source::Archive {
             url: "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip",
             pin: Some("004a22747fd00aa0ea906b5d9a6f2f7ef35578631b7f3849da73cba811cd1222"),
@@ -894,7 +894,7 @@ mod tests {
     use serde_json::{json, to_value};
 
     #[test]
-    fn windows_catalog_separates_nine_core_and_three_optional_packages() {
+    fn windows_catalog_separates_eight_core_and_four_optional_packages() {
         let expected = [
             ("agility", "D3D12", false, "D3D12Core.dll LICENSE.txt"),
             ("sdl", "", false, "SDL3.dll sdl3-license.txt"),
@@ -924,11 +924,11 @@ mod tests {
                 false,
                 "sl.interposer.dll sl.common.dll sl.dlss_g.dll sl.reflex.dll sl.pcl.dll nvngx_dlssg.dll",
             ),
-            ("mfg", "mfg", false, "MFGUnlocker.dll"),
+            ("mfg", "mfg", true, "MFGUnlocker.dll"),
         ];
         let missing = list(None);
         assert_eq!(missing.len(), expected.len());
-        assert_eq!(bulk_packages().count(), 9);
+        assert_eq!(bulk_packages().count(), 8);
         for (item, (id, folder, optional, names)) in missing.iter().zip(expected) {
             assert_eq!((item.id, item.folder, item.optional), (id, folder, optional));
             assert_eq!(item.missing, names.split_whitespace().collect::<Vec<_>>());
@@ -947,7 +947,7 @@ mod tests {
         let latewarp = lookup("dlss-latewarp").unwrap();
         assert_ne!(signed.members[0].sha256, compat.members[0].sha256);
         assert!(bulk_packages().any(|p| p.id == "dlss"));
-        assert!(bulk_packages().any(|p| p.id == "mfg"));
+        assert!(!bulk_packages().any(|p| p.id == "mfg"));
         for package in [signed, compat, latewarp] {
             assert!(package.optional);
             assert!(!bulk_packages().any(|p| p.id == package.id));

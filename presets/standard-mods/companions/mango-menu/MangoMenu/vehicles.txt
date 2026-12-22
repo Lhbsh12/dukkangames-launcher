@@ -1,0 +1,373 @@
+# Kerosene vehicle list: category|model name  (64-bit key = low 64 bits of MurmurHash3_x64_128(seed 0) of the
+# lower-case name, computed by the plugin). All 327 vehicle models of GTA VI 1.0.2.1, in the game's own categories:
+# the archive each model's body sits in (levels/americas/vehicles/vehicles_<category>.rpf), read from the game files
+# with research/vehicles/extract_vehicle_data.cmd (tools/extract_models.py). Helicopters and planes share one archive.
+# Optional third column overrides the key: category|name|0x0123456789ABCDEF
+Super|emerus||title=Emerus
+Super|furia||title=Furia
+Super|tempesta||title=Tempesta
+Super|thrax||title=Thrax
+Super|vitello||title=Vitello
+Super|zorrusso||title=Zorrusso
+Super|coquette4|0x96F79E5E3405B7E9|name=Coquette (Wrapped);presets=0x5D4BA9DE,0x2ADF61F5
+Super|tempesta|0xC5DFEB180225A12A|name=Tempesta (Wrapped);presets=0x015C91B5,0x62E1CF09
+Super|tempesta|0xC5DFEB180225A12A|name=Tempesta (Black);presets=0x691E2C3B
+Sports|banshee||title=Banshee
+Sports|carbonizzare||title=Carbonizzare
+Sports|comet7||title=Comet S2
+Sports|cometretro||title=Comet (1988)
+Sports|coquette||title=Coquette
+Sports|coquette4||title=Coquette D10
+Sports|elegy||title=Elegy (1990)
+Sports|growler||title=Growler
+Sports|italirsx||title=Itali RSX
+Sports|jugular||title=Jugular
+Sports|neon||title=Neon
+Sports Classics|cheetah2||title=Cheetah (1995)
+Sports Classics|coquette2||title=Coquette (1964)
+Sports Classics|devanity||title=Devanity (1959)
+Sports Classics|impaler6||title=Impaler (1980)
+Sports Classics|infernus2||title=Infernus (1996)
+Sports Classics|lasso||title=Lasso (1990)
+Sports Classics|mambagt||title=Mamba GT (1964)
+Sports Classics|manana||title=Manana (1977)
+Sports Classics|parkland||title=Parkland (1971)
+Sports Classics|sentinelclassic2||title=Sentinel (1985)
+Sports Classics|stanier55||title=Stanier (1955)
+Sports Classics|sungrazer||title=Sungrazer (1961)
+Sports Classics|woodland||title=Woodland (1985)
+Sports Classics|wymankitcar||title=Kit Car
+Muscle|buccaneer||title=Buccaneer (1965)
+Muscle|chino||title=Chino (1965)
+Muscle|deviant||title=Deviant (1972)
+Muscle|dominator||title=Dominator
+Muscle|dominator9||title=Dominator GT
+Muscle|dominatorclassic||title=Dominator (1965)
+Muscle|gauntlet4||title=Gauntlet Hellfire
+Muscle|gauntlet5||title=Gauntlet Custom (1969)
+Muscle|phoenix||title=Phoenix (1977)
+Muscle|ruiner||title=Ruiner (1982)
+Muscle|stallion||title=Stallion (1968)
+Muscle|transgressor||title=Transgressor (1967)
+Muscle|tulip||title=Tulip (1972)
+Muscle|tulip2||title=Tulip M-100 (1978)
+Muscle|vamos||title=Vamos (1974)
+Coupes & Sedans|akane||title=Akane
+Coupes & Sedans|animus||title=Animus
+Coupes & Sedans|arcturus||title=Arcturus (1993)
+Coupes & Sedans|asterope2||title=Asterope GZ
+Coupes & Sedans|blista2||title=Blista (1985)
+Coupes & Sedans|bogan||title=Bogan
+Coupes & Sedans|buffalo||title=Buffalo (2007)
+Coupes & Sedans|buffalo6||title=Buffalo (2019)
+Coupes & Sedans|chavosxs||title=Chavos XS
+Coupes & Sedans|cypher||title=Cypher
+Coupes & Sedans|dominator7||title=Dominator ASP
+Coupes & Sedans|drafter||title=8F Drafter
+Coupes & Sedans|emperor||title=Emperor (1985)
+Coupes & Sedans|feroci||title=Feroci (1998)
+Coupes & Sedans|fr36||title=FR36
+Coupes & Sedans|futo||title=Futo (1985)
+Coupes & Sedans|greta||title=Greta
+Coupes & Sedans|grouse||title=Grouse (1992)
+Coupes & Sedans|hermes||title=Hermes (1950)
+Coupes & Sedans|hustler||title=Hustler (1932)
+Coupes & Sedans|impaler5||title=Impaler SZ (1995)
+Coupes & Sedans|intruder||title=Intruder
+Coupes & Sedans|jubilee||title=Jubilee
+Coupes & Sedans|lowline||title=Lowline
+Coupes & Sedans|meritlx||title=Impaler (2020)
+Coupes & Sedans|paragon||title=Paragon
+Coupes & Sedans|penumbra||title=Penumbra
+Coupes & Sedans|penumbraff||title=Penumbra FF (1997)
+Coupes & Sedans|pmp700||title=PMP 700
+Coupes & Sedans|primo||title=Primo
+Coupes & Sedans|raiden||title=Raiden
+Coupes & Sedans|schafter3||title=Schafter V12
+Coupes & Sedans|schafters||title=Schafter S
+Coupes & Sedans|schutzen||title=Schutzen
+Coupes & Sedans|slamvan||title=Slamvan (1956)
+Coupes & Sedans|stanier||title=Stanier (1998)
+Coupes & Sedans|stanierg2||title=Stanier G2
+Coupes & Sedans|sugoi||title=Sugoi
+Coupes & Sedans|sultan||title=Sultan
+Coupes & Sedans|tailgater2||title=Tailgater S
+Coupes & Sedans|vectre||title=Vectre
+Coupes & Sedans|vigero3||title=Vigero ZX Convertible
+Coupes & Sedans|vstr||title=V-STR
+Coupes & Sedans|willard||title=Willard
+Coupes & Sedans|windsor2||title=Windsor Drop
+Coupes & Sedans|zion2||title=APOC
+SUVs & Pickups|aleutian||title=Aleutian
+SUVs & Pickups|allander||title=Allander
+SUVs & Pickups|astron||title=Astron
+SUVs & Pickups|baller2||title=Baller
+SUVs & Pickups|baller8||title=Baller ST-D
+SUVs & Pickups|bison||title=Bison
+SUVs & Pickups|bison1800||title=Bison 1800
+SUVs & Pickups|bison3800||title=Bison 3800
+SUVs & Pickups|bison900||title=Bison 900 (1995)
+SUVs & Pickups|bobcatxl||title=Bobcat XL (1984)
+SUVs & Pickups|caracara4x4||title=Caracara 4x4
+SUVs & Pickups|cavalcade3||title=Cavalcade XL
+SUVs & Pickups|contender||title=Contender
+SUVs & Pickups|crawler||title=Crawler (1982)
+SUVs & Pickups|declasse500||title=Bobcat 500 (1955)
+SUVs & Pickups|dorado||title=Dorado
+SUVs & Pickups|dubsta||title=Dubsta
+SUVs & Pickups|ganado||title=Ganado (1970)
+SUVs & Pickups|granger||title=Granger
+SUVs & Pickups|granger3600lx||title=Granger 3600LX
+SUVs & Pickups|gresleyxt||title=Gresley XT
+SUVs & Pickups|hellion||title=Hellion (1995)
+SUVs & Pickups|kamacho||title=Kamacho
+SUVs & Pickups|landstalker2||title=Landstalker XL
+SUVs & Pickups|montagne||title=Montagne
+SUVs & Pickups|montagnepu||title=Montagne Pickup
+SUVs & Pickups|montagnexl||title=Montagne XL
+SUVs & Pickups|picador||title=Picador (1972)
+SUVs & Pickups|rancher||title=Rancher (1986)
+SUVs & Pickups|rebel||title=Rebel (1984)
+SUVs & Pickups|reblagts||title=Rebla GTS
+SUVs & Pickups|reclaimer||title=Reclaimer
+SUVs & Pickups|reclaimerclassic||title=Reclaimer (1970)
+SUVs & Pickups|riata||title=Riata
+SUVs & Pickups|riataclassic||title=Riata (1970)
+SUVs & Pickups|sandking_4dr||title=Sandking XL
+SUVs & Pickups|sandkingxt||title=Sandking XT
+SUVs & Pickups|toros||title=Toros
+SUVs & Pickups|walton||title=Walton (1981)
+SUVs & Pickups|xls||title=XLS
+SUVs & Pickups|yosemite||title=Yosemite (1967)
+SUVs & Pickups|yosemite1500||title=Yosemite 1500
+Off-Road|bandito||title=Bandito (1977)
+Off-Road|bfinjection4||title=Injection (1973)
+Off-Road|bison4||title=Bison (1995)
+Off-Road|blast||title=Blast
+Off-Road|blazer4||title=Street Blazer
+Off-Road|dominatorbuggy||title=Dominator Buggy (1967)
+Off-Road|marshall||title=Marshall
+Off-Road|mesa||title=Mesa
+Off-Road|outlaw||title=Outlaw
+Off-Road|swamp||title=Swamp Blaster
+Off-Road|verus||title=Verus
+Off-Road|wastelander||title=Wastelander
+Motorcycles & Bicycles|alvinov1||title=Alvino V1
+Motorcycles & Bicycles|aphid||title=Aphid
+Motorcycles & Bicycles|avarus||title=Avarus
+Motorcycles & Bicycles|bmx||title=BMX
+Motorcycles & Bicycles|carbonrs||title=Carbon RS
+Motorcycles & Bicycles|cliffhanger||title=Cliffhanger (1972)
+Motorcycles & Bicycles|cruiser||title=Cruiser
+Motorcycles & Bicycles|crusher||title=Crusher
+Motorcycles & Bicycles|double||title=Double-T
+Motorcycles & Bicycles|eboost||title=FAN-E
+Motorcycles & Bicycles|enduro||title=Enduro (1972)
+Motorcycles & Bicycles|erode||title=Erode
+Motorcycles & Bicycles|esskey||title=Esskey
+Motorcycles & Bicycles|fcr||title=FCR 1000
+Motorcycles & Bicycles|lectro||title=Lectro
+Motorcycles & Bicycles|lombike||title=Lombike
+Motorcycles & Bicycles|manchez||title=Manchez
+Motorcycles & Bicycles|mobilityscooter||title=Boomazoom
+Motorcycles & Bicycles|nightblade2||title=Nightblade
+Motorcycles & Bicycles|nimbe||title=Nimbe
+Motorcycles & Bicycles|pulsebike||title=Pulsebike
+Motorcycles & Bicycles|ragno||title=Ragno
+Motorcycles & Bicycles|sanchez||title=Sanchez
+Motorcycles & Bicycles|scorcher||title=Scorcher
+Motorcycles & Bicycles|sfb1000||title=SFB 1000
+Motorcycles & Bicycles|sovereign107||title=Sovereign 107
+Motorcycles & Bicycles|tribike||title=Aerobike
+Motorcycles & Bicycles|wheelchair||title=Wheelchair
+Motorcycles & Bicycles|zombieb||title=Zombie Bobber
+Emergency & Military|ambulance||title=Ambulance
+Emergency & Military|ambulance2||title=Ambulance
+Emergency & Military|apc||title=APC
+Emergency & Military|brigade||title=Brigade
+Emergency & Military|cargobob||title=Cargobob
+Emergency & Military|coastguard||title=Garda
+Emergency & Military|crake||title=Crake
+Emergency & Military|firetruk2||title=Pumper
+Emergency & Military|lazer||title=P-996 LAZER
+Emergency & Military|patriot3||title=Patriot (1992)
+Emergency & Military|polmav||title=Police Maverick
+Emergency & Military|rhino||title=Rhino Tank
+Emergency & Military|ridgway||title=Ridgway
+Emergency & Military|riot||title=Police Riot
+Emergency & Military|stockade||title=Stockade (1999)
+Emergency & Military|stockade|0xBD6121AD56729DC4|name=Gruppe Sechs Stockade;presets=0x526BC3A0
+Emergency & Military|valkyrie||title=Valkyrie
+Helicopters|buzzard||title=Buzzard
+Helicopters|maverick||title=Maverick
+Helicopters|seasparrow||title=Sea Sparrow
+Helicopters|supervolito||title=SuperVolito
+Helicopters|swift||title=Swift
+Helicopters|volatus||title=Volatus
+Planes|216cstreamer||title=Streamer 216-C
+Planes|dodo||title=Dodo
+Planes|duster||title=Duster
+Planes|duster2||title=300-H
+Planes|dzy200||title=DZY 200
+Planes|dzy80||title=DZY 80
+Planes|jet||title=020
+Planes|jet2||title=015A
+Planes|mallard||title=Mallard
+Planes|mammatus||title=Mammatus
+Planes|nimbus||title=Nimbus
+Planes|shamal||title=Shamal
+Boats|airgator||title=Airgator
+Boats|azure||title=Azure
+Boats|blade500||title=500
+Boats|bombora||title=Bombora
+Boats|calder||title=Calder
+Boats|clarion||title=Clarion
+Boats|cretacean||title=Cretacean
+Boats|dibnah||title=Dibnah
+Boats|dinghy||title=Como
+Boats|flatdeck||title=Flatdeck
+Boats|fortune||title=Fortune
+Boats|hemming||title=Hemming (1985)
+Boats|inflatableflamingo||title=Inflatable Flamingo
+Boats|inflatabletowring||title=Inflatable Towring
+Boats|kayak||title=Kayak
+Boats|lurepredator||title=L35P
+Boats|marquis||title=Marquis
+Boats|nepa||title=Nepa
+Boats|pontoon||title=Pontoon
+Boats|rhode||title=Rhode
+Boats|seacab||title=Seacab
+Boats|seaenchantress||title=Sea Enchantress
+Boats|seashark||title=Seashark
+Boats|sedna||title=Sedna
+Boats|shasa||title=Shasa
+Boats|skivvy||title=L20S
+Boats|speeder700gt||title=700 GT
+Boats|squalo||title=Squalo
+Boats|tao||title=Tao
+Boats|torlan||title=Torlan
+Boats|yakuruna||title=Yakuruna
+Industrial & Utility|airtug||title=Airtug
+Industrial & Utility|baletrailer||title=Bale Trailer
+Industrial & Utility|benson||title=Benson (1997)
+Industrial & Utility|biff||title=Biff
+Industrial & Utility|bulldozer||title=Bulldozer
+Industrial & Utility|caddy||title=Caddy
+Industrial & Utility|caddy2||title=Caddy (1982)
+Industrial & Utility|crane||title=CR5013
+Industrial & Utility|digger||title=B3000 Excavator
+Industrial & Utility|dump||title=Dump
+Industrial & Utility|forklift||title=Lifta
+Industrial & Utility|furrowtc2350||title=Furrow TC 2350
+Industrial & Utility|golfcarthotrod||title=Golfer (1932)
+Industrial & Utility|graintrailer||title=Grain Trailer
+Industrial & Utility|guardiantx2||title=Guardian TX2
+Industrial & Utility|hauler||title=Hauler
+Industrial & Utility|iota||title=Iota
+Industrial & Utility|mb210||title=MB2-10
+Industrial & Utility|muckspreader||title=Mucker
+Industrial & Utility|mule||title=Mule
+Industrial & Utility|packer||title=Packer
+Industrial & Utility|phantom3||title=Phantom Custom (1981)
+Industrial & Utility|ripley||title=Ripley
+Industrial & Utility|rubble||title=Rubble
+Industrial & Utility|sprayer||title=Sprayer
+Industrial & Utility|spreader||title=Spreader
+Industrial & Utility|telehandler||title=TH42 Telehandler
+Industrial & Utility|tiptruck||title=D7700
+Industrial & Utility|towtruck||title=Yankee (1980)
+Industrial & Utility|tractor2||title=Fieldmaster (1999)
+Vans & Buses|airbus||title=Airport Bus
+Vans & Buses|boxville||title=Boxville
+Vans & Buses|burrito||title=Burrito (1998)
+Vans & Buses|bus2||title=Bus
+Vans & Buses|bus2_dmg||title=Bus (Damaged)
+Vans & Buses|bus2_frag||title=Bus (Wrecked)
+Vans & Buses|coach||title=Dashound
+Vans & Buses|journey||title=Journey (1978)
+Vans & Buses|minivan||title=Sojourn
+Vans & Buses|moocher||title=Moocher (1983)
+Vans & Buses|rentalbus||title=Rental Bus
+Vans & Buses|rumpo||title=Rumpo
+Vans & Buses|shifter||title=Shifter
+Vans & Buses|shuttle||title=Shuttle
+Vans & Buses|speedo||title=Speedo
+Vans & Buses|spritz||title=Spritz
+Vans & Buses|taco||title=Taco Van
+Vans & Buses|trotter||title=Trotter (1995)
+Vans & Buses|vivanite||title=Vivanite
+Vans & Buses|voyager||title=Voyager
+Vans & Buses|youga2||title=Youga (1974)
+Vans & Buses|yougaxl||title=Youga XL (1979)
+Trailers & Trains|airmule||title=Airmule
+Trailers & Trains|freight||title=Freight Train
+Trailers & Trains|freightcar||title=Freight Car
+Trailers & Trains|freightgrain||title=Freight Container
+Trailers & Trains|freighttrailer||title=Freight Trailer
+Trailers & Trains|metromule||title=Metromule
+Trailers & Trains|metrotrain2||title=Metrotrain
+Trailers & Trains|quadtrailer||title=Quad Trailer
+Trailers & Trains|tankercar||title=TR5000
+Trailers & Trains|traileradvert||title=Advert Trailer
+Trailers & Trains|trailerbaggage1||title=Baggage Trailer
+Trailers & Trains|trailerbaggage2||title=Baggage Trailer
+Trailers & Trains|trailerboats1||title=Boat Trailer
+Trailers & Trains|trailerboats2||title=Boat Trailer
+Trailers & Trains|trailerboats3||title=Trailer
+Trailers & Trains|trailerboats4||title=Boat Trailer
+Trailers & Trains|trailerboats5||title=Boat Trailer
+Trailers & Trains|trailerbox||title=Trailer
+Trailers & Trains|trailercar||title=Trailer
+Trailers & Trains|trailerfood||title=Trailer
+Trailers & Trains|trailerfuel||title=Trailer
+Trailers & Trains|trailergenerator||title=Trailer
+Trailers & Trains|trailergooseneck||title=Gooseneck Trailer
+Trailers & Trains|trailerjetfuel||title=Trailer
+Trailers & Trains|trailerlivestock||title=Trailer
+Trailers & Trains|trailermotorbike||title=Trailer
+Trailers & Trains|trailers||title=Trailers
+Trailers & Trains|trailersmall||title=Trailer
+Trailers & Trains|trailersmoker||title=Trailer
+Trailers & Trains|trailertip||title=Trailer
+Trailers & Trains|traileruld1||title=Trailer
+Trailers & Trains|traileruld2||title=Trailer
+Trailers & Trains|trailerwyman||title=Wyman Trailer
+Trailers & Trains|train||title=AML 205
+Trailers & Trains|traincar2||title=AML C2
+# Police & Service (0.9.2): police, coast guard, military and taxi versions. In GTA VI they're the plain model with
+# one of its own presets applied: a police preset switches the car to the model's police mod kit and fits the
+# lightbar, sirens and livery. Each preset's part list is read exactly from the model's vehicleinfo.zmt (its range
+# into the part-hash pool, research/vehicles/NOTES.md); only presets whose parts are police (taxi...) parts are
+# listed. Each spawn takes the next one. Models with no such preset in the game files have no row here.
+Police & Service|apc|0x3E44C05A19E2EBBD|name=Police APC;presets=0xC1445B20
+Police & Service|bison1800|0x090032E09079F6FE|name=Police Bison 1800;presets=0x272B583F,0x916E4C03
+Police & Service|blast|0xFDA9BEA1D416F987|name=Police Blast;presets=0x825481B7
+Police & Service|brigade|0x813B4B530E463889|name=Police Brigade;presets=0x86A3B6ED
+Police & Service|buffalo6|0x006FB8715D528CAE|name=Police Buffalo;presets=0x845C4327,0x84F29776,0x6FCFC207
+Police & Service|buffalo|0x4A107770FE63D53A|name=Police Buffalo Classic;presets=0x1FD2CC6C
+Police & Service|buzzard|0x964E35F77D2E6F77|name=Police Buzzard;presets=0xFB5578D8,0xE1681937,0xA9D7B3AF,0xEDACB07B,0x5630C72C
+Police & Service|coquette4|0x96F79E5E3405B7E9|name=Police Coquette;presets=0x5E3E0034
+Police & Service|gauntlet4|0x1E4C5B339626C217|name=Police Gauntlet;presets=0x087D0BC4,0x829DF565
+Police & Service|granger|0x1226EFAFEE3CCE80|name=Police Granger;presets=0xF6263CCA
+Police & Service|landstalker2|0x0969E976D376E60B|name=Police Landstalker;presets=0x82D4A58C
+Police & Service|lowline|0xE72C86983FEF4C16|name=Police Lowline;presets=0x25A217E7,0xFEB8CA15,0xF8C7DE61,0xA8CE1EF9,0x8FAD92A8,0xAA183385
+Police & Service|lurepredator|0x4788466D317AC90C|name=Police Lurepredator (boat);presets=0x283E04D0
+Police & Service|montagne|0xAB8A9425D879B1C4|name=Police Montagne;presets=0xB6213FB3
+Police & Service|riot|0x0BB9FDEFC4BDE3DB|name=Police Riot;presets=0x0948AC66,0x178648E1,0x07EC61DC
+Police & Service|stanierg2|0xBF0A70C52349C98F|name=Police Stanier;presets=0x8BDE041C,0x2CA274DE,0x7F8AE636,0xD75192A7
+Police & Service|tempesta|0xC5DFEB180225A12A|name=Valiant Tempesta (Police);presets=0xAA5C6802
+Police & Service|granger3600lx|0xEAA63C6E490A96D5|name=Coast Guard Granger 3600LX;presets=0x09BB8533
+Police & Service|patriot3|0x4F973E5E23201EB3|name=Military Patriot;presets=0x17F1455E,0x72D8A125,0x97AB04DB,0x177A4C8A
+Police & Service|minivan|0xAFB9906D03F76A66|name=Taxi Minivan;presets=0x1E3584FF
+Police & Service|stanierg2|0xBF0A70C52349C98F|name=Taxi Stanier;presets=0x56C55834,0x9B0D3072,0x6A501E37
+# Kit versions from the game's catalog (gen_vehicle_data.py): a model on another mod kit, spawned with that
+# kit's presets in turn.
+Police & Service|ambulance2||name=Ambulance (Version 2);presets=0xFA358EC9
+Police & Service|coastguard||name=Police Garda;presets=0xC2198D73,0x34F77311,0x1F83156B,0x5EE19C45
+Police & Service|dinghy||name=Police Como;presets=0x157486C9
+Police & Service|rhode||name=Police Rhode;presets=0xAD63973A
+Police & Service|verus||name=Lifeguard Verus;presets=0xD7248959
+Police & Service|verus||name=Police Verus;presets=0xB129588A
+Special Versions|bus2||name=Bus (Version 2);presets=0x36F0ACD4
+Special Versions|packer||name=Packer (Version 2);presets=0xDC734F41
+Special Versions|scorcher||name=Scorcher (Version 2);presets=0x07A85E2C

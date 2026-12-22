@@ -663,7 +663,11 @@ fn sync_vise_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
     Ok(())
 }
 
-fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
+fn sync_mango_menu_locale_in_dir(
+    mango_dir: &Path,
+    asi_path: &Path,
+    is_full_arabic: bool,
+) -> Result<()> {
     const AUTO_TO_NONE_KEYS: &[&str] = &[
         "clean_key",
         "ghost_key",
@@ -673,7 +677,6 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
         "vehicle_jump_key",
         "restore_character_key",
     ];
-    let mango_dir = mods_dir.join("MangoMenu");
     if !mango_dir.is_dir() {
         return Ok(());
     }
@@ -749,9 +752,28 @@ fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
             out.push_str(nl);
         }
         settings::atomic_write(&ini_path, out.as_bytes())?;
-    } else if is_full_arabic && mods_dir.join("MangoMenu.asi").is_file() {
+    } else if is_full_arabic && asi_path.is_file() {
         let content = "language = ar-SA\n";
         settings::atomic_write(&ini_path, content.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn sync_mango_menu_locale(mods_dir: &Path, is_full_arabic: bool) -> Result<()> {
+    let plugins_dir = mods_dir.join("plugins");
+    let mut first_err: Option<anyhow::Error> = None;
+    for (mango_dir, asi_path) in [
+        (plugins_dir.join("MangoMenu"), plugins_dir.join("MangoMenu.asi")),
+        (mods_dir.join("MangoMenu"), mods_dir.join("MangoMenu.asi")),
+    ] {
+        if let Err(err) = sync_mango_menu_locale_in_dir(&mango_dir, &asi_path, is_full_arabic) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -1515,6 +1537,34 @@ mod tests {
         assert!(out.contains("first_person_key = none"));
         assert!(out.contains("waypoint_key = none"));
         assert!(out.contains("language = ar-SA"));
+    }
+
+    #[test]
+    fn sync_mango_menu_locale_updates_plugins_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("mods");
+        let plugins_dir = mods.join("plugins");
+        let mango_dir = plugins_dir.join("MangoMenu");
+        fs::create_dir_all(&mango_dir).unwrap();
+        fs::write(plugins_dir.join("MangoMenu.asi"), b"dummy").unwrap();
+
+        let warnings = sync_mod_locales_for_mode_name(&mods, MODE_FULL).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(
+            fs::read_to_string(mango_dir.join("settings.ini")).unwrap(),
+            "language = ar-SA\n"
+        );
+
+        fs::write(
+            mango_dir.join("settings.ini"),
+            "menu_key=F4\nnoclip_key=F3\nlanguage=ar-SA\n",
+        )
+        .unwrap();
+        let warnings = sync_mod_locales_for_mode_name(&mods, MODE_SUBTITLES).unwrap();
+        assert!(warnings.is_empty());
+        let out = fs::read_to_string(mango_dir.join("settings.ini")).unwrap();
+        assert!(out.contains("noclip_key = none"));
+        assert!(out.contains("language = en-US"));
     }
 
     #[test]

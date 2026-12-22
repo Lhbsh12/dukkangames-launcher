@@ -1350,6 +1350,24 @@ fn main() {
                     .unwrap_or_else(|_| setup_base.clone());
                 if port_root.exists() {
                     let _ = dukkan_setup::mods::migrate_mods_isolation_once(&port_root);
+                    let mods_dir = dukkan_setup::mods::authoritative_mods_dir(&port_root);
+                    let preset_dir = {
+                        use tauri::Manager;
+                        app.path()
+                            .resource_dir()
+                            .ok()
+                            .map(|p| p.join("presets").join("standard-mods"))
+                            .filter(|p| p.is_dir())
+                            .unwrap_or_else(|| port_root.join("presets").join("standard-mods"))
+                    };
+                    if preset_dir.is_dir() && mods_dir.is_dir() {
+                        let all_off = larp_modman::is_all_off(&mods_dir);
+                        let _ = dukkan_setup::mods::migrate_legacy_builtin_menus(
+                            &mods_dir,
+                            &preset_dir,
+                            all_off,
+                        );
+                    }
                 }
                 let legacy_primary = loaded_cfg.paths.data_dir.join("7952987A").join("settings.ini");
                 let legacy_secondary = setup_base.join("data").join("7952987A").join("settings.ini");
@@ -1502,24 +1520,9 @@ fn main() {
             dukkan_setup::port_commands::restore_saves,
             dukkan_setup::mods::mods_list,
             dukkan_setup::mods::mods_set_all_off,
-            dukkan_setup::mods::mods_enable,
-            dukkan_setup::mods::mods_enable_many,
-            dukkan_setup::mods::mods_disable,
-            dukkan_setup::mods::mods_disable_many,
-            dukkan_setup::mods::mods_remove,
-            dukkan_setup::mods::mods_remove_with_dependents,
-            dukkan_setup::mods::mods_add,
-            dukkan_setup::mods::mods_set_order,
             dukkan_setup::mods::mods_open_folder,
-            dukkan_setup::mods::mods_standard_available,
-            dukkan_setup::mods::mods_restore_standard_mod,
             dukkan_setup::mods::builtin_menus_list,
             dukkan_setup::mods::builtin_menu_set_enabled,
-            dukkan_setup::mod_catalog::mod_catalog_list,
-            dukkan_setup::mod_catalog::mod_catalog_install,
-            dukkan_setup::mod_catalog::mod_catalog_set_enabled,
-            dukkan_setup::mod_catalog::mod_catalog_remove,
-            dukkan_setup::mod_catalog::mod_catalog_open_source,
             dukkan_setup::mod_health::mod_catalog_health,
         ])
         .run(tauri::generate_context!())

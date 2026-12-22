@@ -29,7 +29,7 @@ import type {
   ShellViewId,
 } from './types'
 
-const APP_VERSION = '3.0.0'
+const APP_VERSION = '3.0.1'
 const LANG_STORAGE_KEY = 'dukkan.lang'
 
 interface NavEntry {

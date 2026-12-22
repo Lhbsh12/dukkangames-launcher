@@ -468,6 +468,7 @@ fn mfg_and_warp_exclusions_and_refresh_limit_are_explicit() {
     let mut intent = PipelineIntent {
         fg_backend: FgBackend::DlssStreamline,
         fg_multiplier: FgMultiplier::X3,
+        mfg_unlocker: MfgUnlocker::Auto,
         ..PipelineIntent::default()
     };
     assert_eq!(
@@ -1869,7 +1870,7 @@ fn an_explicit_other_frame_generator_ignores_an_inherited_xess_fg() {
 #[test]
 fn reflex_frame_warp_with_frame_warp_switched_off_is_plain_reflex_and_keeps_legacy_mfg() {
     let base = LmbDoc::parse(
-        "[graphics]\nupscaler = \"dlss\"\nfg_backend = \"dlss_streamline\"\nfg_multiplier = \"4x\"\nlatency_mode = \"reflex\"\n",
+        "[graphics]\nupscaler = \"dlss\"\nfg_backend = \"dlss_streamline\"\nfg_multiplier = \"4x\"\nlatency_mode = \"reflex\"\nmfg_unlocker = \"auto\"\n",
     );
     let run = |pairs: &[(&str, &str)]| {
         resolve_pipeline_intent(&base, |name| {

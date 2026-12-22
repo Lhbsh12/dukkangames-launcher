@@ -615,15 +615,15 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
           >
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <h2 id="playWhatsNewTitle" style="margin:0;font-size:1.15rem;font-weight:800;">
-                ${isAr ? `ما الجديد في ${bdi('v3.0.0')}` : "What's New in v3.0.0"}
+                ${isAr ? `ما الجديد في ${bdi('v3.0.1')}` : "What's New in v3.0.1"}
               </h2>
-              <span class="vc-badge vc-badge-accent">${bdi('v3.0.0')}</span>
+              <span class="vc-badge vc-badge-accent">${bdi('v3.0.1')}</span>
             </div>
             <ul style="margin:0;padding-inline-start:18px;display:flex;flex-direction:column;gap:6px;font-size:0.86rem;line-height:1.45;color:var(--fg-muted,#dbe4f3);">
-              <li>${isAr ? `رسوميات محسّنة وإعداد منخفض جداً لبطاقات ${bdi('6 GB')} (${bdi('Ultra Low-Spec')}).` : 'Graphics upgrades & new 6 GB Ultra Low-Spec preset.'}</li>
-              <li>${esc(isAr ? 'استقرار أعلى وتطابق كامل مع المحرك الأصلي.' : 'Higher stability & exact stock-engine parity.')}</li>
-              <li>${isAr ? `مودات آمنة ومعزولة + تعريب مدمج (ترجمة فقط أو كامل) مع اختيار الخط.` : 'Safe isolated Mods + built-in Arabic (Subtitles / Full) with font selection.'}</li>
-              <li>${isAr ? 'معالج إعداد أسهل باتجاهين وواجهة تشغيل سريع أنظف.' : 'Easier 2-way Wizard & cleaner Quick Play.'}</li>
+              <li>${isAr ? `قائمتا ${bdi('MangoMenu')} و ${bdi('VISE Menu')} مدمجتان للعمل دون إنترنت (بصفر تأثير عند الإيقاف).` : 'Offline built-in MangoMenu + VISE Menu (zero overhead when off).'}</li>
+              <li>${isAr ? `تطابق أداء كامل مع المحرك الأصلي ${bdi('LMB v0.8.1')} عند تفعيل وضع الأداء النظيف.` : 'Exact stock LMB v0.8.1 performance parity in Clean Mode.'}</li>
+              <li>${isAr ? `إعداد منخفض جداً لبطاقات ${bdi('6 GB')} (${bdi('Ultra Low-Spec')}) لإطارات أكثر ثباتاً.` : 'Tuned 6 GB Ultra Low-Spec preset for tighter VRAM cards.'}</li>
+              <li>${esc(isAr ? 'تعريب مدمج وآمن ومعزول (ترجمة فقط أو تعريب كامل) مع اختيار الخط.' : 'Safe isolated built-in Arabic (Subtitles / Full) with font selection.')}</li>
               <li><strong>${esc(isAr ? 'تجميع المظللات (Shaders) إلزامي عند أول تشغيل ولا يمكن تخطيه.' : 'MANDATORY shader compilation on first launch (cannot be skipped).')}</strong></li>
             </ul>
             <div class="vc-banner is-ok" style="font-size:0.83rem;line-height:1.4;padding:8px 11px;">

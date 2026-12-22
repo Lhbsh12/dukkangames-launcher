@@ -47,9 +47,9 @@ fn main() {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "https://dukkangames.com".to_owned());
     println!("cargo:rustc-env=DUKKAN_SETUP_API_BASE={api_base}");
-    println!("cargo:rustc-env=DUKKAN_PORT_APP_VERSION=3.0.0");
+    println!("cargo:rustc-env=DUKKAN_PORT_APP_VERSION=3.0.1");
     println!("cargo:rustc-env=DUKKAN_PORT_UPDATE_REPO=Lhbsh12/dukkangames-launcher");
-    println!("cargo:rustc-env=DUKKAN_PORT_BUILD_ID=v3.0.0");
+    println!("cargo:rustc-env=DUKKAN_PORT_BUILD_ID=v3.0.1");
     println!(
         "cargo:rustc-env=DUKKAN_SHADER_ABI_SIG={}",
         std::env::var("DUKKAN_SHADER_ABI_SIG")
