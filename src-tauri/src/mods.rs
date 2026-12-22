@@ -3794,13 +3794,22 @@ mod tests {
             Some(fake_sha),
         )
         .unwrap();
-        assert_eq!(
-            ar_plan,
+        match ar_plan {
             ModLaunchPlan::ArabicOnlyClean {
-                mods_dir: mods_staging_dir(&root),
-                arabic_dll: arab.join("gta6_arabic_fr.dll"),
+                mods_dir,
+                arabic_dll,
+            } => {
+                assert_eq!(
+                    fs::canonicalize(&mods_dir).unwrap(),
+                    fs::canonicalize(mods_staging_dir(&root)).unwrap()
+                );
+                assert_eq!(
+                    fs::canonicalize(&arabic_dll).unwrap(),
+                    fs::canonicalize(arab.join("gta6_arabic_fr.dll")).unwrap()
+                );
             }
-        );
+            other => panic!("expected ArabicOnlyClean, got {other:?}"),
+        }
         assert!(mods_staging_dir(&root).join("gta6_arabic_fr.dll").exists());
         assert!(!mods_staging_dir(&root).join("plugins/vise-menu.asi").exists());
 
@@ -3813,14 +3822,24 @@ mod tests {
             Some(fake_sha),
         )
         .unwrap();
-        assert_eq!(
-            on_plan,
+        match on_plan {
             ModLaunchPlan::ModsOn {
-                mods_dir: mods_staging_dir(&root),
-                arabic_dll: Some(arab.join("gta6_arabic_fr.dll")),
-                reshade_plus_vise: true,
+                mods_dir,
+                arabic_dll,
+                reshade_plus_vise,
+            } => {
+                assert_eq!(
+                    fs::canonicalize(&mods_dir).unwrap(),
+                    fs::canonicalize(mods_staging_dir(&root)).unwrap()
+                );
+                assert_eq!(
+                    fs::canonicalize(arabic_dll.expect("expected arabic dll")).unwrap(),
+                    fs::canonicalize(arab.join("gta6_arabic_fr.dll")).unwrap()
+                );
+                assert!(reshade_plus_vise);
             }
-        );
+            other => panic!("expected ModsOn, got {other:?}"),
+        }
         assert!(mods_staging_dir(&root).join("plugins/vise-menu.asi").exists());
         assert!(!mods_staging_dir(&root).join("disabled").exists());
         assert!(mods_staging_dir(&root).join("gta6_arabic_fr.dll").exists());
