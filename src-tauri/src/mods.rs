@@ -3860,14 +3860,24 @@ mod tests {
             Some(fake_sha),
         )
         .unwrap();
-        assert_eq!(
-            subs_plan,
+        match subs_plan {
             ModLaunchPlan::ModsOn {
-                mods_dir: mods_staging_dir(&root),
-                arabic_dll: Some(arab.join("gta6_arabic_subs.dll")),
-                reshade_plus_vise: true,
+                ref mods_dir,
+                ref arabic_dll,
+                reshade_plus_vise,
+            } => {
+                assert_eq!(
+                    fs::canonicalize(mods_dir).unwrap(),
+                    fs::canonicalize(mods_staging_dir(&root)).unwrap()
+                );
+                assert_eq!(
+                    fs::canonicalize(arabic_dll.as_ref().expect("expected arabic dll")).unwrap(),
+                    fs::canonicalize(arab.join("gta6_arabic_subs.dll")).unwrap()
+                );
+                assert!(reshade_plus_vise);
             }
-        );
+            ref other => panic!("expected ModsOn, got {other:?}"),
+        }
         assert!(mods_staging_dir(&root).join("gta6_arabic_subs.dll").exists());
         assert!(mods_staging_dir(&root).join("gta6_arabic_subs.ini").exists());
         assert!(mods_staging_dir(&root).join("arabic_data/ar_subtitles_only.bin").exists());
