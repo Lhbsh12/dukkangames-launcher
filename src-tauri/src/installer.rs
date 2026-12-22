@@ -20,7 +20,7 @@ use crate::activation::atomic_write_bytes;
 pub const DEFAULT_PORT_REPO: &str = "Lhbsh12/dukkangames-port";
 pub const DEFAULT_SETUP_REPO: &str = "Lhbsh12/dukkangames-launcher";
 pub const PORT_ASSET_NAME: &str = "dukkangames-port-win64.zip";
-pub const SETUP_ASSET_NAME: &str = "DukkanGamesLauncher.exe";
+pub const SETUP_ASSET_NAME: &str = "DukkanGamesLauncher-Setup.exe";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
 pub const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024; // 1 MB
@@ -28,8 +28,15 @@ pub const MAX_SIGNATURE_BYTES: usize = 64 * 1024; // 64 KB
 pub const MAX_SETUP_EXE_BYTES: u64 = 128 * 1024 * 1024; // 128 MB
 pub const SETUP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SETUP_LATEST_DOWNLOAD_URL: &str =
-    "https://github.com/Lhbsh12/dukkangames-launcher/releases/latest/download/DukkanGamesLauncher.exe";
+    "https://cdn.dukkangames.com/downloads/DukkanGamesLauncher-Setup.exe";
+pub const LAUNCHER_SELF_UPDATE_SUMS_URL: &str =
+    "https://cdn.dukkangames.com/downloads/SHA256SUMS.txt";
+pub const LAUNCHER_SELF_UPDATE_SIG_URL: &str =
+    "https://cdn.dukkangames.com/downloads/SHA256SUMS.txt.sig";
+pub const LAUNCHER_SELF_UPDATE_URL: &str =
+    "https://cdn.dukkangames.com/downloads/DukkanGamesLauncher-Setup.exe";
 pub const PORT_RELEASE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/dukkan-port-release.pub");
+pub const GAME_ICON_BYTES: &[u8] = include_bytes!("../icons/game-icon.ico");
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -407,7 +414,7 @@ pub fn write_port_portable_launcher_config(install_dir: &Path, game_path: Option
     } else {
         game_data
     };
-    let cache_dir = install_dir.join("cache-v06");
+    let cache_dir = install_dir.join("cache-v08");
     let paths_val = obj
         .entry("paths")
         .or_insert_with(|| serde_json::json!({}));
@@ -581,12 +588,19 @@ pub fn validate_asset_url(
                 .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b)),
         "Invalid release repository or tag: {repo} {tag}"
     );
-    let pinned_ok = url_str
+    let gh_pinned_ok = url_str
         .strip_prefix("https://github.com/")
         .and_then(|path| path.strip_suffix(&format!("/releases/download/{tag}/{asset_name}")))
         .is_some_and(|owner_project| owner_project.eq_ignore_ascii_case(repo));
+    let cdn_pinned_ok = parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && host.eq_ignore_ascii_case("cdn.dukkangames.com")
+        && (parsed.path() == format!("/downloads/{tag}/{asset_name}")
+            || parsed.path() == format!("/downloads/{asset_name}"));
     ensure!(
-        pinned_ok,
+        gh_pinned_ok || cdn_pinned_ok,
         "Refusing unpinned release asset URL for {asset_name}: {url_str}"
     );
     Ok(())
@@ -597,6 +611,7 @@ async fn download_resumable_file<F>(
     url: &str,
     part_path: &Path,
     expected_total: Option<u64>,
+    max_bytes: Option<u64>,
     stage: &str,
     mut on_progress: F,
 ) -> Result<()>
@@ -607,7 +622,16 @@ where
         fs::create_dir_all(parent)?;
     }
     let mut existing = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    if let Some(limit) = max_bytes {
+        ensure!(
+            existing <= limit,
+            "Existing partial download exceeds size limit ({limit} bytes)"
+        );
+    }
     if let Some(total) = expected_total {
+        if let Some(limit) = max_bytes {
+            ensure!(total <= limit, "Download exceeds size limit ({limit} bytes)");
+        }
         if existing == total && total > 0 {
             on_progress(InstallProgress {
                 stage: stage.to_owned(),
@@ -661,18 +685,30 @@ where
         }
 
         let (mut file, mut written, known_total) = if status.as_u16() == 206 {
-            let mut f = OpenOptions::new().create(true).append(true).open(part_path)?;
-            f.seek(SeekFrom::End(0))?;
             let remaining = resp.content_length().unwrap_or(0);
             let total = expected_total.unwrap_or_else(|| existing.saturating_add(remaining));
+            if let Some(limit) = max_bytes {
+                ensure!(
+                    total <= limit && existing.saturating_add(remaining) <= limit,
+                    "Download exceeds size limit ({limit} bytes)"
+                );
+            }
+            let mut f = OpenOptions::new().create(true).append(true).open(part_path)?;
+            f.seek(SeekFrom::End(0))?;
             (f, existing, total)
         } else if status.is_success() {
+            let cl = resp.content_length();
+            if let Some(limit) = max_bytes {
+                if let Some(c) = cl {
+                    ensure!(c <= limit, "Download exceeds size limit ({limit} bytes)");
+                }
+            }
             let f = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(part_path)?;
-            let total = resp.content_length().or(expected_total).unwrap_or(0);
+            let total = cl.or(expected_total).unwrap_or(0);
             (f, 0u64, total)
         } else {
             bail!("HTTP {} while downloading {}", status.as_u16(), url);
@@ -684,8 +720,16 @@ where
             .map_err(|_| anyhow!("Download stalled while receiving {url}"))?
         {
             let chunk = chunk_res.context("Reading installer stream chunk")?;
+            let next_written = written.saturating_add(chunk.len() as u64);
+            if let Some(limit) = max_bytes {
+                if next_written > limit {
+                    drop(file);
+                    let _ = fs::remove_file(part_path);
+                    bail!("Download exceeded size limit ({limit} bytes)");
+                }
+            }
             file.write_all(&chunk)?;
-            written = written.saturating_add(chunk.len() as u64);
+            written = next_written;
             on_progress(InstallProgress {
                 stage: stage.to_owned(),
                 bytes_downloaded: written,
@@ -715,95 +759,98 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
 /// User data, save, config, cache, mod, or runtime paths that extracting a Port package
 /// must never overwrite, replace, or delete.
 pub fn is_protected_user_path(rel: &Path) -> bool {
-    let mut parts = rel.components();
-    let Some(std::path::Component::Normal(first)) = parts.next() else {
-        return true;
-    };
-    let top = first.to_string_lossy().to_ascii_lowercase();
-    let is_single = parts.next().is_none();
-    if matches!(
-        top.as_str(),
-        "data"
-            | "saves"
-            | "save-backups"
-            | "7952987a"
-            | "cache"
-            | "cache-v06"
-            | "pipelines"
-            | "shaders"
-            | "dstorage"
-            | "dittosr"
-            | "arabic_data"
-            | "bug-reports"
-            | "logs"
-            | "mods"
-            | "webview"
-            | "dlss"
-            | "dlss-int8"
-            | "fsr"
-            | "xess"
-            | "mfg"
-            | "streamline"
-            | "d3d12"
-    ) {
-        return true;
-    }
-    is_single
-        && matches!(
-            top.as_str(),
-            "config.json"
-                | "launcher-config.json"
-                | "activation-receipt.json"
-                | "shader-prep-receipt.json"
-                | "settings.ini"
-                | "bindings.ini"
-                | "options.ini"
-                | "env.ini"
-                | "controls.ini"
-        )
+    crate::updater::is_protected_user_path(rel)
 }
 
 pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>> {
+    use std::io::Read as _;
+    ensure!(
+        !has_reparse_component_local(dest_dir),
+        "Refusing to extract into reparse point or symlink path: {}",
+        dest_dir.display()
+    );
     fs::create_dir_all(dest_dir)?;
-    let stale_shader_replace = dest_dir.join("shader-replace");
-    match fs::remove_dir_all(&stale_shader_replace) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "Removing stale shader-replace directory: {}",
-                    stale_shader_replace.display()
-                )
-            });
-        }
+    let shader_replace_dest = dest_dir.join("shader-replace");
+    if has_reparse_component_local(&shader_replace_dest) {
+        bail!(
+            "Refusing to replace reparse point shader-replace directory: {}",
+            shader_replace_dest.display()
+        );
     }
+    let staged_shader_replace = dest_dir.join(format!(".tmp-shader-replace-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staged_shader_replace);
+    let mut saw_shader_replace_entry = false;
+
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file).context("Opening ZIP archive")?;
     let mut extracted = Vec::with_capacity(archive.len());
+    let mut total_extracted: u64 = 0;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         if entry.unix_mode().is_some_and(|mode| (mode & 0o170000) == 0o120000) {
             continue;
         }
         let enclosed = entry
             .enclosed_name()
             .ok_or_else(|| anyhow!("ZIP archive contains unsafe traversal path: {}", entry.name()))?;
-        if enclosed
-            .components()
-            .any(|c| matches!(c, std::path::Component::Normal(p) if p.to_string_lossy().contains(':') || p.to_string_lossy().ends_with([' ', '.'])))
-        {
+        if enclosed.components().any(|c| match c {
+            std::path::Component::Normal(p) => {
+                let s = p.to_string_lossy();
+                s.contains(':')
+                    || s.ends_with([' ', '.'])
+                    || crate::updater::is_windows_dos_device_name(&s)
+            }
+            _ => false,
+        }) {
             continue;
         }
         if is_protected_user_path(&enclosed) {
             continue;
         }
-        let out_path = dest_dir.join(&enclosed);
+        let declared_size = entry.size();
+        let compressed_size = entry.compressed_size();
+        if crate::updater::exceeds_zip_bomb_ratio(compressed_size, declared_size) {
+            let _ = fs::remove_dir_all(&staged_shader_replace);
+            bail!(
+                "ZIP archive entry exceeds safe compression ratio: {}",
+                entry.name()
+            );
+        }
+        let is_shader_replace_entry = enclosed
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|first| first.eq_ignore_ascii_case("shader-replace"));
+        let out_path = if is_shader_replace_entry {
+            saw_shader_replace_entry = true;
+            let rel_after: PathBuf = enclosed.components().skip(1).collect();
+            if rel_after.as_os_str().is_empty() {
+                fs::create_dir_all(&staged_shader_replace)?;
+                continue;
+            }
+            staged_shader_replace.join(rel_after)
+        } else {
+            dest_dir.join(&enclosed)
+        };
+        if has_reparse_component_local(&out_path) {
+            let _ = fs::remove_dir_all(&staged_shader_replace);
+            bail!(
+                "Refusing to extract through reparse point or symlink: {}",
+                out_path.display()
+            );
+        }
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
             continue;
         }
+        let remaining = match crate::updater::MAX_ARCHIVE_TOTAL_BYTES.checked_sub(total_extracted) {
+            Some(r) => r,
+            None => {
+                let _ = fs::remove_dir_all(&staged_shader_replace);
+                bail!("ZIP archive exceeds total extracted size limit");
+            }
+        };
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -812,12 +859,17 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
             .prefix(".tmp-extract-")
             .tempfile_in(parent_dir)
             .with_context(|| format!("Creating temp extract file for {}", out_path.display()))?;
-        std::io::copy(&mut entry, &mut tmp)?;
+        let mut bounded = entry.take(remaining.saturating_add(1));
+        let written = std::io::copy(&mut bounded, &mut tmp)?;
+        if written > remaining {
+            let _ = fs::remove_dir_all(&staged_shader_replace);
+            bail!("ZIP archive exceeds total extracted size limit");
+        }
+        total_extracted = total_extracted.saturating_add(written);
         tmp.flush()?;
         match tmp.persist(&out_path) {
             Ok(_) => {}
             Err(persist_err) => {
-                // On Windows, a running .exe cannot be overwritten directly, but it CAN be renamed to .old!
                 let mut old_os = out_path.as_os_str().to_os_string();
                 old_os.push(".old");
                 let backup = PathBuf::from(old_os);
@@ -828,13 +880,35 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
                     false
                 };
                 if !replaced {
+                    let _ = fs::remove_dir_all(&staged_shader_replace);
                     bail!(
                         "Could not update DukkanGames Port because its launcher files are currently open. Close DukkanGames Port first and try again."
                     );
                 }
             }
         }
-        extracted.push(out_path);
+        extracted.push(if is_shader_replace_entry {
+            dest_dir.join(&enclosed)
+        } else {
+            out_path
+        });
+    }
+    // Atomically swap shader-replace ONLY after full archive extraction succeeds.
+    if saw_shader_replace_entry && staged_shader_replace.is_dir() {
+        let old_sr = dest_dir.join("shader-replace.old");
+        let _ = fs::remove_dir_all(&old_sr);
+        if shader_replace_dest.exists() {
+            fs::rename(&shader_replace_dest, &old_sr)?;
+        }
+        if let Err(err) = fs::rename(&staged_shader_replace, &shader_replace_dest) {
+            if old_sr.exists() {
+                let _ = fs::rename(&old_sr, &shader_replace_dest);
+            }
+            return Err(err).context("Swapping staged shader-replace directory");
+        }
+        let _ = fs::remove_dir_all(&old_sr);
+    } else if shader_replace_dest.exists() {
+        let _ = fs::remove_dir_all(&shader_replace_dest);
     }
     // Best-effort cleanup of stale .old backup binaries or legacy binaries from a prior update
     for legacy_name in ["whiskey.exe", "whiskey-launcher.exe"] {
@@ -897,9 +971,9 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
         "$desk = $w.SpecialFolders('Desktop');",
         "$progs = $w.SpecialFolders('Programs');",
         "$paths = @();",
-        "if ($desk) { $paths += (Join-Path $desk 'DukkanGames Port.lnk'); $oldD = Join-Path $desk 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldD) { Remove-Item -LiteralPath $oldD -Force -ErrorAction SilentlyContinue } };",
-        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'DukkanGames Port.lnk'); $oldS = Join-Path $dir 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldS) { Remove-Item -LiteralPath $oldS -Force -ErrorAction SilentlyContinue } };",
-        "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'DukkanGames Port'; $s.IconLocation = ($env:DKN_TARGET + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
+        "if ($desk) { $paths += (Join-Path $desk 'DukkanGames Launcher.lnk'); $oldD = Join-Path $desk 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldD) { Remove-Item -LiteralPath $oldD -Force -ErrorAction SilentlyContinue } };",
+        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'DukkanGames Launcher.lnk'); $oldS = Join-Path $dir 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldS) { Remove-Item -LiteralPath $oldS -Force -ErrorAction SilentlyContinue } };",
+        "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'DukkanGames Launcher'; $s.IconLocation = ($env:DKN_TARGET + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
     );
 
     let output = Command::new("powershell.exe")
@@ -932,6 +1006,103 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
 #[cfg(not(windows))]
 pub fn create_windows_shortcuts(_launcher_exe: &Path) -> Result<Vec<String>> {
     Ok(Vec::new())
+}
+
+/// Extracts the bundled GTA VI game icon atomically into `dest_dir/game-icon.ico` if missing or changed in size.
+pub fn ensure_game_icon_extracted(dest_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(dest_dir)?;
+    let icon_path = dest_dir.join("game-icon.ico");
+    let needs_write = match fs::metadata(&icon_path) {
+        Ok(meta) => meta.len() != GAME_ICON_BYTES.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        ensure!(
+            !has_reparse_component_local(&icon_path),
+            "Refusing to write game icon through reparse point: {}",
+            icon_path.display()
+        );
+        atomic_write_bytes(&icon_path, GAME_ICON_BYTES)?;
+    }
+    Ok(icon_path)
+}
+
+/// Creates a OneDrive-aware `Grand Theft Auto VI.lnk` quick-play shortcut on Desktop and Start Menu.
+#[cfg(windows)]
+pub fn create_gta_quickplay_shortcut(launcher_exe: &Path, icon_path: &Path) -> Result<Vec<String>> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let target_str = launcher_exe.to_string_lossy().into_owned();
+    let work_dir = launcher_exe
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let icon_str = icon_path.to_string_lossy().into_owned();
+
+    let ps_script = concat!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
+        "$ErrorActionPreference='Stop';",
+        "$w = New-Object -ComObject WScript.Shell;",
+        "$desk = $w.SpecialFolders('Desktop');",
+        "$progs = $w.SpecialFolders('Programs');",
+        "$paths = @();",
+        "if ($desk) { $paths += (Join-Path $desk 'Grand Theft Auto VI.lnk') };",
+        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'Grand Theft Auto VI.lnk') };",
+        "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.Arguments = $env:DKN_ARGS; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'Grand Theft Auto VI'; $s.IconLocation = ($env:DKN_ICON + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
+    );
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_script,
+        ])
+        .env("DKN_TARGET", &target_str)
+        .env("DKN_WORKDIR", &work_dir)
+        .env("DKN_ICON", &icon_str)
+        .env("DKN_ARGS", "--quick-play")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("Creating Grand Theft Auto VI quick-play shortcuts")?;
+
+    let mut created = Vec::new();
+    if output.status.success() {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                created.push(trimmed.to_owned());
+            }
+        }
+    }
+    Ok(created)
+}
+
+#[cfg(not(windows))]
+pub fn create_gta_quickplay_shortcut(_launcher_exe: &Path, _icon_path: &Path) -> Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
+/// Safely opens an existing non-reparse directory in Windows Explorer.
+pub fn open_folder_in_explorer(path: &Path) -> Result<()> {
+    ensure!(
+        !has_reparse_component_local(path),
+        "Refusing to open folder containing a reparse point: {}",
+        path.display()
+    );
+    ensure!(path.is_dir(), "Folder does not exist: {}", path.display());
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .with_context(|| format!("Opening folder {}", path.display()))?;
+    }
+    Ok(())
 }
 
 async fn fetch_bounded_bytes(
@@ -1165,6 +1336,7 @@ where
             &zip_asset.browser_download_url,
             &part_zip,
             if zip_asset.size > 0 { Some(zip_asset.size) } else { None },
+            Some(crate::updater::MAX_ARCHIVE_TOTAL_BYTES),
             "downloading_port",
             &mut on_progress,
         )
@@ -1250,16 +1422,311 @@ where
     })
 }
 
-pub fn cleanup_old_setup_binary() {
-    if let Ok(exe) = env::current_exe() {
-        for suffix in [".old", ".new"] {
-            let mut s = exe.as_os_str().to_os_string();
-            s.push(suffix);
-            let p = PathBuf::from(s);
-            if p.is_file() {
-                let _ = fs::remove_file(p);
+fn is_reparse_point_local(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn has_reparse_component_local(path: &Path) -> bool {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if is_reparse_point_local(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Real temp-file create + write + delete writability probe.
+/// Catches Windows Controlled Folder Access (e.g. `Downloads\`) and read-only `Program Files`.
+pub fn probe_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() || has_reparse_component_local(dir) {
+        return false;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let probe_path = dir.join(format!(".dukkan-write-probe-{pid}-{nanos}.tmp"));
+    let created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+        .and_then(|mut f| {
+            f.write_all(b"1")?;
+            f.flush()
+        });
+    if created.is_err() {
+        let _ = fs::remove_file(&probe_path);
+        return false;
+    }
+    fs::remove_file(&probe_path).is_ok()
+}
+
+/// Relocates an installer/self-update target to `%LOCALAPPDATA%\Programs\DukkanGames\`
+/// when `preferred` fails the CFA/writability probe.
+pub fn resolve_writable_install_target(preferred: &Path) -> PathBuf {
+    if probe_dir_writable(preferred) {
+        return preferred.to_path_buf();
+    }
+    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+        let fallback = PathBuf::from(local_app_data).join("Programs").join("DukkanGames");
+        let _ = fs::create_dir_all(&fallback);
+        return fallback;
+    }
+    preferred.to_path_buf()
+}
+
+/// Parsed allowlisted launcher startup CLI arguments.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliArgs {
+    pub migrate_from: Option<PathBuf>,
+    pub consume_bridge_prefs: bool,
+    pub wait_pid: Option<u32>,
+    pub quick_play: bool,
+    pub wizard: bool,
+    pub from_steam: bool,
+}
+
+/// Returns `true` when `dir` contains a recognized DukkanGames Port installation marker.
+pub fn has_port_marker(dir: &Path) -> bool {
+    dir.join("DukkanGamesPort.exe").is_file()
+        || dir.join("launcher-config.json").is_file()
+        || dir.join("bridge-prefs.json").is_file()
+        || dir.join("lmb.toml").is_file()
+}
+
+/// Strict CLI allowlist parser.
+/// Accepts ONLY `--migrate-from <canonical-non-reparse-dir-with-port-marker>`, `--wait-pid <u32>`,
+/// `--quick-play`, `--wizard`, and `--from-steam`.
+pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut parsed = CliArgs::default();
+    let mut iter = args.into_iter();
+    while let Some(raw_flag) = iter.next() {
+        let flag = raw_flag.as_ref();
+        match flag {
+            "--quick-play" => {
+                parsed.quick_play = true;
+            }
+            "--wizard" => {
+                parsed.wizard = true;
+            }
+            "--from-steam" => {
+                parsed.from_steam = true;
+            }
+            "--consume-bridge-prefs" => {
+                parsed.consume_bridge_prefs = true;
+            }
+            "--migrate-from" => {
+                ensure!(parsed.migrate_from.is_none(), "Duplicate --migrate-from flag");
+                let raw_dir = iter
+                    .next()
+                    .context("Missing directory value for --migrate-from")?;
+                let candidate = Path::new(raw_dir.as_ref());
+                ensure!(
+                    !candidate.as_os_str().is_empty(),
+                    "--migrate-from path cannot be empty"
+                );
+                ensure!(
+                    !has_reparse_component_local(candidate),
+                    "--migrate-from must not traverse reparse points or symlinks"
+                );
+                ensure!(
+                    candidate.is_dir(),
+                    "--migrate-from directory does not exist: {}",
+                    candidate.display()
+                );
+                let canon = fs::canonicalize(candidate)
+                    .with_context(|| format!("Canonicalizing --migrate-from {}", candidate.display()))?;
+                ensure!(
+                    !has_reparse_component_local(&canon),
+                    "--migrate-from canonical path must not traverse reparse points"
+                );
+                ensure!(
+                    canon.is_dir() && has_port_marker(&canon),
+                    "--migrate-from missing valid Port marker (DukkanGamesPort.exe or launcher-config.json)"
+                );
+                parsed.migrate_from = Some(canon);
+            }
+            "--wait-pid" => {
+                ensure!(parsed.wait_pid.is_none(), "Duplicate --wait-pid flag");
+                let raw_pid = iter
+                    .next()
+                    .context("Missing numeric value for --wait-pid")?;
+                let pid: u32 = raw_pid
+                    .as_ref()
+                    .parse()
+                    .with_context(|| format!("Invalid --wait-pid value: {}", raw_pid.as_ref()))?;
+                ensure!(pid > 0, "--wait-pid must be a positive integer");
+                parsed.wait_pid = Some(pid);
+            }
+            other => {
+                bail!("Disallowed CLI argument: {other}");
             }
         }
+    }
+    Ok(parsed)
+}
+
+/// Waits for `pid` to exit using `OpenProcess(SYNCHRONIZE, false, pid)` with a 15s wait + 10s retry.
+/// Treats `ERROR_INVALID_PARAMETER` (process already gone) as success (`Ok(true)`).
+#[cfg(windows)]
+pub fn wait_for_pid_exit(pid: u32) -> Result<bool> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
+    // SAFETY: OpenProcess/WaitForSingleObject/CloseHandle are used with validated handle lifetimes.
+    unsafe {
+        let handle = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => h,
+            Err(err) if err.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(true),
+            Err(err) => return Err(anyhow!("OpenProcess({pid}) failed: {err}")),
+        };
+        let first = WaitForSingleObject(handle, 15_000);
+        let exited = if first == WAIT_OBJECT_0 {
+            true
+        } else if first == WAIT_TIMEOUT {
+            WaitForSingleObject(handle, 10_000) == WAIT_OBJECT_0
+        } else {
+            false
+        };
+        let _ = CloseHandle(handle);
+        Ok(exited)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn wait_for_pid_exit(_pid: u32) -> Result<bool> {
+    Ok(true)
+}
+
+/// Creates a distinct `pre-v3-backup/` snapshot without ever touching or clobbering `classic-backup/`.
+pub fn create_pre_v3_backup(port_dir: &Path, dest_root: &Path) -> Result<PathBuf> {
+    ensure!(port_dir.is_dir(), "Port directory does not exist: {}", port_dir.display());
+    ensure!(!has_reparse_component_local(port_dir), "Refusing reparse point in port_dir");
+    let backup_dir = dest_root.join("pre-v3-backup");
+    ensure!(
+        !has_reparse_component_local(&backup_dir),
+        "Refusing reparse point in pre-v3-backup target"
+    );
+    fs::create_dir_all(&backup_dir)?;
+
+    for filename in [
+        "launcher-config.json",
+        "config.json",
+        "bridge-prefs.json",
+        "lmb.toml",
+        "bindings.ini",
+        "controls.ini",
+        "shader-prep-receipt.json",
+        "shader-prep-receipt-v07.json",
+        "shader-prep-receipt-v08.json",
+    ] {
+        let src = port_dir.join(filename);
+        if src.is_file() && !is_reparse_point_local(&src) {
+            let bytes = fs::read(&src)?;
+            atomic_write_bytes(&backup_dir.join(filename), &bytes)?;
+        }
+    }
+    Ok(backup_dir)
+}
+
+/// Imports `bridge-prefs.json` from the migrated Port dir or `%APPDATA%\com.dukkangames.port\`.
+/// Strips any receipt/secret fields and never reads `activation-receipt.json`.
+pub fn import_bridge_prefs(
+    migrated_port_dir: Option<&Path>,
+    appdata_dir: Option<&Path>,
+    dest_path: &Path,
+) -> Result<bool> {
+    const SECRET_KEYS: &[&str] = &[
+        "activationReceipt",
+        "activation_receipt",
+        "receipt",
+        "token",
+        "secret",
+        "licenseKey",
+        "activationKey",
+        "activation_key",
+        "license_key",
+        "auth_token",
+        "api_key",
+        "authToken",
+        "apiKey",
+    ];
+    let mut candidates = Vec::new();
+    if let Some(dir) = migrated_port_dir {
+        candidates.push(dir.join("bridge-prefs.json"));
+    }
+    if let Some(appdata) = appdata_dir {
+        let port_dir = if appdata.file_name().is_some_and(|n| n.eq_ignore_ascii_case("com.dukkangames.port")) {
+            appdata.to_path_buf()
+        } else {
+            appdata.join("com.dukkangames.port")
+        };
+        candidates.push(port_dir.join("bridge-prefs.json"));
+    }
+    for src in candidates {
+        if !src.is_file() || has_reparse_component_local(&src) {
+            continue;
+        }
+        let raw = fs::read(&src)?;
+        let stripped = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+        let mut parsed: serde_json::Value = match serde_json::from_slice::<serde_json::Value>(stripped) {
+            Ok(v) if v.is_object() => v,
+            _ => continue,
+        };
+        if let Some(obj) = parsed.as_object_mut() {
+            for key in SECRET_KEYS {
+                obj.remove(*key);
+            }
+        }
+        let out = serde_json::to_vec_pretty(&parsed)?;
+        atomic_write_bytes(dest_path, &out)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+const MAX_SETUP_CLEANUP_CANDIDATES: usize = 4;
+
+fn cleanup_old_setup_binary_for(exe: &Path) {
+    let suffixes = [".old", ".new", ".dl.part"];
+    for suffix in suffixes.into_iter().take(MAX_SETUP_CLEANUP_CANDIDATES) {
+        let mut s = exe.as_os_str().to_os_string();
+        s.push(suffix);
+        let p = PathBuf::from(s);
+        if p.is_file() && !is_reparse_point_local(&p) {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Best-effort bounded off-UI-thread cleanup of leftover `.old` / staged setup binaries.
+pub fn cleanup_old_setup_binary() {
+    if let Ok(exe) = env::current_exe() {
+        let _ = std::thread::Builder::new()
+            .name("setup-cleanup".to_owned())
+            .spawn(move || cleanup_old_setup_binary_for(&exe));
     }
 }
 
@@ -1274,6 +1741,78 @@ pub async fn check_setup_update(
     let allow_local_http = reqwest::Url::parse(github_api_base)
         .ok()
         .is_some_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost")));
+    let clean_current = current_version.trim().trim_start_matches(['v', 'V']);
+
+    // Try CDN SHA256SUMS.txt + .sig first when hitting production GitHub API.
+    if !allow_local_http && github_api_base.eq_ignore_ascii_case("https://api.github.com") {
+        let cdn_res: Result<Option<SetupSelfUpdateInfo>> = async {
+            let sums_bytes = fetch_bounded_bytes(
+                client,
+                LAUNCHER_SELF_UPDATE_SUMS_URL,
+                MAX_CHECKSUMS_BYTES,
+                Duration::from_secs(10),
+                CHECKSUMS_NAME,
+            )
+            .await?;
+            let sig_bytes = fetch_bounded_bytes(
+                client,
+                LAUNCHER_SELF_UPDATE_SIG_URL,
+                MAX_SIGNATURE_BYTES,
+                Duration::from_secs(10),
+                CHECKSUMS_SIG_NAME,
+            )
+            .await?;
+            verify_checksums_ed25519(&sums_bytes, &sig_bytes, public_key)?;
+            let sums_text = std::str::from_utf8(&sums_bytes)?;
+            let first_line = sums_text.lines().next().unwrap_or("").trim_end_matches('\r');
+            let rest = first_line
+                .strip_prefix("# DukkanGames Launcher ")
+                .context("Missing launcher header in CDN SHA256SUMS.txt")?
+                .trim();
+            let (hdr_repo, hdr_tag) = rest
+                .rsplit_once(' ')
+                .context("Invalid launcher header in CDN SHA256SUMS.txt")?;
+            ensure!(
+                hdr_repo.trim().eq_ignore_ascii_case(clean_repo),
+                "CDN SHA256SUMS repo mismatch"
+            );
+            let tag = hdr_tag.trim();
+            let latest_clean = tag.trim_start_matches(['v', 'V']);
+            let update_available = match (Version::parse(latest_clean), Version::parse(clean_current)) {
+                (Ok(lat), Ok(cur)) => lat > cur,
+                _ => false,
+            };
+            let release_url = format!("https://github.com/{clean_repo}/releases/tag/{tag}");
+            if !update_available {
+                return Ok(Some(SetupSelfUpdateInfo {
+                    current_version: clean_current.to_owned(),
+                    latest_version: latest_clean.to_owned(),
+                    update_available: false,
+                    release_url,
+                    download_url: None,
+                    expected_sha256: None,
+                    verified_signature: true,
+                }));
+            }
+            let expected_sha256 = extract_checksum_for_asset(sums_text, SETUP_ASSET_NAME)?;
+            let dl_url = format!("https://cdn.dukkangames.com/downloads/{tag}/{SETUP_ASSET_NAME}");
+            validate_asset_url(&dl_url, clean_repo, tag, SETUP_ASSET_NAME, false)?;
+            Ok(Some(SetupSelfUpdateInfo {
+                current_version: clean_current.to_owned(),
+                latest_version: latest_clean.to_owned(),
+                update_available: true,
+                release_url,
+                download_url: Some(dl_url),
+                expected_sha256: Some(expected_sha256),
+                verified_signature: true,
+            }))
+        }
+        .await;
+        if let Ok(Some(info)) = cdn_res {
+            return Ok(info);
+        }
+    }
+
     let url = format!("{}/repos/{}/releases/latest", github_api_base.trim_end_matches('/'), clean_repo);
 
     let api_res: Result<GitHubReleaseApi> = async {
@@ -1323,7 +1862,7 @@ pub async fn check_setup_update(
     let clean_current = current_version.trim().trim_start_matches(['v', 'V']);
     let update_available = match (Version::parse(clean_latest), Version::parse(clean_current)) {
         (Ok(lat), Ok(cur)) => lat > cur,
-        _ => clean_latest != clean_current && !clean_latest.is_empty(),
+        _ => false,
     };
     let release_url = format!("https://github.com/{clean_repo}/releases/tag/{}", release.tag_name);
     if !update_available {
@@ -1376,46 +1915,124 @@ pub async fn check_setup_update(
     })
 }
 
-pub async fn install_setup_update(client: &Client, info: &SetupSelfUpdateInfo) -> Result<PathBuf> {
+pub async fn install_setup_update<F>(
+    client: &Client,
+    info: &SetupSelfUpdateInfo,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(&str, u64, u64),
+{
     ensure!(info.verified_signature, "Setup update requires a verified Ed25519 signature");
     let dl_url = info.download_url.as_deref().context("Missing verified Setup download URL")?;
     let expected_sha = info.expected_sha256.as_deref().context("Missing verified Setup SHA-256")?;
-    let current_exe = env::current_exe().context("Locating current DukkanGamesLauncher.exe")?;
-    let parent = current_exe.parent().context("Setup exe has no parent folder")?;
-    let mut staged_os = current_exe.as_os_str().to_os_string();
-    staged_os.push(".new");
-    let staged_path = PathBuf::from(staged_os);
-    let mut part_os = current_exe.as_os_str().to_os_string();
-    part_os.push(".dl.part");
-    let part_path = PathBuf::from(part_os);
+    ensure!(
+        expected_sha.len() == 64 && expected_sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid expected Setup SHA-256"
+    );
+    let tag_with_v = if info.latest_version.starts_with(['v', 'V']) {
+        info.latest_version.clone()
+    } else {
+        format!("v{}", info.latest_version)
+    };
+    validate_asset_url(dl_url, DEFAULT_SETUP_REPO, &tag_with_v, SETUP_ASSET_NAME, false)
+        .or_else(|_| validate_asset_url(dl_url, DEFAULT_SETUP_REPO, &info.latest_version, SETUP_ASSET_NAME, false))?;
 
-    download_resumable_file(client, dl_url, &part_path, None, "downloading_setup", |_| {}).await?;
+    let temp_dir = env::temp_dir().join("dukkangames-launcher-update");
+    ensure!(
+        !has_reparse_component_local(&temp_dir),
+        "Refusing to stage update inside reparse-point path: {}",
+        temp_dir.display()
+    );
+    fs::create_dir_all(&temp_dir).context("Creating temporary update directory")?;
+    let sha_tag = &expected_sha[..16].to_ascii_lowercase();
+    let installer_path = temp_dir.join(SETUP_ASSET_NAME);
+    let part_path = temp_dir.join(format!("{SETUP_ASSET_NAME}.{sha_tag}.dl.part"));
+    let relaunch_flag = temp_dir.join("relaunch.flag");
+    for p in [&installer_path, &part_path, &relaunch_flag] {
+        ensure!(
+            !has_reparse_component_local(p),
+            "Refusing to write through reparse-point update path: {}",
+            p.display()
+        );
+    }
+
+    let mut dl_candidates = vec![dl_url.to_owned()];
+    if dl_url.starts_with("https://cdn.dukkangames.com/downloads/") {
+        if !dl_candidates.contains(&LAUNCHER_SELF_UPDATE_URL.to_owned()) {
+            dl_candidates.push(LAUNCHER_SELF_UPDATE_URL.to_owned());
+        }
+        let gh_fallback = format!(
+            "https://github.com/{DEFAULT_SETUP_REPO}/releases/download/{tag_with_v}/{SETUP_ASSET_NAME}"
+        );
+        if !dl_candidates.contains(&gh_fallback) {
+            dl_candidates.push(gh_fallback);
+        }
+    }
+    let mut dl_ok = false;
+    let mut last_dl_err = None;
+    for candidate_url in &dl_candidates {
+        match download_resumable_file(
+            client,
+            candidate_url,
+            &part_path,
+            None,
+            Some(MAX_SETUP_EXE_BYTES),
+            "downloading_setup",
+            |p| {
+                on_progress(&p.stage, p.bytes_downloaded, p.total_bytes);
+            },
+        )
+        .await
+        {
+            Ok(()) => {
+                dl_ok = true;
+                break;
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&part_path);
+                last_dl_err = Some(err);
+            }
+        }
+    }
+    if !dl_ok {
+        return Err(last_dl_err.unwrap_or_else(|| anyhow!("Failed to download {SETUP_ASSET_NAME}")));
+    }
     let actual_sha = sha256_file_hex(&part_path)?;
-    if actual_sha != expected_sha {
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
         let _ = fs::remove_file(&part_path);
-        bail!("Downloaded DukkanGamesLauncher.exe SHA-256 mismatch (expected {expected_sha}, got {actual_sha})");
+        bail!("Downloaded {SETUP_ASSET_NAME} SHA-256 mismatch (expected {expected_sha}, got {actual_sha})");
     }
     let meta_len = fs::metadata(&part_path)?.len();
     ensure!(meta_len > 0 && meta_len <= MAX_SETUP_EXE_BYTES, "Setup executable size out of bounds");
-    if staged_path.exists() {
-        let _ = fs::remove_file(&staged_path);
+    if installer_path.exists() {
+        let _ = fs::remove_file(&installer_path);
     }
-    fs::rename(&part_path, &staged_path)?;
+    fs::rename(&part_path, &installer_path)
+        .with_context(|| format!("Staging {SETUP_ASSET_NAME} in {}", temp_dir.display()))?;
+    fs::write(&relaunch_flag, b"1")
+        .with_context(|| format!("Writing relaunch flag {}", relaunch_flag.display()))?;
 
-    let mut backup_os = current_exe.as_os_str().to_os_string();
-    backup_os.push(".old");
-    let backup_path = PathBuf::from(backup_os);
-    if backup_path.exists() {
-        let _ = fs::remove_file(&backup_path);
+    let wait_pid = std::process::id().to_string();
+    #[cfg(windows)]
+    let spawn_res = {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        std::process::Command::new(&installer_path)
+            .args(["/S", "/WAITPID", &wait_pid])
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+    };
+    #[cfg(not(windows))]
+    let spawn_res = std::process::Command::new(&installer_path)
+        .args(["/S", "/WAITPID", &wait_pid])
+        .spawn();
+    if let Err(err) = spawn_res {
+        let _ = fs::remove_file(&relaunch_flag);
+        return Err(err).with_context(|| format!("Launching {}", installer_path.display()));
     }
-    fs::rename(&current_exe, &backup_path)
-        .with_context(|| format!("Staging running executable in {}", parent.display()))?;
-    if let Err(err) = fs::rename(&staged_path, &current_exe) {
-        let _ = fs::rename(&backup_path, &current_exe);
-        let _ = fs::remove_file(&staged_path);
-        return Err(err).context("Installing updated DukkanGamesLauncher.exe");
-    }
-    Ok(current_exe)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1528,7 +2145,7 @@ mod tests {
         assert_eq!(cfg_after["paths"]["dataDir"], r"G:\CustomSaves\data");
         assert_eq!(
             cfg_after["paths"]["cacheDir"],
-            port.join("cache-v06").to_string_lossy().as_ref()
+            port.join("cache-v08").to_string_lossy().as_ref()
         );
         assert_eq!(cfg_after["launch"]["console"], "series-x");
     }
@@ -1539,16 +2156,16 @@ mod tests {
         let port = dir.path().join("Port");
         fs::create_dir_all(&port).unwrap();
 
-        // Fresh install without launcher-config.json -> writes cache-v06
+        // Fresh install without launcher-config.json -> writes cache-v08
         write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files")).unwrap();
         let cfg_fresh: serde_json::Value =
             serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
         assert_eq!(
             cfg_fresh["paths"]["cacheDir"],
-            port.join("cache-v06").to_string_lossy().as_ref()
+            port.join("cache-v08").to_string_lossy().as_ref()
         );
 
-        // Empty/whitespace cacheDir -> writes cache-v06
+        // Empty/whitespace cacheDir -> writes cache-v08
         fs::write(
             port.join("launcher-config.json"),
             r#"{"paths":{"cacheDir":"   "}}"#,
@@ -1559,7 +2176,7 @@ mod tests {
             serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
         assert_eq!(
             cfg_empty["paths"]["cacheDir"],
-            port.join("cache-v06").to_string_lossy().as_ref()
+            port.join("cache-v08").to_string_lossy().as_ref()
         );
 
         // Existing customer override -> preserved verbatim
@@ -1818,7 +2435,7 @@ mod tests {
         assert!(merged.audio_muted);
 
         // Launcher header signature check succeeds cleanly
-        let sums = "# DukkanGames Launcher Lhbsh12/dukkangames-launcher v2.3.0\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  DukkanGamesLauncher.exe\n";
+        let sums = "# DukkanGames Launcher Lhbsh12/dukkangames-launcher v2.3.0\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  DukkanGamesLauncher-Setup.exe\n";
         verify_checksums_header(sums, "Lhbsh12/dukkangames-launcher", "v2.3.0").unwrap();
     }
 
@@ -1864,15 +2481,159 @@ mod tests {
         // Case 1: exact-size .part with expected_total = None -> accepts HTTP 416 bytes */len
         let exact_part = dir.path().join("exact.part");
         fs::write(&exact_part, &payload).unwrap();
-        download_resumable_file(&client, &url, &exact_part, None, "test", |_| {}).await.unwrap();
+        download_resumable_file(&client, &url, &exact_part, None, Some(MAX_SETUP_EXE_BYTES), "test", |_| {}).await.unwrap();
         assert_eq!(fs::read(&exact_part).unwrap(), payload);
 
         // Case 2: oversized/corrupt .part with expected_total = None -> clears .part and retries cleanly
         let over_part = dir.path().join("oversized.part");
         fs::write(&over_part, vec![b'z'; payload.len() + 10]).unwrap();
-        download_resumable_file(&client, &url, &over_part, None, "test", |_| {}).await.unwrap();
+        download_resumable_file(&client, &url, &over_part, None, Some(MAX_SETUP_EXE_BYTES), "test", |_| {}).await.unwrap();
         assert_eq!(fs::read(&over_part).unwrap(), payload);
 
         srv.abort();
+    }
+
+    #[test]
+    fn cfa_probe_accepts_writable_dir_and_rejects_nonexistent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(probe_dir_writable(dir.path()));
+        let missing = dir.path().join("does-not-exist");
+        assert!(!probe_dir_writable(&missing));
+    }
+
+    #[test]
+    fn cli_allowlist_accepts_valid_args_and_rejects_disallowed_or_unmarked() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = dir.path().join("Port");
+        fs::create_dir_all(&port).unwrap();
+
+        // Missing port marker must be rejected.
+        assert!(parse_cli_args(["--migrate-from", &port.to_string_lossy()]).is_err());
+
+        // With valid Port marker, both allowed flags succeed.
+        fs::write(port.join("launcher-config.json"), b"{}").unwrap();
+        let parsed = parse_cli_args([
+            "--migrate-from",
+            &port.to_string_lossy(),
+            "--wait-pid",
+            "4242",
+        ])
+        .unwrap();
+        assert_eq!(parsed.wait_pid, Some(4242));
+        assert_eq!(parsed.migrate_from.unwrap(), fs::canonicalize(&port).unwrap());
+
+        // Arbitrary flags, positional args, zero PID, and duplicates are rejected.
+        assert!(parse_cli_args(["--exec", "calc.exe"]).is_err());
+        assert!(parse_cli_args(["unexpected"]).is_err());
+        assert!(parse_cli_args(["--wait-pid", "0"]).is_err());
+        assert!(parse_cli_args(["--wait-pid", "abc"]).is_err());
+        assert!(parse_cli_args(["--wait-pid", "1", "--wait-pid", "2"]).is_err());
+    }
+
+    #[test]
+    fn cli_allowlist_accepts_mode_flags_and_combinations() {
+        let qp = parse_cli_args(["--quick-play"]).unwrap();
+        assert!(qp.quick_play);
+        assert!(!qp.wizard);
+        assert!(!qp.from_steam);
+
+        let steam = parse_cli_args(["--quick-play", "--from-steam"]).unwrap();
+        assert!(steam.quick_play);
+        assert!(steam.from_steam);
+        assert!(!steam.wizard);
+
+        let wiz = parse_cli_args(["--wizard"]).unwrap();
+        assert!(wiz.wizard);
+        assert!(!wiz.quick_play);
+        assert!(!wiz.from_steam);
+
+        assert!(parse_cli_args(["--quick-play", "--unknown-flag"]).is_err());
+    }
+
+    #[test]
+    fn pre_v3_backup_is_distinct_and_never_clobbers_classic_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = dir.path().join("Port");
+        fs::create_dir_all(&port).unwrap();
+        fs::write(port.join("launcher-config.json"), br#"{"v":2}"#).unwrap();
+
+        let classic = dir.path().join("classic-backup");
+        fs::create_dir_all(&classic).unwrap();
+        fs::write(classic.join("launcher-config.json"), br#"{"classic":true}"#).unwrap();
+
+        let backup = create_pre_v3_backup(&port, dir.path()).unwrap();
+        assert_eq!(backup, dir.path().join("pre-v3-backup"));
+        assert_eq!(
+            fs::read(backup.join("launcher-config.json")).unwrap(),
+            br#"{"v":2}"#
+        );
+        assert_eq!(
+            fs::read(classic.join("launcher-config.json")).unwrap(),
+            br#"{"classic":true}"#
+        );
+    }
+
+    #[test]
+    fn import_bridge_prefs_copies_cleanly_and_strips_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let appdata = dir.path().join("AppData");
+        let port_appdata = appdata.join("com.dukkangames.port");
+        fs::create_dir_all(&port_appdata).unwrap();
+        fs::write(
+            port_appdata.join("bridge-prefs.json"),
+            br#"{"theme":"dark","activationReceipt":"secret-val","token":"tok"}"#,
+        )
+        .unwrap();
+        fs::write(port_appdata.join("activation-receipt.json"), br#"{"raw":"secret"}"#).unwrap();
+
+        let dest = dir.path().join("dest").join("bridge-prefs.json");
+        assert!(import_bridge_prefs(None, Some(&appdata), &dest).unwrap());
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&dest).unwrap()).unwrap();
+        assert_eq!(saved["theme"], "dark");
+        assert!(saved.get("activationReceipt").is_none());
+        assert!(saved.get("token").is_none());
+        assert!(port_appdata.join("activation-receipt.json").exists());
+    }
+
+    #[test]
+    fn validate_asset_url_accepts_cdn_versioned_and_latest_and_rejects_query_or_userinfo() {
+        assert!(validate_asset_url(
+            "https://cdn.dukkangames.com/downloads/v3.0.0/DukkanGamesLauncher-Setup.exe",
+            DEFAULT_SETUP_REPO,
+            "v3.0.0",
+            "DukkanGamesLauncher-Setup.exe",
+            false,
+        )
+        .is_ok());
+        assert!(validate_asset_url(
+            "https://cdn.dukkangames.com/downloads/DukkanGamesLauncher-Setup.exe",
+            DEFAULT_SETUP_REPO,
+            "v3.0.0",
+            "DukkanGamesLauncher-Setup.exe",
+            false,
+        )
+        .is_ok());
+        assert!(validate_asset_url(
+            "https://cdn.dukkangames.com/downloads/v3.0.0/DukkanGamesLauncher-Setup.exe?token=1",
+            DEFAULT_SETUP_REPO,
+            "v3.0.0",
+            "DukkanGamesLauncher-Setup.exe",
+            false,
+        )
+        .is_err());
+        assert!(validate_asset_url(
+            "https://evil@cdn.dukkangames.com/downloads/v3.0.0/DukkanGamesLauncher-Setup.exe",
+            DEFAULT_SETUP_REPO,
+            "v3.0.0",
+            "DukkanGamesLauncher-Setup.exe",
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn setup_latest_download_url_points_to_setup_installer() {
+        assert!(SETUP_LATEST_DOWNLOAD_URL.ends_with("/DukkanGamesLauncher-Setup.exe"));
+        assert_eq!(SETUP_LATEST_DOWNLOAD_URL, LAUNCHER_SELF_UPDATE_URL);
     }
 }

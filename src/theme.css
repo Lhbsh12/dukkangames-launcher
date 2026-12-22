@@ -1,0 +1,92 @@
+/* ============================================================================
+ * DukkanGames Launcher — Vice Dusk Design Token System & Bundled Fonts
+ * ============================================================================ */
+
+@font-face {
+  font-family: "IBM Plex Sans Arabic";
+  src: url("./fonts/IBMPlexSansArabic-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "IBM Plex Sans Arabic";
+  src: url("./fonts/IBMPlexSansArabic-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root,
+:root[data-theme="vice-dusk"],
+:root[data-theme="dukkan"] {
+  color-scheme: dark;
+
+  /* Core surfaces */
+  --bg: #070a14;
+  --bg-elevated: #0d1224;
+  --surface: #131a30;
+  --surface-glass: rgba(16, 22, 42, 0.86);
+  --surface-hover: #1b2544;
+  --border: rgba(176, 192, 232, 0.14);
+  --border-strong: rgba(244, 114, 182, 0.34);
+
+  /* Typography & contrast (WCAG AA on dark surfaces) */
+  --fg: #f5f7ff;
+  --fg-muted: #c6d0e6;
+  --fg-subtle: #9aa9c9;
+
+  /* Vice Dusk accents */
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-pink: #db2777;
+  --accent-pink-soft: rgba(219, 39, 119, 0.16);
+  --accent-pink-border: rgba(244, 114, 182, 0.36);
+  --accent-blend: linear-gradient(135deg, #1d4ed8 0%, #4f46e5 52%, #be185d 100%);
+  --accent-blend-hover: linear-gradient(135deg, #2563eb 0%, #6366f1 52%, #db2777 100%);
+  --accent-blend-soft: linear-gradient(135deg, rgba(37, 99, 235, 0.2) 0%, rgba(219, 39, 119, 0.16) 100%);
+  --accent-text: #a5b4fc;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(37, 99, 235, 0.18);
+  --accent-border: rgba(96, 165, 250, 0.36);
+
+  /* Semantic status */
+  --ok: #6ee7b7;
+  --ok-soft: rgba(110, 231, 183, 0.12);
+  --ok-border: rgba(110, 231, 183, 0.32);
+  --warn: #fcd34d;
+  --warn-soft: rgba(252, 211, 77, 0.12);
+  --warn-border: rgba(252, 211, 77, 0.32);
+  --danger: #fda4af;
+  --danger-soft: rgba(244, 63, 94, 0.16);
+  --danger-border: rgba(251, 113, 133, 0.36);
+  --info-soft: rgba(56, 189, 248, 0.12);
+  --info-border: rgba(56, 189, 248, 0.32);
+
+  /* Vice Dusk helpers */
+  --vice-rose: #f472b6;
+  --vice-cyan: #38bdf8;
+  --vice-amber: #fb923c;
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --bg-gradient:
+    radial-gradient(ellipse 68% 52% at 14% 0%, rgba(37, 99, 235, 0.16), transparent 60%),
+    radial-gradient(ellipse 62% 48% at 88% 0%, rgba(219, 39, 119, 0.14), transparent 58%);
+
+  /* Typography stacks */
+  --font-sans: "IBM Plex Sans Arabic", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "IBM Plex Sans Arabic", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "Consolas", ui-monospace, monospace;
+}
+
+html[lang="ar"] h1,
+html[lang="ar"] h2,
+html[lang="ar"] h3,
+html[lang="ar"] h4,
+html[lang="ar"] button,
+html[lang="ar"] .btn,
+html[lang="ar"] strong,
+html[lang="ar"] b,
+html[lang="ar"] th {
+  font-weight: 600;
+}

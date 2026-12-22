@@ -5,11 +5,11 @@
 ### Layer 1 — Free Cryptographic Ed25519 + SHA-256 (Active Now)
 All customer-facing executables, archives, and game-data manifests are verified client-side before execution or extraction using pinned 32-byte Ed25519 public keys:
 
-1. **`dukkangames-port` release keypair**
+1. **Unified release keypair (`dukkangames-launcher`, `dukkangames-port`, engine & mods catalogs)**
    - Embedded public key (`3299826fc1020be2880e1586b6224a98c387cfb631d30af138972f2e981fe078`):
      - `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-port\launcher\src-tauri\dukkan-update-ed25519.pub`
      - `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-launcher\src-tauri\keys\dukkan-port-release.pub`
-   - Signs `SHA256SUMS.txt` (`SHA256SUMS.txt.sig`) for `Lhbsh12/dukkangames-port` GitHub Releases.
+   - Signs `SHA256SUMS.txt` (`SHA256SUMS.txt.sig`) for `DukkanGamesLauncher-Setup.exe`, `mods-catalog-v3.json.sig`, and `engine/latest.json.sig` (verified against `dukkan-update-ed25519.pub` / `dukkan-port-release.pub`).
    - GitHub Actions secret (`dukkangames-port` & `dukkangames-launcher`): `RELEASE_SIGNING_PRIVATE_KEY` (PKCS#8 PEM kept strictly outside git, never committed).
 
 2. **`manifest-signing` keypair**
@@ -26,7 +26,7 @@ While Ed25519 guarantees cryptographic tamper-resistance, Windows Defender Smart
 
 Both GitHub Actions workflows contain pre-wired `signtool.exe` steps gated behind repository variable `ENABLE_AUTHENTICODE`:
 - `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-port\.github\workflows\release.yml` (signs `DukkanGamesEngine.exe` and `DukkanGamesPort.exe` BEFORE zipping & computing `SHA256SUMS.txt`, then runs `signtool verify /pa`).
-- `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-launcher\.github\workflows\build-setup.yml` (signs `dist/DukkanGamesLauncher.exe` AFTER cargo build and BEFORE generating `SHA256SUMS.txt`, then runs `signtool verify /pa`).
+- `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-launcher\.github\workflows\build-setup.yml` (signs `DukkanGamesLauncher-Setup.exe` AFTER NSIS packaging and BEFORE generating `SHA256SUMS.txt`, then runs `signtool verify /pa`).
 
 ### Steps to Enable Authenticode in Production
 1. Export your OV or EV Windows Code Signing certificate as a password-protected `.pfx`.
@@ -40,4 +40,4 @@ Both GitHub Actions workflows contain pre-wired `signtool.exe` steps gated behin
 4. Add repository **Variable**:
    - `ENABLE_AUTHENTICODE` = `true`
 5. Tag a new release — CI automatically signs, timestamps (`http://timestamp.digicert.com`), runs `signtool verify /pa`, recomputes `SHA256SUMS.txt`, and publishes GitHub Release assets.
-6. Update the published SHA-256 hash on `C:\DUKKAN\Website\gta-vi.html` and `C:\DUKKAN\Website\launcher-guide.html` (after pushing/deploying) to match the newly tagged `DukkanGamesLauncher.exe`.
+6. Update the published SHA-256 hash on `C:\DUKKAN\Website\gta-vi.html` and `C:\DUKKAN\Website\launcher-guide.html` (after pushing/deploying) to match the newly tagged `DukkanGamesLauncher-Setup.exe`.

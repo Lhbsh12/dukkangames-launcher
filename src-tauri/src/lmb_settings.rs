@@ -1,0 +1,1539 @@
+//! Portable `lmb.toml` settings service backed by `larp-settings-core`.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow};
+use larp_settings_core::{
+    lock::{LockMarker, LockProbe, classify_marker, lock_path},
+    pipeline::{
+        EffectivePipeline, FeatureStatus, FeatureTruth, NvidiaArch, RawHardwareProbe,
+        normalize_caps, probe_install_dlls_with_overrides, resolve_pipeline,
+        resolve_pipeline_intent,
+    },
+    presets::{BUILTIN_PRESETS, Preset, apply_preset as core_apply_preset, detect_active_preset},
+    registry::{
+        BlockKind, Kind, PresetScope, RAW_BLOCK_REGISTRY, REGISTRY, Surface, Tab, Tier, When,
+    },
+    toml::{LmbDoc, LmbValue, migrate_in_place, parse_tolerant_bool},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::hardware::Hardware;
+
+static LMB_IO_LOCK: Mutex<()> = Mutex::new(());
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const SAVE_RENAME_ATTEMPTS: usize = 5;
+const LEGACY_TITLE_ID: &str = "7952987A";
+const ULTRA_LOW_6GB_ID: &str = "ultra_low_6gb";
+const ULTRA_LOW_6GB_KEYS: &[(&str, &str, &str)] = &[
+    ("meta", "profile", "custom"),
+    ("meta", "console", "series-s"),
+    ("graphics", "upscaler_mode", "perf"),
+    ("graphics", "texture_detail", "2 levels down"),
+    ("graphics", "view_distance", "0.75"),
+    ("graphics", "low_memory", "on"),
+    ("graphics", "vram_limit", "80"),
+];
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmbPresetDto {
+    pub id: String,
+    pub label: String,
+    pub console: String,
+    pub description: String,
+    pub recommended: bool,
+    pub manual_opt_in: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmbChoiceDto {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmbSettingMetaDto {
+    pub id: String,
+    pub section: String,
+    pub key: String,
+    pub label: String,
+    pub tab: String,
+    pub tier: String,
+    pub when: String,
+    pub surface: String,
+    pub preset_scope: String,
+    pub kind: String,
+    pub default_value: String,
+    pub choices: Vec<LmbChoiceDto>,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub step: Option<i64>,
+    pub unit: Option<String>,
+    pub float_values: Option<Vec<f64>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmbRawKeyMetaDto {
+    pub key: String,
+    pub label: String,
+    pub offset: usize,
+    pub kind: String,
+    pub when: String,
+    pub choices: Vec<LmbChoiceDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmbFeatureTruthDto {
+    pub requested: String,
+    pub effective: String,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmbPipelineEffectiveDto {
+    pub upscaler: LmbFeatureTruthDto,
+    pub ray_reconstruction: LmbFeatureTruthDto,
+    pub frame_gen: LmbFeatureTruthDto,
+    pub mfg_unlocker: LmbFeatureTruthDto,
+    pub dlss5_nr: LmbFeatureTruthDto,
+    pub latency: LmbFeatureTruthDto,
+    pub frame_warp: LmbFeatureTruthDto,
+    pub hdr: LmbFeatureTruthDto,
+    pub fg_backend: String,
+    pub fg_multiplier: String,
+    pub beer_rr_requested: bool,
+    pub beer_rr_active: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmbValuePatch {
+    pub section: String,
+    pub key: String,
+    /// Stringified value (`"on"`, `"off"`, `"2x"`, `"1920x1080"`, `"42"`, etc.).
+    /// `None` removes the key (reverting to default / inherited preset).
+    pub value: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmbLockStatusDto {
+    pub locked: bool,
+    pub reason: Option<String>,
+    pub pid: Option<u32>,
+    pub image_hint: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LmbStateDto {
+    pub path: String,
+    pub exists: bool,
+    pub active_preset: String,
+    pub recommended_preset: String,
+    pub effective_console: String,
+    pub low_memory_active: bool,
+    pub total_ram_mib: u64,
+    pub lock: LmbLockStatusDto,
+    pub presets: Vec<LmbPresetDto>,
+    pub settings: Vec<LmbSettingMetaDto>,
+    pub raw_keys: Vec<LmbRawKeyMetaDto>,
+    pub values: BTreeMap<String, String>,
+    pub pipeline: LmbPipelineEffectiveDto,
+}
+
+fn lock_io() -> std::sync::MutexGuard<'static, ()> {
+    LMB_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn lmb_toml_path(port_root: &Path) -> PathBuf {
+    port_root.join("lmb.toml")
+}
+
+pub fn load_doc(port_root: &Path) -> Result<LmbDoc> {
+    let path = lmb_toml_path(port_root);
+    if !path.is_file() {
+        return Ok(LmbDoc::new());
+    }
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("read {}", path.display()))?;
+    let mut doc = LmbDoc::parse(&text);
+    migrate_in_place(&mut doc);
+    Ok(doc)
+}
+
+fn save_doc_atomic(path: &Path, doc: &LmbDoc) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create parent dir {}", parent.display()))?;
+    }
+    let payload = doc.to_toml();
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("lmb.toml"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_res = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        file.write_all(payload.as_bytes())
+            .with_context(|| format!("write temp file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync temp file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let mut last_err = None;
+    for attempt in 0..SAVE_RENAME_ATTEMPTS {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < SAVE_RENAME_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    Err(anyhow!(
+        "failed to atomically replace {} after {SAVE_RENAME_ATTEMPTS} attempts: {}",
+        path.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".into())
+    ))
+}
+
+pub fn is_live_engine_process_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("dukkangameslauncher") || lower.starts_with("larp-launcher") {
+        return false;
+    }
+    lower.ends_with(".exe")
+        && (lower.starts_with("dukkangamesengine") || lower.starts_with("larp"))
+}
+
+#[cfg(windows)]
+fn is_live_engine_pid(pid: u32) -> bool {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+    };
+    use windows::core::PWSTR;
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: Handle is checked for errors and always closed before returning.
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return false;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let file_name = Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        is_live_engine_process_name(file_name)
+    }
+}
+
+#[cfg(not(windows))]
+fn is_live_engine_pid(_pid: u32) -> bool {
+    false
+}
+
+pub fn probe_lmb_lock(port_root: &Path, is_engine_running: bool) -> LmbLockStatusDto {
+    if is_engine_running {
+        return LmbLockStatusDto {
+            locked: true,
+            reason: Some("Game engine is currently running".into()),
+            pid: None,
+            image_hint: None,
+        };
+    }
+
+    let marker_path = lock_path(&lmb_toml_path(port_root));
+    let Ok(text) = fs::read_to_string(&marker_path) else {
+        return LmbLockStatusDto {
+            locked: false,
+            reason: None,
+            pid: None,
+            image_hint: None,
+        };
+    };
+
+    match classify_marker(&text, |pid, _started_unix| is_live_engine_pid(pid)) {
+        LockProbe::Free | LockProbe::Stale(_) => LmbLockStatusDto {
+            locked: false,
+            reason: None,
+            pid: None,
+            image_hint: None,
+        },
+        LockProbe::Held(LockMarker {
+            pid, image_hint, ..
+        }) => LmbLockStatusDto {
+            locked: true,
+            reason: Some(format!("Settings locked by running engine (PID {pid})")),
+            pid: Some(pid),
+            image_hint: (!image_hint.is_empty()).then_some(image_hint),
+        },
+    }
+}
+
+pub fn total_ram_mib() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `dwLength` is initialized to the exact struct size.
+        if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
+            return status.ullTotalPhys / (1024 * 1024);
+        }
+    }
+    0
+}
+
+fn default_fg_backend_for_hw(hw: &Hardware) -> &'static str {
+    match hw.arch.to_ascii_lowercase().as_str() {
+        "turing" | "ampere" => "xess",
+        _ => "auto", // ada/blackwell resolve to dlss_streamline/dlss_ngx via pipeline.rs
+    }
+}
+
+pub fn recommend_preset(hw: &Hardware) -> &'static str {
+    let vram_mib = hw.vram_bytes.unwrap_or(0) / (1024 * 1024);
+    let arch_lower = hw.arch.to_ascii_lowercase();
+    let is_rtx_40_or_50 = matches!(arch_lower.as_str(), "ada" | "blackwell");
+
+    if hw.vram_bytes.is_some() && vram_mib < 7_168 {
+        ULTRA_LOW_6GB_ID
+    } else if vram_mib < 10_752 || hw.logical_cores < 12 {
+        "low_spec_8gb"
+    } else if vram_mib >= 15_872 && is_rtx_40_or_50 {
+        "ps5_pro"
+    } else if vram_mib >= 11_776 {
+        "series_x"
+    } else if vram_mib >= 10_752 {
+        "series_s"
+    } else {
+        "low_spec_8gb"
+    }
+}
+
+pub fn effective_console_for_doc(doc: &LmbDoc) -> String {
+    doc.get("meta", "console")
+        .and_then(LmbValue::as_str)
+        .filter(|s| matches!(*s, "series-x" | "series-s"))
+        .unwrap_or("series-x")
+        .to_owned()
+}
+
+pub fn is_low_memory_for_ram(doc: &LmbDoc, ram_mib: u64) -> bool {
+    let token = doc
+        .get("graphics", "low_memory")
+        .and_then(LmbValue::scalar_text)
+        .unwrap_or_else(|| "auto".into())
+        .trim()
+        .to_ascii_lowercase();
+    match token.as_str() {
+        "on" | "true" | "1" | "yes" => true,
+        "off" | "false" | "0" | "no" => false,
+        _ => (1..=16_384).contains(&ram_mib),
+    }
+}
+
+pub fn beer_rr_requested(doc: &LmbDoc) -> bool {
+    doc.get("graphics", "rr_raw")
+        .and_then(LmbValue::as_bool)
+        .unwrap_or(false)
+}
+
+pub fn beer_rr_active(doc: &LmbDoc, effective: &EffectivePipeline) -> bool {
+    beer_rr_requested(doc) && effective.ray_reconstruction.effective == "on"
+}
+
+fn find_builtin_preset(name: &str) -> Option<&'static Preset> {
+    BUILTIN_PRESETS.iter().find(|p| p.name == name)
+}
+
+fn scalar_matches_def(kind: Kind, actual: &str, expected: &str, default_val: &str) -> bool {
+    let act = if actual.trim().eq_ignore_ascii_case("default") {
+        default_val
+    } else {
+        actual.trim()
+    };
+    let exp = if expected.trim().eq_ignore_ascii_case("default") {
+        default_val
+    } else {
+        expected.trim()
+    };
+    match kind {
+        Kind::Bool => match (parse_tolerant_bool(act), parse_tolerant_bool(exp)) {
+            (Some(a), Some(b)) => a == b,
+            _ => act.eq_ignore_ascii_case(exp),
+        },
+        Kind::FloatStep { .. } => match (act.parse::<f64>(), exp.parse::<f64>()) {
+            (Ok(a), Ok(b)) => (a - b).abs() < 1e-6,
+            _ => act.eq_ignore_ascii_case(exp),
+        },
+        Kind::IntRange { .. } => match (act.parse::<i64>(), exp.parse::<i64>()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => act.eq_ignore_ascii_case(exp),
+        },
+        Kind::Enum(_) | Kind::Text => act.eq_ignore_ascii_case(exp),
+    }
+}
+
+fn matches_ultra_low_6gb(doc: &LmbDoc, hw: &Hardware) -> bool {
+    if doc.section("raw_block").next().is_some() {
+        return false;
+    }
+    let fg_backend = default_fg_backend_for_hw(hw);
+    let expected_override = |section: &str, key: &str| -> Option<&'static str> {
+        if section == "graphics" && key == "fg_backend" {
+            return Some(fg_backend);
+        }
+        if section == "graphics" && key == "fg_multiplier" {
+            return Some("2x");
+        }
+        ULTRA_LOW_6GB_KEYS
+            .iter()
+            .find(|(s, k, _)| *s == section && *k == key)
+            .map(|(_, _, v)| *v)
+    };
+    REGISTRY
+        .iter()
+        .filter(|def| def.preset_scope == PresetScope::Quality)
+        .all(|def| {
+            let expected = expected_override(def.section, def.key).unwrap_or(def.default);
+            match doc.get(def.section, def.key).and_then(LmbValue::scalar_text) {
+                None => scalar_matches_def(def.kind, def.default, expected, def.default),
+                Some(actual) => scalar_matches_def(def.kind, &actual, expected, def.default),
+            }
+        })
+}
+
+fn detect_active_preset_with_overlay(doc: &LmbDoc, hw: &Hardware) -> &'static str {
+    if matches_ultra_low_6gb(doc, hw) {
+        return ULTRA_LOW_6GB_ID;
+    }
+    let direct = detect_active_preset(doc, BUILTIN_PRESETS.as_slice());
+    if direct != "Custom" {
+        return direct;
+    }
+    if default_fg_backend_for_hw(hw) == "xess"
+        && doc
+            .get("graphics", "fg_backend")
+            .and_then(LmbValue::scalar_text)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("xess"))
+    {
+        let mut normalized = doc.clone();
+        normalized.set("graphics", "fg_backend", "auto");
+        let candidate = detect_active_preset(&normalized, BUILTIN_PRESETS.as_slice());
+        if let Some(preset) = find_builtin_preset(candidate) {
+            let preset_fg_mult = preset
+                .settings
+                .get("graphics", "fg_multiplier")
+                .and_then(LmbValue::scalar_text)
+                .unwrap_or_else(|| "off".into());
+            if !preset_fg_mult.trim().eq_ignore_ascii_case("off") {
+                return candidate;
+            }
+        }
+    }
+    "custom"
+}
+
+fn apply_preset_to_doc(doc: &mut LmbDoc, preset_id: &str, hw: &Hardware) -> Result<()> {
+    if preset_id == ULTRA_LOW_6GB_ID {
+        migrate_in_place(doc);
+        for def in REGISTRY
+            .iter()
+            .filter(|def| def.preset_scope == PresetScope::Quality)
+        {
+            doc.remove(def.section, def.key);
+        }
+        let raw_keys: Vec<String> = doc
+            .section("raw_block")
+            .map(|(k, _)| k.to_owned())
+            .collect();
+        for key in raw_keys {
+            doc.remove("raw_block", &key);
+        }
+        doc.remove_empty_section("raw_block");
+        for (section, key, value) in ULTRA_LOW_6GB_KEYS {
+            doc.set(section, key, *value);
+        }
+        doc.set("graphics", "fg_backend", default_fg_backend_for_hw(hw));
+        doc.set("graphics", "fg_multiplier", "2x");
+    } else {
+        let preset = find_builtin_preset(preset_id)
+            .ok_or_else(|| anyhow!("unknown preset '{preset_id}'"))?;
+        core_apply_preset(doc, preset);
+        if default_fg_backend_for_hw(hw) == "xess" {
+            let preset_fg_mult = preset
+                .settings
+                .get("graphics", "fg_multiplier")
+                .and_then(LmbValue::scalar_text)
+                .unwrap_or_else(|| "off".into());
+            if !preset_fg_mult.trim().eq_ignore_ascii_case("off") {
+                doc.set("graphics", "fg_backend", "xess");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tab_token(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Graphics => "graphics",
+        Tab::DisplayHdr => "displayHdr",
+        Tab::Controls => "controls",
+        Tab::OverlayHud => "overlayHud",
+        Tab::Experimental => "experimental",
+        Tab::PreLaunch => "preLaunch",
+    }
+}
+
+fn tier_token(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Standard => "standard",
+        Tier::Experimental => "experimental",
+        Tier::RawBlock => "rawBlock",
+    }
+}
+
+fn when_token(when: When) -> &'static str {
+    match when {
+        When::Live => "live",
+        When::FrameReset => "frameReset",
+        When::Restart => "restart",
+    }
+}
+
+fn surface_token(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Both => "both",
+        Surface::LauncherOnly => "launcherOnly",
+    }
+}
+
+fn scope_token(scope: PresetScope) -> &'static str {
+    match scope {
+        PresetScope::Quality => "quality",
+        PresetScope::UserPersonal => "userPersonal",
+    }
+}
+
+fn block_kind_token(kind: BlockKind) -> &'static str {
+    match kind {
+        BlockKind::Bool => "bool",
+        BlockKind::U32 => "u32",
+        BlockKind::I32 => "i32",
+        BlockKind::F32 => "f32",
+        BlockKind::Resolution => "resolution",
+    }
+}
+
+fn preset_label(name: &str) -> String {
+    match name {
+        ULTRA_LOW_6GB_ID => "Ultra Low-Spec 6 GB".into(),
+        "low_spec_8gb" => "Low Spec (8 GB)".into(),
+        "series_s" => "Xbox Series S".into(),
+        "series_x" => "Xbox Series X".into(),
+        "ps5_pro" => "PS5 Pro".into(),
+        "high_end_pc" => "High-End PC".into(),
+        other => other.replace('_', " "),
+    }
+}
+
+fn preset_description(name: &str) -> String {
+    match name {
+        ULTRA_LOW_6GB_ID => "Maximum VRAM savings tuned for 6 GB VRAM GPUs.".into(),
+        "low_spec_8gb" => "Balanced visuals tuned for 8 GB VRAM GPUs and lower-core CPUs.".into(),
+        "series_s" => "Series S baseline console profile with balanced upscaling.".into(),
+        "series_x" => "Series X baseline console profile with quality upscaling.".into(),
+        "ps5_pro" => "Enhanced ray tracing and Beer RR profile for 16 GB+ RTX 40/50 GPUs.".into(),
+        "high_end_pc" => "Maximum quality manual opt-in profile for flagship systems.".into(),
+        _ => String::new(),
+    }
+}
+
+fn truth_dto(truth: &FeatureTruth) -> LmbFeatureTruthDto {
+    let (status, detail) = match &truth.status {
+        FeatureStatus::Active => ("active".into(), None),
+        FeatureStatus::Off => ("off".into(), None),
+        FeatureStatus::Adjusted { reason } => ("adjusted".into(), Some(reason.clone())),
+        FeatureStatus::Blocked { reason, .. } => ("blocked".into(), Some(reason.clone())),
+        FeatureStatus::OverriddenByEnv { env_var } => (
+            "overridden".into(),
+            Some(format!("Overridden by {env_var}")),
+        ),
+    };
+    LmbFeatureTruthDto {
+        requested: truth.requested.clone(),
+        effective: truth.effective.clone(),
+        status,
+        detail,
+    }
+}
+
+fn nvidia_arch_from_hw(hw: &Hardware) -> Option<NvidiaArch> {
+    match hw.arch.to_ascii_lowercase().as_str() {
+        "blackwell" => Some(NvidiaArch::Blackwell50),
+        "ada" => Some(NvidiaArch::Ada40),
+        "ampere" => Some(NvidiaArch::Ampere30),
+        "turing" => Some(NvidiaArch::Turing20),
+        _ => None,
+    }
+}
+
+fn compute_pipeline_dto(port_root: &Path, doc: &LmbDoc, hw: &Hardware) -> LmbPipelineEffectiveDto {
+    let dlls = probe_install_dlls_with_overrides(port_root, None, None, None);
+    let raw = RawHardwareProbe {
+        vendor_id: hw.vendor_id,
+        nvidia_arch: nvidia_arch_from_hw(hw),
+        vram_mib: (hw.vram_bytes.unwrap_or(0) / (1024 * 1024)) as u32,
+        hags_registry_value: None,
+        is_windows_11_or_newer: hw.os.contains("Windows 11"),
+        dlls,
+        hdr_capable: None,
+        vrr_capable: None,
+        refresh_hz: None,
+    };
+    let caps = normalize_caps(&raw);
+    let intent = resolve_pipeline_intent(doc, |name| std::env::var(name).ok());
+    let effective = resolve_pipeline(&intent, &caps);
+    let beer_req = beer_rr_requested(doc);
+    let beer_act = beer_rr_active(doc, &effective);
+
+    LmbPipelineEffectiveDto {
+        upscaler: truth_dto(&effective.upscaler),
+        ray_reconstruction: truth_dto(&effective.ray_reconstruction),
+        frame_gen: truth_dto(&effective.frame_gen),
+        mfg_unlocker: truth_dto(&effective.mfg_unlocker),
+        dlss5_nr: truth_dto(&effective.dlss5_nr),
+        latency: truth_dto(&effective.latency),
+        frame_warp: truth_dto(&effective.frame_warp),
+        hdr: truth_dto(&effective.hdr),
+        fg_backend: effective.fg_backend.as_str().into(),
+        fg_multiplier: if effective.fg_multiplier.factor() <= 1 {
+            "off".into()
+        } else {
+            format!("{}x", effective.fg_multiplier.factor())
+        },
+        beer_rr_requested: beer_req,
+        beer_rr_active: beer_act,
+    }
+}
+
+fn build_values_map(doc: &LmbDoc) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for def in REGISTRY {
+        let key = format!("{}.{}", def.section, def.key);
+        let value = doc
+            .get(def.section, def.key)
+            .and_then(LmbValue::scalar_text)
+            .unwrap_or_else(|| def.default.to_owned());
+        map.insert(key, value);
+    }
+    for raw in RAW_BLOCK_REGISTRY {
+        let key = format!("raw_block.{}", raw.key);
+        if let Some(value) = doc
+            .get("raw_block", raw.key)
+            .and_then(LmbValue::scalar_text)
+        {
+            map.insert(key, value);
+        }
+    }
+    map
+}
+
+fn build_state_dto(
+    port_root: &Path,
+    doc: &LmbDoc,
+    hw: &Hardware,
+    is_engine_running: bool,
+) -> LmbStateDto {
+    let path = lmb_toml_path(port_root);
+    let recommended = recommend_preset(hw);
+    let ram_mib = total_ram_mib();
+    let active = detect_active_preset_with_overlay(doc, hw).to_owned();
+
+    let mut presets = Vec::with_capacity(BUILTIN_PRESETS.len() + 1);
+    presets.push(LmbPresetDto {
+        id: ULTRA_LOW_6GB_ID.to_owned(),
+        label: preset_label(ULTRA_LOW_6GB_ID),
+        console: "series-s".to_owned(),
+        description: preset_description(ULTRA_LOW_6GB_ID),
+        recommended: recommended == ULTRA_LOW_6GB_ID,
+        manual_opt_in: false,
+    });
+    presets.extend(BUILTIN_PRESETS.iter().map(|preset| LmbPresetDto {
+        id: preset.name.clone(),
+        label: preset_label(&preset.name),
+        console: preset
+            .settings
+            .get("meta", "console")
+            .and_then(LmbValue::as_str)
+            .unwrap_or("series-x")
+            .to_owned(),
+        description: preset_description(&preset.name),
+        recommended: preset.name == recommended,
+        manual_opt_in: preset.name == "high_end_pc",
+    }));
+
+    let settings = REGISTRY
+        .iter()
+        .map(|def| {
+            let (kind, choices, min, max, step, unit, float_values) = match def.kind {
+                Kind::Bool => ("bool", Vec::new(), None, None, None, None, None),
+                Kind::Enum(items) => (
+                    "enum",
+                    items
+                        .iter()
+                        .map(|c| LmbChoiceDto {
+                            value: c.text.to_owned(),
+                            label: c.text.to_owned(),
+                        })
+                        .collect(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Kind::IntRange {
+                    min,
+                    max,
+                    step,
+                    unit,
+                } => (
+                    "intRange",
+                    Vec::new(),
+                    Some(min),
+                    Some(max),
+                    Some(step),
+                    (!unit.is_empty()).then_some(unit.to_owned()),
+                    None,
+                ),
+                Kind::FloatStep { values } => (
+                    "floatStep",
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(values.to_vec()),
+                ),
+                Kind::Text => ("text", Vec::new(), None, None, None, None, None),
+            };
+            LmbSettingMetaDto {
+                id: format!("{:?}", def.id),
+                section: def.section.to_owned(),
+                key: def.key.to_owned(),
+                label: def.label.to_owned(),
+                tab: tab_token(def.tab).to_owned(),
+                tier: tier_token(def.tier).to_owned(),
+                when: when_token(def.when).to_owned(),
+                surface: surface_token(def.surface).to_owned(),
+                preset_scope: scope_token(def.preset_scope).to_owned(),
+                kind: kind.to_owned(),
+                default_value: def.default.to_owned(),
+                choices,
+                min,
+                max,
+                step,
+                unit,
+                float_values,
+            }
+        })
+        .collect();
+
+    let raw_keys = RAW_BLOCK_REGISTRY
+        .iter()
+        .map(|raw| LmbRawKeyMetaDto {
+            key: raw.key.to_owned(),
+            label: raw.label.to_owned(),
+            offset: raw.offset,
+            kind: block_kind_token(raw.kind).to_owned(),
+            when: when_token(raw.when).to_owned(),
+            choices: raw
+                .choices
+                .iter()
+                .map(|c| LmbChoiceDto {
+                    value: c.text.to_owned(),
+                    label: c.text.to_owned(),
+                })
+                .collect(),
+        })
+        .collect();
+
+    LmbStateDto {
+        path: path.to_string_lossy().into_owned(),
+        exists: path.is_file(),
+        active_preset: active,
+        recommended_preset: recommended.to_owned(),
+        effective_console: effective_console_for_doc(doc),
+        low_memory_active: is_low_memory_for_ram(doc, ram_mib),
+        total_ram_mib: ram_mib,
+        lock: probe_lmb_lock(port_root, is_engine_running),
+        presets,
+        settings,
+        raw_keys,
+        values: build_values_map(doc),
+        pipeline: compute_pipeline_dto(port_root, doc, hw),
+    }
+}
+
+pub fn get_state(
+    port_root: &Path,
+    hw: &Hardware,
+    is_engine_running: bool,
+) -> Result<LmbStateDto> {
+    let _guard = lock_io();
+    let doc = load_doc(port_root)?;
+    Ok(build_state_dto(port_root, &doc, hw, is_engine_running))
+}
+
+pub fn apply_preset(
+    port_root: &Path,
+    preset_id: &str,
+    hw: &Hardware,
+    is_engine_running: bool,
+) -> Result<LmbStateDto> {
+    let _guard = lock_io();
+    let lock = probe_lmb_lock(port_root, is_engine_running);
+    if lock.locked {
+        return Err(anyhow!(
+            "{}",
+            lock.reason
+                .unwrap_or_else(|| "lmb.toml is locked by a running engine".into())
+        ));
+    }
+    let mut doc = load_doc(port_root)?;
+    apply_preset_to_doc(&mut doc, preset_id, hw)?;
+    save_doc_atomic(&lmb_toml_path(port_root), &doc)?;
+    Ok(build_state_dto(port_root, &doc, hw, is_engine_running))
+}
+
+fn parse_patch_value(section: &str, key: &str, raw_value: &str) -> Result<LmbValue> {
+    if section == "raw_block" {
+        let def = RAW_BLOCK_REGISTRY
+            .iter()
+            .find(|r| r.key == key)
+            .ok_or_else(|| anyhow!("unknown raw_block key '{key}'"))?;
+        if !def.accepts(raw_value) {
+            return Err(anyhow!(
+                "invalid value '{raw_value}' for raw_block.{key}"
+            ));
+        }
+        return Ok(match def.kind {
+            BlockKind::Bool => LmbValue::Bool(parse_tolerant_bool(raw_value).unwrap_or(false)),
+            BlockKind::U32 | BlockKind::I32 => {
+                if let Ok(n) = raw_value.parse::<i64>() {
+                    LmbValue::Int(n)
+                } else {
+                    LmbValue::Str(raw_value.to_owned())
+                }
+            }
+            BlockKind::F32 => {
+                if let Ok(f) = raw_value.parse::<f64>() {
+                    LmbValue::Float(f)
+                } else {
+                    LmbValue::Str(raw_value.to_owned())
+                }
+            }
+            BlockKind::Resolution => LmbValue::Str(raw_value.to_owned()),
+        });
+    }
+
+    let def = REGISTRY
+        .iter()
+        .find(|d| d.section == section && d.key == key)
+        .ok_or_else(|| anyhow!("unknown setting [{section}] {key}"))?;
+    if !def.accepts(raw_value) {
+        return Err(anyhow!(
+            "invalid value '{raw_value}' for [{section}] {key}"
+        ));
+    }
+    Ok(match def.kind {
+        Kind::Bool => LmbValue::Bool(parse_tolerant_bool(raw_value).unwrap_or(false)),
+        Kind::IntRange { .. } => raw_value
+            .parse::<i64>()
+            .map(LmbValue::Int)
+            .unwrap_or_else(|_| LmbValue::Str(raw_value.to_owned())),
+        Kind::FloatStep { .. } => raw_value
+            .parse::<f64>()
+            .map(LmbValue::Float)
+            .unwrap_or_else(|_| LmbValue::Str(raw_value.to_owned())),
+        Kind::Enum(_) | Kind::Text => LmbValue::Str(raw_value.to_owned()),
+    })
+}
+
+pub fn set_values(
+    port_root: &Path,
+    patches: &[LmbValuePatch],
+    hw: &Hardware,
+    is_engine_running: bool,
+) -> Result<LmbStateDto> {
+    let _guard = lock_io();
+    let lock = probe_lmb_lock(port_root, is_engine_running);
+    if lock.locked {
+        return Err(anyhow!(
+            "{}",
+            lock.reason
+                .unwrap_or_else(|| "lmb.toml is locked by a running engine".into())
+        ));
+    }
+    let mut doc = load_doc(port_root)?;
+    for patch in patches {
+        match patch.value.as_deref() {
+            None => {
+                doc.remove(&patch.section, &patch.key);
+            }
+            Some(raw) => {
+                let value = parse_patch_value(&patch.section, &patch.key, raw)?;
+                doc.set(&patch.section, &patch.key, value);
+            }
+        }
+    }
+    save_doc_atomic(&lmb_toml_path(port_root), &doc)?;
+    Ok(build_state_dto(port_root, &doc, hw, is_engine_running))
+}
+
+fn monitor_capped_resolution(hw: &Hardware) -> &'static str {
+    let w = hw.monitor_max_width.unwrap_or(1920);
+    let h = hw.monitor_max_height.unwrap_or(1080);
+    if w >= 3840 && h >= 2160 {
+        "3840x2160"
+    } else if w >= 2560 && h >= 1440 {
+        "2560x1440"
+    } else if w >= 1920 && h >= 1080 {
+        "1920x1080"
+    } else {
+        "1280x720"
+    }
+}
+
+pub fn reset_to_recommended(
+    port_root: &Path,
+    hw: &Hardware,
+    is_engine_running: bool,
+) -> Result<LmbStateDto> {
+    let _guard = lock_io();
+    let lock = probe_lmb_lock(port_root, is_engine_running);
+    if lock.locked {
+        return Err(anyhow!(
+            "{}",
+            lock.reason
+                .unwrap_or_else(|| "lmb.toml is locked by a running engine".into())
+        ));
+    }
+    let recommended = recommend_preset(hw);
+    let mut doc = load_doc(port_root)?;
+    apply_preset_to_doc(&mut doc, recommended, hw)?;
+    doc.set("display", "resolution", monitor_capped_resolution(hw));
+    save_doc_atomic(&lmb_toml_path(port_root), &doc)?;
+    Ok(build_state_dto(port_root, &doc, hw, is_engine_running))
+}
+
+fn parse_legacy_ini(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') || trimmed.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            out.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    out
+}
+
+fn apply_safe_legacy_prefs(doc: &mut LmbDoc, ini: &BTreeMap<String, String>) {
+    if let Some(mode) = ini.get("display_mode").or_else(|| ini.get("window_mode")) {
+        let norm = mode.to_ascii_lowercase();
+        if matches!(norm.as_str(), "borderless" | "fullscreen" | "windowed") {
+            doc.set("display", "window_mode", norm.as_str());
+        }
+    }
+    for (ini_key, lmb_key) in [
+        ("ds_haptics", "ds_haptics"),
+        ("ds_triggers", "ds_triggers"),
+        ("ds_trigger_rumble", "ds_trigger_rumble"),
+        ("ds_speaker", "ds_speaker"),
+        ("ds_police_radio", "ds_police_radio"),
+        ("ds_lightbar", "ds_lightbar"),
+        ("ds_touchpad_map", "ds_touchpad_map"),
+    ] {
+        if let Some(val) = ini.get(ini_key).and_then(|v| parse_tolerant_bool(v)) {
+            doc.set("controls", lmb_key, LmbValue::Bool(val));
+        }
+    }
+    if let Some(lang) = ini.get("language") {
+        let trimmed = lang.trim();
+        if !trimmed.is_empty() {
+            doc.set("meta", "language", trimmed);
+        }
+    }
+}
+
+/// Idempotently migrates legacy `settings.ini` files from `data_dir/7952987A/settings.ini`
+/// and (when distinct) `state_base/data/7952987A/settings.ini` into `port_root/lmb.toml`.
+///
+/// Copies each legacy file to `settings.ini.pre-v3.bak` (if absent) and removes the active
+/// `settings.ini`. Never touches save files or `bindings.ini`.
+pub fn migrate_legacy_settings_ini_once(
+    port_root: &Path,
+    data_dir: &Path,
+    state_base: &Path,
+    hw: &Hardware,
+) -> Result<bool> {
+    let _guard = lock_io();
+    let mut candidates = Vec::with_capacity(2);
+    let primary = data_dir.join(LEGACY_TITLE_ID).join("settings.ini");
+    candidates.push(primary);
+    let secondary = state_base
+        .join("data")
+        .join(LEGACY_TITLE_ID)
+        .join("settings.ini");
+    candidates.push(secondary);
+
+    let mut seen = HashSet::new();
+    let mut legacy_files = Vec::new();
+    for path in candidates {
+        let key = fs::canonicalize(&path)
+            .unwrap_or_else(|_| path.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if seen.insert(key) && path.is_file() {
+            legacy_files.push(path);
+        }
+    }
+
+    if legacy_files.is_empty() {
+        return Ok(false);
+    }
+
+    let lmb_path = lmb_toml_path(port_root);
+    let mut merged_ini = BTreeMap::new();
+    for legacy in &legacy_files {
+        if let Ok(text) = fs::read_to_string(legacy) {
+            for (k, v) in parse_legacy_ini(&text) {
+                merged_ini.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    if lmb_path.is_file() {
+        return Ok(false);
+    }
+
+    let recommended = recommend_preset(hw);
+    let mut doc = LmbDoc::new();
+    let _ = apply_preset_to_doc(&mut doc, recommended, hw);
+    doc.set("display", "resolution", monitor_capped_resolution(hw));
+    doc.set("ui", "perf_overlay", "mini");
+    doc.set("ui", "boot_hint", "on");
+    doc.set("ui", "shader_toast", "on");
+    doc.set("ui", "pad_chord", "on");
+    apply_safe_legacy_prefs(&mut doc, &merged_ini);
+    save_doc_atomic(&lmb_path, &doc)?;
+
+    for legacy in legacy_files {
+        let backup = legacy.with_file_name("settings.ini.pre-v3.bak");
+        if !backup.exists() {
+            fs::copy(&legacy, &backup).with_context(|| {
+                format!(
+                    "backup legacy {} to {}",
+                    legacy.display(),
+                    backup.display()
+                )
+            })?;
+        }
+        fs::remove_file(&legacy)
+            .with_context(|| format!("remove migrated legacy {}", legacy.display()))?;
+    }
+
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample_hw(gpu: &str, arch: &str, vram_gib: u64, cpu: &str, logical_cores: usize) -> Hardware {
+        Hardware {
+            gpu: Some(gpu.into()),
+            arch: arch.into(),
+            vendor_id: Some(0x10DE),
+            vram_bytes: Some(vram_gib * 1024 * 1024 * 1024),
+            vram_budget_bytes: None,
+            vram_current_usage_bytes: None,
+            logical_cores,
+            cpu: Some(cpu.into()),
+            os: "Windows 11 · 10.0.26100".into(),
+            driver: Some("572.16".into()),
+            monitor_max_width: Some(1920),
+            monitor_max_height: Some(1080),
+        }
+    }
+
+    #[test]
+    fn registry_presets_and_raw_keys_match_core_counts() {
+        assert_eq!(BUILTIN_PRESETS.len(), 5);
+        let names: Vec<&str> = BUILTIN_PRESETS.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"low_spec_8gb"));
+        assert!(names.contains(&"series_s"));
+        assert!(names.contains(&"series_x"));
+        assert!(names.contains(&"ps5_pro"));
+        assert!(names.contains(&"high_end_pc"));
+        assert_eq!(REGISTRY.len(), 107);
+        assert_eq!(RAW_BLOCK_REGISTRY.len(), 76);
+    }
+
+    #[test]
+    fn recommend_preset_rules_are_conservative() {
+        let rtx3070_i5 = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+        assert_eq!(recommend_preset(&rtx3070_i5), "low_spec_8gb");
+
+        let rtx4090_x3d = sample_hw(
+            "NVIDIA GeForce RTX 4090",
+            "ada",
+            24,
+            "AMD Ryzen 7 7800X3D",
+            16,
+        );
+        assert_eq!(recommend_preset(&rtx4090_x3d), "ps5_pro");
+
+        let rtx4070_ti_20c = sample_hw(
+            "NVIDIA GeForce RTX 4070 Ti",
+            "ada",
+            12,
+            "Intel Core i7-14700K",
+            28,
+        );
+        assert_eq!(recommend_preset(&rtx4070_ti_20c), "series_x");
+
+        let eleven_gb_20c = sample_hw(
+            "NVIDIA GeForce RTX 2080 Ti",
+            "turing",
+            11,
+            "Intel Core i7-13700K",
+            24,
+        );
+        assert_eq!(recommend_preset(&eleven_gb_20c), "series_s");
+    }
+
+    #[test]
+    fn live_engine_process_name_filters_launchers() {
+        assert!(is_live_engine_process_name("DukkanGamesEngine.exe"));
+        assert!(is_live_engine_process_name("dukkangamesengine-avx2.exe"));
+        assert!(is_live_engine_process_name("larp.exe"));
+        assert!(is_live_engine_process_name("LARP-v081.exe"));
+        assert!(!is_live_engine_process_name("DukkanGamesLauncher.exe"));
+        assert!(!is_live_engine_process_name("larp-launcher.exe"));
+        assert!(!is_live_engine_process_name("notepad.exe"));
+    }
+
+    #[test]
+    fn low_memory_auto_threshold() {
+        let mut doc = LmbDoc::new();
+        doc.set("graphics", "low_memory", "auto");
+        assert!(is_low_memory_for_ram(&doc, 16_384));
+        assert!(is_low_memory_for_ram(&doc, 8_192));
+        assert!(!is_low_memory_for_ram(&doc, 32_768));
+        assert!(!is_low_memory_for_ram(&doc, 0));
+
+        doc.set("graphics", "low_memory", "on");
+        assert!(is_low_memory_for_ram(&doc, 65_536));
+        doc.set("graphics", "low_memory", "off");
+        assert!(!is_low_memory_for_ram(&doc, 8_192));
+    }
+
+    #[test]
+    fn atomic_save_and_roundtrip_work() {
+        let dir = tempdir().unwrap();
+        let hw = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+        let state = apply_preset(dir.path(), "low_spec_8gb", &hw, false).unwrap();
+        assert_eq!(state.active_preset, "low_spec_8gb");
+        assert!(lmb_toml_path(dir.path()).is_file());
+
+        let updated = set_values(
+            dir.path(),
+            &[LmbValuePatch {
+                section: "display".into(),
+                key: "window_mode".into(),
+                value: Some("windowed".into()),
+            }],
+            &hw,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            updated.values.get("display.window_mode").map(String::as_str),
+            Some("windowed")
+        );
+    }
+
+    #[test]
+    fn dual_root_legacy_migration_is_idempotent() {
+        let tmp = tempdir().unwrap();
+        let port_root = tmp.path().join("port");
+        let data_dir = tmp.path().join("data_dir");
+        let state_base = tmp.path().join("state_base");
+        let primary_dir = data_dir.join(LEGACY_TITLE_ID);
+        let secondary_dir = state_base.join("data").join(LEGACY_TITLE_ID);
+        fs::create_dir_all(&primary_dir).unwrap();
+        fs::create_dir_all(&secondary_dir).unwrap();
+
+        let primary_ini = primary_dir.join("settings.ini");
+        let secondary_ini = secondary_dir.join("settings.ini");
+        let bindings = primary_dir.join("bindings.ini");
+        fs::write(&primary_ini, "window_mode = windowed\nds_haptics = off\n").unwrap();
+        fs::write(&secondary_ini, "language = ar\n").unwrap();
+        fs::write(&bindings, "jump = space\n").unwrap();
+
+        let hw = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+
+        let migrated_first =
+            migrate_legacy_settings_ini_once(&port_root, &data_dir, &state_base, &hw).unwrap();
+        assert!(migrated_first);
+        assert!(lmb_toml_path(&port_root).is_file());
+        assert!(!primary_ini.exists());
+        assert!(!secondary_ini.exists());
+        assert!(primary_dir.join("settings.ini.pre-v3.bak").is_file());
+        assert!(secondary_dir.join("settings.ini.pre-v3.bak").is_file());
+        assert!(bindings.is_file());
+
+        let doc = load_doc(&port_root).unwrap();
+        assert_eq!(
+            doc.get("display", "window_mode").and_then(LmbValue::as_str),
+            Some("windowed")
+        );
+        assert_eq!(
+            doc.get("controls", "ds_haptics").and_then(LmbValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc.get("meta", "language").and_then(LmbValue::as_str),
+            Some("ar")
+        );
+
+        let migrated_second =
+            migrate_legacy_settings_ini_once(&port_root, &data_dir, &state_base, &hw).unwrap();
+        assert!(!migrated_second);
+    }
+
+    #[test]
+    fn ultra_low_6gb_preset_uses_valid_keys_and_roundtrips() {
+        let dir = tempdir().unwrap();
+        let hw_6gb = sample_hw(
+            "NVIDIA GeForce GTX 1660 Super",
+            "turing",
+            6,
+            "Intel Core i5-12400F",
+            12,
+        );
+        assert_eq!(recommend_preset(&hw_6gb), ULTRA_LOW_6GB_ID);
+
+        let rtx3070 = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+        assert_eq!(recommend_preset(&rtx3070), "low_spec_8gb");
+
+        let state = apply_preset(dir.path(), ULTRA_LOW_6GB_ID, &hw_6gb, false).unwrap();
+        assert_eq!(state.presets.len(), 6);
+        assert_eq!(state.presets[0].id, ULTRA_LOW_6GB_ID);
+        assert_eq!(state.active_preset, ULTRA_LOW_6GB_ID);
+
+        let doc = load_doc(dir.path()).unwrap();
+        assert_eq!(
+            doc.get("meta", "profile").and_then(LmbValue::as_str),
+            Some("custom")
+        );
+        assert_eq!(
+            doc.get("meta", "console").and_then(LmbValue::as_str),
+            Some("series-s")
+        );
+        let texture_detail = doc
+            .get("graphics", "texture_detail")
+            .and_then(LmbValue::scalar_text);
+        assert_eq!(texture_detail.as_deref(), Some("2 levels down"));
+        assert_ne!(texture_detail.as_deref(), Some("-2"));
+        assert_eq!(
+            doc.get("graphics", "upscaler_mode")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("perf")
+        );
+        assert_eq!(
+            doc.get("graphics", "view_distance")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("0.75")
+        );
+        assert_eq!(
+            doc.get("graphics", "low_memory")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("on")
+        );
+        assert_eq!(
+            doc.get("graphics", "vram_limit")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("80")
+        );
+        assert_eq!(
+            doc.get("graphics", "fg_multiplier")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("2x")
+        );
+        assert_eq!(
+            doc.get("graphics", "fg_backend")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("xess")
+        );
+        assert_eq!(
+            detect_active_preset_with_overlay(&doc, &hw_6gb),
+            ULTRA_LOW_6GB_ID
+        );
+        let mut fg_off = doc.clone();
+        fg_off.set("graphics", "fg_multiplier", "off");
+        assert_eq!(detect_active_preset_with_overlay(&fg_off, &hw_6gb), "custom");
+        let ada_hw = sample_hw(
+            "NVIDIA GeForce RTX 4060",
+            "ada",
+            6,
+            "AMD Ryzen 5 7600",
+            12,
+        );
+        let ada_state = apply_preset(dir.path(), ULTRA_LOW_6GB_ID, &ada_hw, false).unwrap();
+        assert_eq!(ada_state.active_preset, ULTRA_LOW_6GB_ID);
+        let ada_doc = load_doc(dir.path()).unwrap();
+        assert_eq!(
+            ada_doc
+                .get("graphics", "fg_backend")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("auto")
+        );
+        let mut ada_3x = ada_doc.clone();
+        ada_3x.set("graphics", "fg_multiplier", "3x");
+        assert_eq!(detect_active_preset_with_overlay(&ada_3x, &ada_hw), "custom");
+    }
+
+    #[test]
+    fn fresh_migration_seeds_ui_personal_defaults() {
+        let tmp = tempdir().unwrap();
+        let port_root = tmp.path().join("port");
+        let data_dir = tmp.path().join("data_dir");
+        let state_base = tmp.path().join("state_base");
+        let primary_dir = data_dir.join(LEGACY_TITLE_ID);
+        fs::create_dir_all(&primary_dir).unwrap();
+        fs::write(primary_dir.join("settings.ini"), "window_mode = borderless\n").unwrap();
+
+        let hw = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+        let migrated =
+            migrate_legacy_settings_ini_once(&port_root, &data_dir, &state_base, &hw).unwrap();
+        assert!(migrated);
+
+        let doc = load_doc(&port_root).unwrap();
+        assert_eq!(
+            doc.get("ui", "perf_overlay").and_then(LmbValue::scalar_text).as_deref(),
+            Some("mini")
+        );
+        assert_eq!(
+            doc.get("ui", "boot_hint").and_then(LmbValue::scalar_text).as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            doc.get("ui", "shader_toast").and_then(LmbValue::scalar_text).as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            doc.get("ui", "pad_chord").and_then(LmbValue::scalar_text).as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn existing_lmb_toml_skips_migration_and_keeps_settings_ini() {
+        let tmp = tempdir().unwrap();
+        let port_root = tmp.path().join("port");
+        let data_dir = tmp.path().join("data_dir");
+        let state_base = tmp.path().join("state_base");
+        let primary_dir = data_dir.join(LEGACY_TITLE_ID);
+        fs::create_dir_all(&primary_dir).unwrap();
+
+        let legacy_ini = primary_dir.join("settings.ini");
+        fs::write(&legacy_ini, "window_mode = windowed\n").unwrap();
+
+        let mut existing = LmbDoc::new();
+        existing.set("ui", "perf_overlay", "mini");
+        existing.set("display", "window_mode", "fullscreen");
+        save_doc_atomic(&lmb_toml_path(&port_root), &existing).unwrap();
+
+        let hw = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+        let migrated =
+            migrate_legacy_settings_ini_once(&port_root, &data_dir, &state_base, &hw).unwrap();
+        assert!(!migrated);
+        assert!(legacy_ini.is_file());
+        assert!(!primary_dir.join("settings.ini.pre-v3.bak").exists());
+
+        let doc = load_doc(&port_root).unwrap();
+        assert_eq!(
+            doc.get("ui", "perf_overlay").and_then(LmbValue::scalar_text).as_deref(),
+            Some("mini")
+        );
+        assert_eq!(
+            doc.get("display", "window_mode").and_then(LmbValue::scalar_text).as_deref(),
+            Some("fullscreen")
+        );
+    }
+
+    #[test]
+    fn switching_all_six_presets_preserves_ui_personal_keys() {
+        let dir = tempdir().unwrap();
+        let hw = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+
+        let mut seed = LmbDoc::new();
+        seed.set("ui", "perf_overlay", "mini");
+        seed.set("ui", "boot_hint", "on");
+        seed.set("ui", "pad_chord", "off");
+        seed.set("ui", "shader_toast", "off");
+        save_doc_atomic(&lmb_toml_path(dir.path()), &seed).unwrap();
+
+        for preset_id in [
+            ULTRA_LOW_6GB_ID,
+            "low_spec_8gb",
+            "series_s",
+            "series_x",
+            "ps5_pro",
+            "high_end_pc",
+        ] {
+            let state = apply_preset(dir.path(), preset_id, &hw, false).unwrap();
+            assert_eq!(state.active_preset, preset_id);
+            let doc = load_doc(dir.path()).unwrap();
+            assert_eq!(
+                doc.get("ui", "perf_overlay").and_then(LmbValue::scalar_text).as_deref(),
+                Some("mini")
+            );
+            assert_eq!(
+                doc.get("ui", "boot_hint").and_then(LmbValue::scalar_text).as_deref(),
+                Some("true")
+            );
+            assert_eq!(
+                doc.get("ui", "pad_chord").and_then(LmbValue::scalar_text).as_deref(),
+                Some("false")
+            );
+            assert_eq!(
+                doc.get("ui", "shader_toast").and_then(LmbValue::scalar_text).as_deref(),
+                Some("false")
+            );
+        }
+    }
+}

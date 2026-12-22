@@ -19,17 +19,128 @@ pub struct ReleasePointer {
     pub min_version: String,
 }
 
+pub const MAX_RECEIPT_HEADER_B64_LEN: usize = 1024;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivationReceipt {
     pub version: Option<u32>,
     pub code_prefix: String,
     pub machine_hash: String,
-    pub activated_at: String,
-    pub issued_at: Option<String>,
-    pub signature: String,
+    pub activated_at: serde_json::Value,
+    #[serde(default)]
+    pub issued_at: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ed25519_sig: Option<String>,
+}
+
+pub fn value_to_scalar_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_rfc3339_epoch_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let minute: i64 = s.get(14..16)?.parse().ok()?;
+    let second: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_end = after_dot
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        if frac_end == 0 {
+            return None;
+        }
+        rest = &after_dot[frac_end..];
+    }
+    let offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if let Some(sign_byte) = rest.as_bytes().first()
+        && (*sign_byte == b'+' || *sign_byte == b'-')
+        && rest.len() == 6
+        && rest.as_bytes().get(3) == Some(&b':')
+    {
+        let off_h: i64 = rest.get(1..3)?.parse().ok()?;
+        let off_m: i64 = rest.get(4..6)?.parse().ok()?;
+        if off_h > 23 || off_m > 59 {
+            return None;
+        }
+        let mag = off_h * 3600 + off_m * 60;
+        if *sign_byte == b'+' { mag } else { -mag }
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs)
+}
+
+/// Normalizes RFC3339 string or numeric epoch-seconds timestamps to UTC `i64` seconds (`0` if unparseable).
+pub fn parse_timestamp_epoch_secs(value: &serde_json::Value) -> i64 {
+    match value {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .unwrap_or(0),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if let Ok(epoch) = trimmed.parse::<i64>() {
+                epoch
+            } else {
+                parse_rfc3339_epoch_secs(trimmed).unwrap_or(0)
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn receipt_timestamp_epoch_secs(receipt: &ActivationReceipt) -> i64 {
+    let activated = parse_timestamp_epoch_secs(&receipt.activated_at);
+    let issued = receipt
+        .issued_at
+        .as_ref()
+        .map(parse_timestamp_epoch_secs)
+        .unwrap_or(0);
+    activated.max(issued)
 }
 
 pub fn encode_base64(bytes: &[u8]) -> String {
@@ -50,7 +161,13 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 
 pub fn encode_receipt_header(receipt: &ActivationReceipt) -> Result<String> {
     let raw = serde_json::to_vec(receipt)?;
-    Ok(encode_base64(&raw))
+    let encoded = encode_base64(&raw);
+    anyhow::ensure!(
+        encoded.len() <= MAX_RECEIPT_HEADER_B64_LEN,
+        "Encoded receipt header exceeds {MAX_RECEIPT_HEADER_B64_LEN} base64 chars (got {})",
+        encoded.len()
+    );
+    Ok(encoded)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -257,7 +374,6 @@ pub fn load_port_receipt_for_machine(
     let bytes = fs::read(port_receipt_path).ok()?;
     let receipt: ActivationReceipt = serde_json::from_slice(&bytes).ok()?;
     if receipt.machine_hash.eq_ignore_ascii_case(current_machine_hash)
-        && !receipt.signature.is_empty()
         && has_ed25519_signature(&receipt)
     {
         Some(receipt)
@@ -266,52 +382,182 @@ pub fn load_port_receipt_for_machine(
     }
 }
 
-/// Resolves an Ed25519-signed cached activation for CDN downloads, automatically healing legacy
-/// Setup caches from Port's Ed25519 receipt when present. Returns `(None, Some(prefix))` if only
-/// an older pre-Ed25519 cache exists so Step 3 prompts for a 1-second same-PC refresh.
+/// Resolves the newest Ed25519-signed activation across Setup cache, Port AppData receipt, and
+/// optional portable install-dir receipt, performing anti-downgrade atomic heals so an older
+/// valid receipt never overwrites a newer one. Returns `(None, Some(prefix))` if only an older
+/// pre-Ed25519 cache exists so Step 3 prompts for a 1-second same-PC refresh.
+pub fn resolve_verified_activation_with_portable(
+    setup_cache_path: &Path,
+    port_receipt_path: &Path,
+    portable_receipt_path: Option<&Path>,
+    current_machine_hash: &str,
+    default_port_repo: &str,
+) -> (Option<CachedActivation>, Option<String>) {
+    let legacy_setup = load_cached_activation(setup_cache_path, current_machine_hash);
+    let setup_ed = legacy_setup
+        .as_ref()
+        .filter(|cached| has_ed25519_signature(&cached.receipt))
+        .map(|cached| (receipt_timestamp_epoch_secs(&cached.receipt), cached.receipt.clone()));
+    let port_ed = load_port_receipt_for_machine(port_receipt_path, current_machine_hash)
+        .map(|receipt| (receipt_timestamp_epoch_secs(&receipt), receipt));
+    let portable_ed = portable_receipt_path
+        .and_then(|p| load_port_receipt_for_machine(p, current_machine_hash))
+        .map(|receipt| (receipt_timestamp_epoch_secs(&receipt), receipt));
+
+    let mut best: Option<(i64, ActivationReceipt)> = None;
+    for candidate in [setup_ed.as_ref(), port_ed.as_ref(), portable_ed.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if best.as_ref().is_none_or(|(best_ts, _)| candidate.0 > *best_ts) {
+            best = Some((candidate.0, candidate.1.clone()));
+        }
+    }
+
+    let Some((best_ts, best_receipt)) = best else {
+        return (None, legacy_setup.map(|c| c.code_prefix));
+    };
+
+    let activated_str = value_to_scalar_string(&best_receipt.activated_at).unwrap_or_default();
+    let mut upgraded = legacy_setup.clone().unwrap_or_else(|| CachedActivation {
+        code_prefix: best_receipt.code_prefix.clone(),
+        machine_hash: best_receipt.machine_hash.clone(),
+        activated_at: activated_str.clone(),
+        receipt: best_receipt.clone(),
+        release: ReleasePointer {
+            repo: default_port_repo.to_owned(),
+            min_version: "0.8.0".to_owned(),
+        },
+    });
+    upgraded.code_prefix = best_receipt.code_prefix.clone();
+    upgraded.machine_hash = best_receipt.machine_hash.clone();
+    upgraded.activated_at = activated_str;
+    upgraded.receipt = best_receipt.clone();
+
+    if setup_cache_path.parent().is_some()
+        && setup_ed.as_ref().is_none_or(|(ts, _)| *ts < best_ts)
+        && let Ok(mut encoded) = serde_json::to_vec_pretty(&upgraded)
+    {
+        encoded.push(b'\n');
+        let _ = atomic_write_bytes(setup_cache_path, &encoded);
+    }
+
+    let receipt_bytes = serde_json::to_vec_pretty(&best_receipt).ok().map(|mut b| {
+        b.push(b'\n');
+        b
+    });
+    if let Some(encoded) = &receipt_bytes {
+        if port_receipt_path.parent().is_some()
+            && port_ed.as_ref().is_none_or(|(ts, _)| *ts < best_ts)
+        {
+            let _ = atomic_write_bytes(port_receipt_path, encoded);
+        }
+        if let Some(portable_path) = portable_receipt_path
+            && portable_path.parent().is_some()
+            && portable_ed.as_ref().is_none_or(|(ts, _)| *ts < best_ts)
+        {
+            let _ = atomic_write_bytes(portable_path, encoded);
+        }
+    }
+
+    (Some(upgraded), None)
+}
+
 pub fn resolve_verified_activation(
     setup_cache_path: &Path,
     port_receipt_path: &Path,
     current_machine_hash: &str,
     default_port_repo: &str,
 ) -> (Option<CachedActivation>, Option<String>) {
-    let legacy_setup = load_cached_activation(setup_cache_path, current_machine_hash);
-    if let Some(ref cached) = legacy_setup
-        && has_ed25519_signature(&cached.receipt)
+    resolve_verified_activation_with_portable(
+        setup_cache_path,
+        port_receipt_path,
+        None,
+        current_machine_hash,
+        default_port_repo,
+    )
+}
+
+pub fn legacy_receipt_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(appdata) = env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        out.push(appdata.join("com.dukkangames.port").join("activation-receipt.json"));
+    }
+    let install_dir = crate::installer::default_port_install_dir();
+    if let Ok(raw) = fs::read_to_string(install_dir.join("launcher-config.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(game_dir) = val["paths"]["gameDir"].as_str().filter(|s| !s.trim().is_empty())
+        && let Some(parent) = Path::new(game_dir).parent()
     {
-        if port_receipt_path.parent().is_some()
-            && load_port_receipt_for_machine(port_receipt_path, current_machine_hash).is_none()
-            && let Ok(mut encoded) = serde_json::to_vec_pretty(&cached.receipt)
-        {
-            encoded.push(b'\n');
-            let _ = atomic_write_bytes(port_receipt_path, &encoded);
-        }
-        return (Some(cached.clone()), None);
+        out.push(parent.join("DukkanGames Port").join("activation-receipt.json"));
     }
-
-    if let Some(port_receipt) = load_port_receipt_for_machine(port_receipt_path, current_machine_hash) {
-        let mut upgraded = legacy_setup.unwrap_or_else(|| CachedActivation {
-            code_prefix: port_receipt.code_prefix.clone(),
-            machine_hash: port_receipt.machine_hash.clone(),
-            activated_at: port_receipt.activated_at.clone(),
-            receipt: port_receipt.clone(),
-            release: ReleasePointer {
-                repo: default_port_repo.to_owned(),
-                min_version: "0.8.0".to_owned(),
-            },
-        });
-        upgraded.code_prefix = port_receipt.code_prefix.clone();
-        upgraded.machine_hash = port_receipt.machine_hash.clone();
-        upgraded.activated_at = port_receipt.activated_at.clone();
-        upgraded.receipt = port_receipt;
-        if let Ok(mut encoded) = serde_json::to_vec_pretty(&upgraded) {
-            encoded.push(b'\n');
-            let _ = atomic_write_bytes(setup_cache_path, &encoded);
+    if let Ok(raw) = fs::read_to_string(install_dir.join("bridge-prefs.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        for key in ["activation_receipt_path", "port_install_dir"] {
+            if let Some(s) = val[key].as_str().filter(|v| !v.trim().is_empty()) {
+                let p = PathBuf::from(s);
+                let cand = if key == "port_install_dir" {
+                    p.join("activation-receipt.json")
+                } else {
+                    p
+                };
+                if !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
         }
-        return (Some(upgraded), None);
     }
+    out
+}
 
-    (None, legacy_setup.map(|c| c.code_prefix))
+pub fn resolve_verified_activation_with_extras(
+    setup_cache_path: &Path,
+    port_receipt_path: &Path,
+    extras: &[PathBuf],
+    current_machine_hash: &str,
+    default_port_repo: &str,
+) -> (Option<CachedActivation>, Option<String>) {
+    let (mut best, mut legacy_prefix) = resolve_verified_activation(
+        setup_cache_path,
+        port_receipt_path,
+        current_machine_hash,
+        default_port_repo,
+    );
+    let mut best_ts = best
+        .as_ref()
+        .map(|c| receipt_timestamp_epoch_secs(&c.receipt))
+        .unwrap_or(i64::MIN);
+    for extra in extras {
+        if let Some(receipt) = load_port_receipt_for_machine(extra, current_machine_hash) {
+            let ts = receipt_timestamp_epoch_secs(&receipt);
+            if best.is_none() || ts > best_ts {
+                let activated_str = value_to_scalar_string(&receipt.activated_at).unwrap_or_default();
+                let healed = CachedActivation {
+                    code_prefix: receipt.code_prefix.clone(),
+                    machine_hash: receipt.machine_hash.clone(),
+                    activated_at: activated_str,
+                    receipt: receipt.clone(),
+                    release: ReleasePointer {
+                        repo: default_port_repo.to_owned(),
+                        min_version: "0.8.0".to_owned(),
+                    },
+                };
+                if let Ok(mut encoded) = serde_json::to_vec_pretty(&healed) {
+                    encoded.push(b'\n');
+                    let _ = atomic_write_bytes(setup_cache_path, &encoded);
+                }
+                if let Ok(mut rbytes) = serde_json::to_vec_pretty(&receipt) {
+                    rbytes.push(b'\n');
+                    let _ = atomic_write_bytes(port_receipt_path, &rbytes);
+                }
+                best = Some(healed);
+                best_ts = ts;
+                legacy_prefix = None;
+            }
+        }
+    }
+    (best, legacy_prefix)
 }
 
 pub fn load_verified_cdn_receipt(
@@ -333,7 +579,13 @@ pub fn load_verified_cdn_receipt(
 pub fn load_cached_activation(cache_path: &Path, current_machine_hash: &str) -> Option<CachedActivation> {
     let bytes = fs::read(cache_path).ok()?;
     let cached: CachedActivation = serde_json::from_slice(&bytes).ok()?;
-    if cached.machine_hash.eq_ignore_ascii_case(current_machine_hash) && !cached.receipt.signature.is_empty() {
+    let has_sig = has_ed25519_signature(&cached.receipt)
+        || cached
+            .receipt
+            .signature
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if cached.machine_hash.eq_ignore_ascii_case(current_machine_hash) && has_sig {
         Some(cached)
     } else {
         None
@@ -640,9 +892,9 @@ mod tests {
                 version: Some(1),
                 code_prefix: "DKN-OLD1".to_owned(),
                 machine_hash: machine.clone(),
-                activated_at: "2026-12-14T10:00:00Z".to_owned(),
-                issued_at: Some("2026-12-14T10:00:00Z".to_owned()),
-                signature: "legacy-hmac".to_owned(),
+                activated_at: serde_json::json!("2026-12-14T10:00:00Z"),
+                issued_at: Some(serde_json::json!("2026-12-14T10:00:00Z")),
+                signature: Some("legacy-hmac".to_owned()),
                 ed25519_sig: None,
             },
             release: ReleasePointer {
@@ -668,9 +920,9 @@ mod tests {
             version: Some(1),
             code_prefix: "DKN-OTHR".to_owned(),
             machine_hash: "c".repeat(64),
-            activated_at: "2026-12-15T20:00:00Z".to_owned(),
-            issued_at: Some("2026-12-15T20:00:00Z".to_owned()),
-            signature: "hmac".to_owned(),
+            activated_at: serde_json::json!("2026-12-15T20:00:00Z"),
+            issued_at: Some(serde_json::json!("2026-12-15T20:00:00Z")),
+            signature: Some("hmac".to_owned()),
             ed25519_sig: Some(valid_ed_sig.clone()),
         };
         atomic_write_bytes(&port_receipt, &serde_json::to_vec_pretty(&other_port).unwrap()).unwrap();
@@ -695,5 +947,110 @@ mod tests {
         assert_eq!(healed.receipt.ed25519_sig.as_deref(), Some(valid_ed_sig.as_str()));
         let persisted = load_cached_activation(&setup_cache, &machine).unwrap();
         assert_eq!(persisted.receipt.ed25519_sig.as_deref(), Some(valid_ed_sig.as_str()));
+    }
+
+    #[test]
+    fn omitted_signature_deserializes_and_skips_serializing() {
+        let json_str = r#"{"version":1,"codePrefix":"DKN-NOSG","machineHash":"aaaa","activatedAt":"2026-12-14T00:00:00Z","ed25519Sig":"deadbeef"}"#;
+        let parsed: ActivationReceipt = serde_json::from_str(json_str).unwrap();
+        assert!(parsed.signature.is_none());
+        assert!(parsed.issued_at.is_none());
+        let encoded = serde_json::to_string(&parsed).unwrap();
+        assert!(!encoded.contains("\"signature\""));
+    }
+
+    #[test]
+    fn normalizes_json_value_timestamps_safely() {
+        assert_eq!(parse_timestamp_epoch_secs(&serde_json::json!(1_700_000_000_i64)), 1_700_000_000);
+        assert_eq!(parse_timestamp_epoch_secs(&serde_json::json!("1700000000")), 1_700_000_000);
+        assert_eq!(parse_timestamp_epoch_secs(&serde_json::json!("1970-01-01T00:00:05Z")), 5);
+        assert_eq!(parse_timestamp_epoch_secs(&serde_json::json!("2026-12-14T01:00:00+01:00")),
+            parse_timestamp_epoch_secs(&serde_json::json!("2026-12-14T00:00:00Z")));
+        assert_eq!(parse_timestamp_epoch_secs(&serde_json::json!("not-a-timestamp")), 0);
+        assert_eq!(parse_timestamp_epoch_secs(&serde_json::json!(null)), 0);
+    }
+
+    #[test]
+    fn encode_receipt_header_enforces_1024_base64_limit() {
+        let small = ActivationReceipt {
+            version: Some(1),
+            code_prefix: "DKN-ABCD".to_owned(),
+            machine_hash: "a".repeat(64),
+            activated_at: serde_json::json!("2026-12-14T00:00:00Z"),
+            issued_at: None,
+            signature: None,
+            ed25519_sig: Some("b".repeat(128)),
+        };
+        let encoded = encode_receipt_header(&small).unwrap();
+        assert!(encoded.len() <= MAX_RECEIPT_HEADER_B64_LEN);
+
+        let oversized = ActivationReceipt {
+            code_prefix: "X".repeat(900),
+            ..small
+        };
+        assert!(encode_receipt_header(&oversized).is_err());
+    }
+
+    #[test]
+    fn three_path_resolution_heals_older_copies_without_downgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup_cache = tmp.path().join("Setup").join("activation.json");
+        let port_receipt = tmp.path().join("Port").join("activation-receipt.json");
+        let portable_receipt = tmp.path().join("Portable").join("activation-receipt.json");
+        let machine = "a".repeat(64);
+        let sig = "b".repeat(128);
+
+        let older = ActivationReceipt {
+            version: Some(1),
+            code_prefix: "DKN-OLD1".to_owned(),
+            machine_hash: machine.clone(),
+            activated_at: serde_json::json!(1_700_000_100_i64),
+            issued_at: None,
+            signature: None,
+            ed25519_sig: Some(sig.clone()),
+        };
+        let newer = ActivationReceipt {
+            code_prefix: "DKN-NEW2".to_owned(),
+            activated_at: serde_json::json!(1_700_000_500_i64),
+            ..older.clone()
+        };
+
+        atomic_write_bytes(&port_receipt, &serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+        atomic_write_bytes(&portable_receipt, &serde_json::to_vec_pretty(&newer).unwrap()).unwrap();
+
+        let (resolved, _) = resolve_verified_activation_with_portable(
+            &setup_cache,
+            &port_receipt,
+            Some(&portable_receipt),
+            &machine,
+            "Lhbsh12/dukkangames-port",
+        );
+        let resolved = resolved.expect("must select newest valid Ed25519 receipt");
+        assert_eq!(resolved.code_prefix, "DKN-NEW2");
+
+        // Older port receipt must have been healed upward to DKN-NEW2.
+        let healed_port = load_port_receipt_for_machine(&port_receipt, &machine).unwrap();
+        assert_eq!(healed_port.code_prefix, "DKN-NEW2");
+
+        // Setup cache must also contain DKN-NEW2.
+        let healed_setup = load_cached_activation(&setup_cache, &machine).unwrap();
+        assert_eq!(healed_setup.code_prefix, "DKN-NEW2");
+
+        // Calling again with an older portable receipt must NOT downgrade setup or port.
+        atomic_write_bytes(&portable_receipt, &serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+        let (still_new, _) = resolve_verified_activation_with_portable(
+            &setup_cache,
+            &port_receipt,
+            Some(&portable_receipt),
+            &machine,
+            "Lhbsh12/dukkangames-port",
+        );
+        assert_eq!(still_new.unwrap().code_prefix, "DKN-NEW2");
+        assert_eq!(
+            load_port_receipt_for_machine(&portable_receipt, &machine)
+                .unwrap()
+                .code_prefix,
+            "DKN-NEW2"
+        );
     }
 }

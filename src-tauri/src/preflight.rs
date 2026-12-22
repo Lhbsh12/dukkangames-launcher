@@ -11,7 +11,8 @@ use serde::Serialize;
 pub const VC_REDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
 pub const NVIDIA_DRIVER_DOWNLOAD_URL: &str = "https://www.nvidia.com/en-us/geforce/drivers/";
 pub const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
-pub const MAX_DISK_HEADROOM_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12 GiB cap
+pub const MAX_DISK_HEADROOM_BYTES: u64 = 24 * 1024 * 1024 * 1024; // 24 GiB cap
+pub const RESUME_MIN_DISK_HEADROOM_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12 GiB floor for Cohort D resume
 const MAX_VCPP_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 pub trait FilesystemChecker: Send + Sync {
@@ -385,6 +386,7 @@ pub fn list_fixed_drives(required_bytes: u64) -> Vec<DriveInfo> {
         core::PCWSTR,
     };
 
+    const DRIVE_REMOVABLE_VAL: u32 = 2;
     const DRIVE_FIXED_VAL: u32 = 3;
     let mask = unsafe { GetLogicalDrives() };
     let sys_drive = std::env::var("SystemDrive")
@@ -407,9 +409,10 @@ pub fn list_fixed_drives(required_bytes: u64) -> Vec<DriveInfo> {
             .chain(std::iter::once(0))
             .collect();
         let dtype = unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) };
-        if dtype != DRIVE_FIXED_VAL {
+        if dtype != DRIVE_FIXED_VAL && dtype != DRIVE_REMOVABLE_VAL {
             continue;
         }
+        let is_removable = dtype == DRIVE_REMOVABLE_VAL;
         let mut avail = 0u64;
         let mut total = 0u64;
         if unsafe { GetDiskFreeSpaceExW(PCWSTR(wide_root.as_ptr()), Some(&mut avail), Some(&mut total), None) }.is_err() {
@@ -446,6 +449,9 @@ pub fn list_fixed_drives(required_bytes: u64) -> Vec<DriveInfo> {
         let is_ntfs = !is_fat32_or_fat(&filesystem);
         let media_kind = detect_drive_letter_media_kind(letter_char);
         let is_ssd = media_kind.is_ssd();
+        if is_removable && !is_ssd {
+            continue;
+        }
         let needed = required_space_with_headroom(required_bytes);
         let (gta_root, game_dir, port_dir) = derive_gta6_layout(&root_path);
         let has_existing_game = Path::new(&game_dir).join("game_scarlett_master.exe").is_file();
@@ -508,21 +514,32 @@ pub struct PreflightReport {
     pub mirrors: Vec<MirrorProbeResult>,
 }
 
+pub fn required_space_with_headroom_cap(total_bytes: u64, headroom_cap_bytes: u64) -> u64 {
+    total_bytes.saturating_add(total_bytes.div_ceil(10).min(headroom_cap_bytes))
+}
+
 pub fn required_space_with_headroom(total_bytes: u64) -> u64 {
-    total_bytes.saturating_add(total_bytes.div_ceil(10).min(MAX_DISK_HEADROOM_BYTES))
+    required_space_with_headroom_cap(total_bytes, MAX_DISK_HEADROOM_BYTES)
+}
+
+pub fn remaining_space_needed_with_cap(
+    total_bytes: u64,
+    already_on_disk_bytes: u64,
+    headroom_cap_bytes: u64,
+) -> u64 {
+    required_space_with_headroom_cap(total_bytes, headroom_cap_bytes)
+        .saturating_sub(already_on_disk_bytes)
 }
 
 pub fn remaining_space_needed(total_bytes: u64, already_on_disk_bytes: u64) -> u64 {
-    required_space_with_headroom(total_bytes).saturating_sub(already_on_disk_bytes)
+    remaining_space_needed_with_cap(total_bytes, already_on_disk_bytes, MAX_DISK_HEADROOM_BYTES)
 }
 
 #[cfg(windows)]
-fn detect_drive_letter_media_kind(letter: char) -> DriveMediaKind {
+fn detect_volume_media_kind(vol_path: &str) -> DriveMediaKind {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
     use windows::{
         Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
         Win32::Storage::FileSystem::{
@@ -548,8 +565,7 @@ fn detect_drive_letter_media_kind(letter: char) -> DriveMediaKind {
         }
     }
 
-    let vol_path = format!(r"\\.\{letter}:");
-    let wide_vol: Vec<u16> = Path::new(&vol_path)
+    let wide_vol: Vec<u16> = Path::new(vol_path)
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -621,7 +637,47 @@ fn detect_drive_letter_media_kind(letter: char) -> DriveMediaKind {
             }
         }
     }
+    DriveMediaKind::Unknown
+}
 
+#[cfg(windows)]
+fn resolve_mount_point_volume_path(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW},
+        core::PCWSTR,
+    };
+
+    let existing = find_existing_dir(path);
+    let raw = existing.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let wide: Vec<u16> = Path::new(stripped)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut mp_buf = vec![0u16; 512];
+    if unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut mp_buf) }.is_err() {
+        return None;
+    }
+    let mp_len = mp_buf.iter().position(|&c| c == 0).unwrap_or(mp_buf.len());
+    mp_buf.truncate(mp_len + 1);
+    let mut vol_buf = vec![0u16; 256];
+    if unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(mp_buf.as_ptr()), &mut vol_buf) }.is_err()
+    {
+        return None;
+    }
+    let vol_guid = String::from_utf16_lossy(&vol_buf)
+        .trim_end_matches('\0')
+        .trim_end_matches('\\')
+        .to_owned();
+    (!vol_guid.is_empty()).then_some(vol_guid)
+}
+
+#[cfg(windows)]
+fn detect_drive_letter_media_kind_fallback(letter: char) -> DriveMediaKind {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
     // 3) CIM MSFT_PhysicalDisk fallback for Storage Spaces / spanned volumes
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let letter_str = letter.to_string();
@@ -639,15 +695,28 @@ fn detect_drive_letter_media_kind(letter: char) -> DriveMediaKind {
         .output()
     {
         let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_uppercase();
-        if stdout.contains("HDD") {
-            return DriveMediaKind::Hdd;
-        }
-        if stdout.contains("SSD") || stdout.contains("SCM") {
+        let tokens: Vec<&str> = stdout
+            .split([',', '\r', '\n', ' ', '\t'])
+            .filter(|t| !t.is_empty())
+            .collect();
+        // Check SSD/SCM BEFORE HDD so hybrid/tiered "SSD,HDD" pools report SSD.
+        if tokens.iter().any(|t| *t == "SSD" || *t == "SCM") {
             return DriveMediaKind::Ssd;
         }
+        if tokens.iter().any(|t| *t == "HDD") {
+            return DriveMediaKind::Hdd;
+        }
     }
-
     DriveMediaKind::Unknown
+}
+
+#[cfg(windows)]
+fn detect_drive_letter_media_kind(letter: char) -> DriveMediaKind {
+    let direct = detect_volume_media_kind(&format!(r"\\.\{letter}:"));
+    if direct != DriveMediaKind::Unknown {
+        return direct;
+    }
+    detect_drive_letter_media_kind_fallback(letter)
 }
 
 #[cfg(not(windows))]
@@ -658,9 +727,28 @@ fn detect_drive_letter_media_kind(_letter: char) -> DriveMediaKind {
 #[cfg(windows)]
 impl DriveMediaProvider for OsSystemProvider {
     fn drive_media_kind(&self, path: &Path) -> DriveMediaKind {
-        let root = extract_volume_root(path);
-        match root.to_string_lossy().chars().next() {
-            Some(ch) if ch.is_ascii_alphabetic() => detect_drive_letter_media_kind(ch.to_ascii_uppercase()),
+        if !path.is_absolute() {
+            return DriveMediaKind::Unknown;
+        }
+        // Resolve mount points / junctions first so volume-mounted SSDs or HDDs are accurate.
+        if let Some(vol_guid) = resolve_mount_point_volume_path(path) {
+            let kind = detect_volume_media_kind(&vol_guid);
+            if kind != DriveMediaKind::Unknown {
+                return kind;
+            }
+        }
+        let Ok(root) = extract_volume_root(path) else {
+            return DriveMediaKind::Unknown;
+        };
+        let raw = root.to_string_lossy();
+        let clean = raw
+            .strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix(r"\\.\"))
+            .unwrap_or(&raw);
+        match clean.chars().next() {
+            Some(ch) if ch.is_ascii_alphabetic() => {
+                detect_drive_letter_media_kind(ch.to_ascii_uppercase())
+            }
             _ => DriveMediaKind::Unknown,
         }
     }
@@ -668,6 +756,23 @@ impl DriveMediaProvider for OsSystemProvider {
     fn has_any_ssd(&self) -> bool {
         list_fixed_drives(0).iter().any(|d| d.is_ssd)
     }
+}
+
+pub fn assert_target_is_not_hdd_with(path: &Path, media: &dyn DriveMediaProvider) -> Result<()> {
+    if !path.is_absolute() {
+        anyhow::bail!("Target path must be an absolute path: {}", path.display());
+    }
+    if media.drive_media_kind(path) == DriveMediaKind::Hdd {
+        anyhow::bail!(
+            "GTA VI requires an SSD for new downloads. Selected path '{}' is on a mechanical HDD.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn assert_target_is_not_hdd(path: &Path) -> Result<()> {
+    assert_target_is_not_hdd_with(path, &OsSystemProvider)
 }
 
 #[cfg(not(windows))]
@@ -719,11 +824,11 @@ pub fn validate_target_drive_media(kind: DriveMediaKind, any_ssd_present: bool) 
             if !any_ssd_present {
                 CheckItem {
                     id: "drive_type".to_owned(),
-                    level: "red".to_owned(),
-                    title_en: "No SSD drive detected on this PC".to_owned(),
-                    title_ar: "لم يتم اكتشاف قرص SSD على جهازك".to_owned(),
-                    detail_en: "GTA VI requires an internal SSD with 230+ GB free space. HDDs are not supported.".to_owned(),
-                    detail_ar: "تتطلب GTA VI قرص SSD داخلي بمساحة 230+ غيغابايت حرة. الأقراص التقليدية HDD غير مدعومة.".to_owned(),
+                    level: "yellow".to_owned(),
+                    title_en: "Drive Type: SSD check unconfirmed".to_owned(),
+                    title_ar: "نوع القرص: تعذر تأكيد SSD تلقائياً".to_owned(),
+                    detail_en: "Could not confirm whether this drive is an SSD (e.g., VM or RAID). GTA VI requires an SSD — continue only if this drive is solid-state.".to_owned(),
+                    detail_ar: "تعذر التأكد تلقائياً إن كان هذا القرص من نوع SSD (مثل جهاز افتراضي أو مصفوفة RAID). تتطلب GTA VI قرص SSD — تابع فقط إذا كان القرص سريعاً (SSD).".to_owned(),
                     action_url: None,
                     action_label_en: None,
                     action_label_ar: None,
@@ -927,15 +1032,24 @@ fn find_existing_dir(path: &Path) -> PathBuf {
     }
 }
 
-fn extract_volume_root(path: &Path) -> PathBuf {
+fn extract_volume_root(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        anyhow::bail!("Relative path is not supported for drive lookup: {}", path.display());
+    }
     let existing = find_existing_dir(path);
-    let mut comps = existing.components();
+    let raw = existing.to_string_lossy();
+    let normalized_str = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(&raw);
+    let normalized = Path::new(normalized_str);
+    let mut comps = normalized.components();
     if let Some(Component::Prefix(prefix)) = comps.next() {
         let mut root = PathBuf::from(prefix.as_os_str());
         root.push("\\");
-        return root;
+        return Ok(root);
     }
-    PathBuf::from("C:\\")
+    anyhow::bail!("Could not determine volume root for path: {}", path.display())
 }
 
 #[cfg(windows)]
@@ -944,7 +1058,7 @@ impl FilesystemChecker for OsSystemProvider {
         use std::os::windows::ffi::OsStrExt;
         use windows::{Win32::Storage::FileSystem::GetVolumeInformationW, core::PCWSTR};
 
-        let root = extract_volume_root(path);
+        let root = extract_volume_root(path)?;
         let wide_root: Vec<u16> = root
             .as_os_str()
             .encode_wide()
@@ -1160,6 +1274,175 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
     )
 }
 
+/// Returns any missing `x86-64-v3` CPU instruction-set features on x86/x86_64 hosts.
+pub fn missing_x86_64_v3_features() -> Vec<&'static str> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        let mut missing = Vec::new();
+        if !std::is_x86_feature_detected!("avx2") {
+            missing.push("avx2");
+        }
+        if !std::is_x86_feature_detected!("bmi1") {
+            missing.push("bmi1");
+        }
+        if !std::is_x86_feature_detected!("bmi2") {
+            missing.push("bmi2");
+        }
+        if !std::is_x86_feature_detected!("fma") {
+            missing.push("fma");
+        }
+        if !std::is_x86_feature_detected!("f16c") {
+            missing.push("f16c");
+        }
+        if !std::is_x86_feature_detected!("movbe") {
+            missing.push("movbe");
+        }
+        if !std::is_x86_feature_detected!("lzcnt") {
+            missing.push("lzcnt");
+        }
+        if !std::is_x86_feature_detected!("popcnt") {
+            missing.push("popcnt");
+        }
+        if !std::is_x86_feature_detected!("sse4.2") {
+            missing.push("sse4.2");
+        }
+        missing
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Evaluates whether the current CPU satisfies the full `x86-64-v3` baseline.
+pub fn has_x86_64_v3_support() -> bool {
+    missing_x86_64_v3_features().is_empty()
+}
+
+/// Evaluates the 4-tier conservative rating (`"ok"`, `"good"`, `"tight"`, `"bad"`) matching the website.
+pub fn rate_vram_tier(vram_gb: f64) -> &'static str {
+    if vram_gb <= 0.0 {
+        "tight"
+    } else if vram_gb >= 12.0 {
+        "ok"
+    } else if vram_gb >= 8.0 {
+        "good"
+    } else if vram_gb >= 6.0 {
+        "tight"
+    } else {
+        "bad"
+    }
+}
+
+/// Evaluates the 4-tier conservative RAM rating (`"ok"`, `"good"`, `"tight"`, `"bad"`) matching the website.
+pub fn rate_ram_tier(ram_gb: f64) -> &'static str {
+    if ram_gb <= 0.0 {
+        "tight"
+    } else if ram_gb >= 31.0 {
+        "ok"
+    } else if ram_gb >= 15.0 {
+        "good"
+    } else if ram_gb >= 12.0 {
+        "tight"
+    } else {
+        "bad"
+    }
+}
+
+/// Returns the more conservative (worse) of two 4-tier ratings (`ok` < `good` < `tight` < `bad`).
+pub fn combine_conservative_tier(a: &str, b: &str) -> &'static str {
+    fn rank(t: &str) -> u8 {
+        match t {
+            "bad" => 3,
+            "tight" => 2,
+            "good" => 1,
+            _ => 0,
+        }
+    }
+    match rank(a).max(rank(b)) {
+        3 => "bad",
+        2 => "tight",
+        1 => "good",
+        _ => "ok",
+    }
+}
+
+/// 1-click helper for enabling Large Pages (`SeLockMemoryPrivilege`) without auto-elevating at startup.
+/// Only recommended for systems with more than 16 GB of RAM.
+pub fn enable_large_pages_admin(ram_gb: f64) -> Result<String> {
+    if ram_gb <= 16.0 {
+        anyhow::bail!(
+            "Large Pages require more than 16 GB of RAM (detected {ram_gb:.1} GB). Keep standard pages enabled."
+        );
+    }
+    #[cfg(windows)]
+    {
+        Ok(
+            "To enable Large Pages safely without auto-elevating at startup: run `secpol.msc` as Administrator, open Local Policies -> User Rights Assignment -> 'Lock pages in memory', add your Windows user account, then sign out and back in."
+                .to_owned(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Err(anyhow::anyhow!(
+            "Large Pages configuration is only supported on Windows."
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn detect_hvci_and_vbs() -> (bool, bool) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let query_enabled = |subkey: &str| -> bool {
+        Command::new("reg.exe")
+            .args(["query", subkey, "/v", "Enabled"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"))
+            .unwrap_or(false)
+    };
+
+    let vbs = query_enabled(r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard");
+    let hvci = query_enabled(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+    );
+    (hvci, vbs)
+}
+
+#[cfg(not(windows))]
+fn detect_hvci_and_vbs() -> (bool, bool) {
+    (false, false)
+}
+
+#[cfg(windows)]
+fn detect_windows_power_saver() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    Command::new("powercfg.exe")
+        .args(["/getactivescheme"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+            s.contains("a1841308-3541-4fab-bc81-f71556f20b4a") || s.contains("power saver")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn detect_windows_power_saver() -> bool {
+    false
+}
+
 #[derive(Clone, Debug)]
 pub struct HardwareFacts {
     pub gpu_name: Option<String>,
@@ -1168,7 +1451,13 @@ pub struct HardwareFacts {
     pub is_rtx: bool,
     pub nvidia_driver: Option<(u32, u32)>,
     pub has_avx2: bool,
+    pub has_x86_64_v3: bool,
+    pub vram_gb: f64,
     pub ram_gb: f64,
+    pub total_commit_gb: f64,
+    pub hvci_enabled: bool,
+    pub vbs_enabled: bool,
+    pub power_saver_active: bool,
 }
 
 pub trait HardwareProvider: Send + Sync {
@@ -1195,6 +1484,8 @@ impl HardwareProvider for OsSystemProvider {
             core::Interface,
         };
 
+        let (hvci_enabled, vbs_enabled) = detect_hvci_and_vbs();
+        let power_saver_active = detect_windows_power_saver();
         let mut facts = HardwareFacts {
             gpu_name: None,
             gpu_vendor: 0,
@@ -1205,7 +1496,13 @@ impl HardwareProvider for OsSystemProvider {
             has_avx2: std::is_x86_feature_detected!("avx2"),
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             has_avx2: true,
+            has_x86_64_v3: has_x86_64_v3_support(),
+            vram_gb: 0.0,
             ram_gb: 0.0,
+            total_commit_gb: 0.0,
+            hvci_enabled,
+            vbs_enabled,
+            power_saver_active,
         };
 
         unsafe {
@@ -1215,6 +1512,7 @@ impl HardwareProvider for OsSystemProvider {
             };
             if GlobalMemoryStatusEx(&mut memory).is_ok() {
                 facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
+                facts.total_commit_gb = memory.ullTotalPageFile as f64 / (1u64 << 30) as f64;
             }
 
             if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
@@ -1261,6 +1559,7 @@ impl HardwareProvider for OsSystemProvider {
                         .to_owned();
                     let lower = gpu_name.to_ascii_lowercase();
                     facts.gpu_vendor = desc.VendorId;
+                    facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
                     facts.is_nvidia = desc.VendorId == 0x10de || lower.contains("nvidia") || lower.contains("rtx") || lower.contains("gtx");
                     facts.is_rtx = lower.contains("rtx");
                     if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
@@ -1289,7 +1588,13 @@ impl HardwareProvider for OsSystemProvider {
             has_avx2: std::is_x86_feature_detected!("avx2"),
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             has_avx2: true,
+            has_x86_64_v3: has_x86_64_v3_support(),
+            vram_gb: 0.0,
             ram_gb: 0.0,
+            total_commit_gb: 0.0,
+            hvci_enabled: false,
+            vbs_enabled: false,
+            power_saver_active: false,
         }
     }
 }
@@ -1381,14 +1686,14 @@ pub fn evaluate_hardware_checks(facts: &HardwareFacts) -> (CheckItem, Option<Che
         None
     };
 
-    let cpu_check = if facts.has_avx2 {
+    let cpu_check = if facts.has_avx2 && facts.has_x86_64_v3 {
         CheckItem {
             id: "cpu".to_owned(),
             level: "green".to_owned(),
-            title_en: "Processor: AVX2 Ready".to_owned(),
-            title_ar: "المعالج: يدعم AVX2".to_owned(),
-            detail_en: "CPU supports required x86-64 AVX2 instructions.".to_owned(),
-            detail_ar: "المعالج يدعم تعليمات AVX2 المطلوبة.".to_owned(),
+            title_en: "Processor: x86-64-v3 Ready".to_owned(),
+            title_ar: "المعالج: يدعم x86-64-v3".to_owned(),
+            detail_en: "CPU supports required x86-64-v3 instructions (AVX2, BMI1, BMI2, FMA, F16C, MOVBE, LZCNT, POPCNT, SSE4.2).".to_owned(),
+            detail_ar: "المعالج يدعم جميع تعليمات x86-64-v3 المطلوبة (AVX2, BMI1, BMI2, FMA, F16C, MOVBE, LZCNT, POPCNT, SSE4.2).".to_owned(),
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
@@ -1398,10 +1703,10 @@ pub fn evaluate_hardware_checks(facts: &HardwareFacts) -> (CheckItem, Option<Che
         CheckItem {
             id: "cpu".to_owned(),
             level: "red".to_owned(),
-            title_en: "Unsupported CPU: AVX2 Required".to_owned(),
-            title_ar: "المعالج غير مدعوم: يتطلب AVX2".to_owned(),
-            detail_en: "Your processor does not support x86-64 AVX2 instructions required by GTA VI.".to_owned(),
-            detail_ar: "معالج جهازك لا يدعم تعليمات AVX2 الأساسية المطلوبة لتشغيل اللعبة.".to_owned(),
+            title_en: "Unsupported CPU: x86-64-v3 Required".to_owned(),
+            title_ar: "المعالج غير مدعوم: يتطلب x86-64-v3".to_owned(),
+            detail_en: "Your processor does not support the full x86-64-v3 instruction set (AVX2, BMI1, BMI2, FMA, F16C, MOVBE, LZCNT, POPCNT, SSE4.2) required by GTA VI.".to_owned(),
+            detail_ar: "معالج جهازك لا يدعم جميع تعليمات x86-64-v3 الأساسية المطلوبة لتشغيل اللعبة.".to_owned(),
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
@@ -1532,6 +1837,119 @@ pub async fn run_preflight_checks_with_hardware(
     let (os_check, os_summary, vcpp_check) = detect_os_and_vcpp();
     let hw_facts = hw_provider.collect_hardware();
     let (gpu_check, driver_check, cpu_check, ram_check, gpu_summary) = evaluate_hardware_checks(&hw_facts);
+    let vram_tier = rate_vram_tier(hw_facts.vram_gb);
+    let vram_check = if hw_facts.vram_gb <= 0.0 {
+        CheckItem {
+            id: "vram".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "VRAM: DedicatedVideoMemory unconfirmed".to_owned(),
+            title_ar: "ذاكرة الكرت (VRAM): تعذر القراءة".to_owned(),
+            detail_en: "Could not read dedicated GPU VRAM via DXGI. 8 GB+ VRAM is recommended.".to_owned(),
+            detail_ar: "تعذر قراءة ذاكرة كرت الشاشة عبر DXGI. يُنصح بوجود 8 غيغابايت فأكثر.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    } else {
+        let level = match vram_tier {
+            "bad" => "red",
+            "tight" => "yellow",
+            _ => "green",
+        };
+        CheckItem {
+            id: "vram".to_owned(),
+            level: level.to_owned(),
+            title_en: format!("VRAM: {:.1} GB ({vram_tier})", hw_facts.vram_gb),
+            title_ar: format!("ذاكرة الكرت (VRAM): {:.1} غيغابايت ({vram_tier})", hw_facts.vram_gb),
+            detail_en: match vram_tier {
+                "bad" => "Dedicated GPU VRAM is below 6 GB. Textures may fail to allocate.".to_owned(),
+                "tight" => "Dedicated GPU VRAM is tight (6-8 GB). Use Medium textures for stability.".to_owned(),
+                _ => "Dedicated GPU VRAM meets requirements.".to_owned(),
+            },
+            detail_ar: match vram_tier {
+                "bad" => "ذاكرة كرت الشاشة أقل من 6 غيغابايت. قد تواجه مشاكل في تحميل الرسوميات.".to_owned(),
+                "tight" => "ذاكرة كرت الشاشة محدودة (6-8 غيغابايت). يُفضّل اختيار إعدادات متوسطة.".to_owned(),
+                _ => "ذاكرة كرت الشاشة كافية ومناسبة للتشغيل.".to_owned(),
+            },
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    };
+    let commit_check = if hw_facts.total_commit_gb > 0.0 && hw_facts.total_commit_gb < 32.0 {
+        CheckItem {
+            id: "commit_limit".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: format!("Total Commit Limit (RAM + Pagefile): {:.1} GB", hw_facts.total_commit_gb),
+            title_ar: format!("إجمالي الذاكرة الافتراضية (RAM + Pagefile): {:.1} غيغابايت", hw_facts.total_commit_gb),
+            detail_en: "Total Commit Limit (RAM + Pagefile) is below 32 GB. Keep Windows Pagefile System Managed.".to_owned(),
+            detail_ar: "إجمالي RAM + Pagefile أقل من 32 غيغابايت. يُفضّل إبقاء Pagefile تلقائياً في ويندوز.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    } else if hw_facts.total_commit_gb >= 32.0 {
+        CheckItem {
+            id: "commit_limit".to_owned(),
+            level: "green".to_owned(),
+            title_en: format!("Total Commit Limit (RAM + Pagefile): {:.1} GB", hw_facts.total_commit_gb),
+            title_ar: format!("إجمالي الذاكرة الافتراضية (RAM + Pagefile): {:.1} غيغابايت", hw_facts.total_commit_gb),
+            detail_en: "Total Commit Limit (RAM + Pagefile) meets 32 GB+ recommendation.".to_owned(),
+            detail_ar: "إجمالي RAM + Pagefile مطابق للتوصية (32+ غيغابايت).".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    } else {
+        CheckItem {
+            id: "commit_limit".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "Total Commit Limit (RAM + Pagefile): unconfirmed".to_owned(),
+            title_ar: "إجمالي الذاكرة الافتراضية (RAM + Pagefile): تعذر القراءة".to_owned(),
+            detail_en: "Keep Windows Pagefile set to System Managed for stability.".to_owned(),
+            detail_ar: "يُفضّل إبقاء Pagefile على الوضع التلقائي لاستقرار الأداء.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    };
+    let hvci_vbs_check = if hw_facts.hvci_enabled || hw_facts.vbs_enabled {
+        Some(CheckItem {
+            id: "hvci_vbs".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "Memory Integrity (HVCI/VBS) Enabled".to_owned(),
+            title_ar: "تكامل الذاكرة (HVCI/VBS) مفعّل".to_owned(),
+            detail_en: "HVCI/VBS is enabled and may reduce FPS slightly. This warning does not block launching.".to_owned(),
+            detail_ar: "ميزة HVCI/VBS مفعّلة وقد تقلل الأداء قليلاً. هذا التحذير لا يمنع التشغيل.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        })
+    } else {
+        None
+    };
+    let power_saver_check = if hw_facts.power_saver_active {
+        Some(CheckItem {
+            id: "power_saver".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "Windows Power Saver Active".to_owned(),
+            title_ar: "وضع توفير الطاقة مفعّل".to_owned(),
+            detail_en: "Switch Windows power plan to Balanced or High Performance for best frame pacing.".to_owned(),
+            detail_ar: "يُفضّل تحويل خطة الطاقة إلى متوازن أو أداء عالٍ لأفضل سلاسة.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        })
+    } else {
+        None
+    };
 
     let drive_media_check = validate_target_drive_media(
         media_provider.drive_media_kind(target_dir),
@@ -1608,7 +2026,13 @@ pub async fn run_preflight_checks_with_hardware(
     if let Some(drv) = driver_check {
         checks.push(drv);
     }
-    checks.extend([cpu_check, ram_check, vcpp_check, drive_media_check, fs_check, disk_check, mirror_check]);
+    checks.extend([cpu_check, vram_check, ram_check, commit_check, vcpp_check, drive_media_check, fs_check, disk_check, mirror_check]);
+    if let Some(hvci) = hvci_vbs_check {
+        checks.push(hvci);
+    }
+    if let Some(pwr) = power_saver_check {
+        checks.push(pwr);
+    }
 
     PreflightReport {
         can_proceed,
@@ -1685,7 +2109,13 @@ mod tests {
                 is_rtx: true,
                 nvidia_driver: Some((576, 28)),
                 has_avx2: true,
+                has_x86_64_v3: true,
+                vram_gb: 12.0,
                 ram_gb: 32.0,
+                total_commit_gb: 40.0,
+                hvci_enabled: false,
+                vbs_enabled: false,
+                power_saver_active: false,
             })
         }
     }
@@ -1705,10 +2135,18 @@ mod tests {
     }
 
     #[test]
-    fn disk_gate_caps_headroom_at_twelve_gib_and_accounts_for_journal_bytes() {
-        // 209 GiB manifest gets +12 GiB headroom (not +10% = ~20.9 GiB)
+    fn disk_gate_caps_headroom_at_twenty_four_gib_and_accounts_for_journal_bytes() {
+        // 209 GiB manifest gets +24 GiB headroom for fresh installs (capped from +20.9 GiB at 240+ GiB)
         let gib = 1024u64 * 1024 * 1024;
-        assert_eq!(required_space_with_headroom(209 * gib), (209 + 12) * gib);
+        assert_eq!(required_space_with_headroom(260 * gib), (260 + 24) * gib);
+        assert_eq!(
+            remaining_space_needed_with_cap(260 * gib, 100 * gib, RESUME_MIN_DISK_HEADROOM_BYTES),
+            (160 + 12) * gib
+        );
+        assert_eq!(
+            remaining_space_needed_with_cap(260 * gib, 100 * gib, MAX_DISK_HEADROOM_BYTES),
+            (160 + 24) * gib
+        );
 
         // total = 1000 -> required = 1100
         let (ok_fail, item_fail) = evaluate_disk_gate(1050, 1000, 0);
@@ -1784,8 +2222,11 @@ mod tests {
             &MockHardware::rtx_ready(),
         )
         .await;
-        assert!(!no_ssd_rep.can_proceed);
-        assert!(no_ssd_rep.checks.iter().any(|c| c.id == "drive_type" && c.level == "red"));
+        assert!(no_ssd_rep.can_proceed);
+        assert!(no_ssd_rep
+            .checks
+            .iter()
+            .any(|c| c.id == "drive_type" && c.level == "yellow"));
 
         let ssd_rep = run_preflight_checks_with_hardware(
             &client,
@@ -1815,7 +2256,13 @@ mod tests {
             is_rtx: false,
             nvidia_driver: None,
             has_avx2: true,
+            has_x86_64_v3: true,
+            vram_gb: 16.0,
             ram_gb: 32.0,
+            total_commit_gb: 40.0,
+            hvci_enabled: false,
+            vbs_enabled: false,
+            power_saver_active: false,
         });
         let r_gpu = run_preflight_checks_with_hardware(
             &client, Path::new("G:\\GTA 6\\Game Files"), 10_000_000_000, 0, &[],
@@ -1832,7 +2279,13 @@ mod tests {
             is_rtx: true,
             nvidia_driver: Some((566, 36)),
             has_avx2: true,
+            has_x86_64_v3: true,
+            vram_gb: 12.0,
             ram_gb: 16.0,
+            total_commit_gb: 32.0,
+            hvci_enabled: false,
+            vbs_enabled: false,
+            power_saver_active: false,
         });
         let r_drv = run_preflight_checks_with_hardware(
             &client, Path::new("G:\\GTA 6\\Game Files"), 10_000_000_000, 0, &[],
@@ -1843,9 +2296,10 @@ mod tests {
         assert_eq!(drv_item.level, "red");
         assert_eq!(drv_item.action_url.as_deref(), Some(NVIDIA_DRIVER_DOWNLOAD_URL));
 
-        // Missing AVX2 -> red block
+        // Missing AVX2 / x86-64-v3 -> red block
         let no_avx = MockHardware(HardwareFacts {
             has_avx2: false,
+            has_x86_64_v3: false,
             ..MockHardware::rtx_ready().0
         });
         let r_cpu = run_preflight_checks_with_hardware(
@@ -1931,5 +2385,42 @@ mod tests {
             derive_gta6_layout("D:\\Games"),
             ("D:\\Games\\GTA 6".to_owned(), "D:\\Games\\GTA 6\\Game Files".to_owned(), "D:\\Games\\GTA 6\\DukkanGames Port".to_owned())
         );
+    }
+
+    #[test]
+    fn memory_tier_parity_and_large_pages_gate() {
+        assert_eq!(rate_vram_tier(16.0), "ok");
+        assert_eq!(rate_vram_tier(8.0), "good");
+        assert_eq!(rate_vram_tier(6.0), "tight");
+        assert_eq!(rate_vram_tier(4.0), "bad");
+
+        assert_eq!(rate_ram_tier(32.0), "ok");
+        assert_eq!(rate_ram_tier(16.0), "good");
+        assert_eq!(rate_ram_tier(12.0), "tight");
+        assert_eq!(rate_ram_tier(8.0), "bad");
+
+        assert_eq!(combine_conservative_tier("ok", "tight"), "tight");
+        assert_eq!(combine_conservative_tier("good", "bad"), "bad");
+
+        assert!(enable_large_pages_admin(16.0).is_err());
+        #[cfg(windows)]
+        assert!(enable_large_pages_admin(32.0).is_ok());
+    }
+
+    #[test]
+    fn assert_target_is_not_hdd_blocks_hdd_and_relative_allows_ssd_and_unknown() {
+        struct FixedMedia(DriveMediaKind);
+        impl DriveMediaProvider for FixedMedia {
+            fn drive_media_kind(&self, _path: &Path) -> DriveMediaKind {
+                self.0
+            }
+            fn has_any_ssd(&self) -> bool {
+                true
+            }
+        }
+        assert!(assert_target_is_not_hdd_with(Path::new("relative\\dir"), &FixedMedia(DriveMediaKind::Ssd)).is_err());
+        assert!(assert_target_is_not_hdd_with(Path::new(r"E:\GTA 6\Game Files"), &FixedMedia(DriveMediaKind::Hdd)).is_err());
+        assert!(assert_target_is_not_hdd_with(Path::new(r"G:\GTA 6\Game Files"), &FixedMedia(DriveMediaKind::Ssd)).is_ok());
+        assert!(assert_target_is_not_hdd_with(Path::new(r"F:\GTA 6\Game Files"), &FixedMedia(DriveMediaKind::Unknown)).is_ok());
     }
 }

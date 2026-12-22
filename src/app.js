@@ -43,152 +43,16 @@ function t(key, vars = {}) {
   return str;
 }
 
-/* ============================================================================
- * Two-Track Soundtrack Controller
- * 1) Opening Setup Track (`theme-setup.mp3`): plays ONCE on launch at soft vol
- * 2) When Step 4 download starts -> fades Track 1 cleanly -> crossfades into
- *    looped soft `theme-download-loop.ogg` -> stops cleanly on finish/launch
- * ============================================================================ */
-const VOL_SETUP = 0.24;
-const VOL_CHASE = 0.18;
-
+// Background audio intentionally removed in v3.0.0.
 const audioCtrl = {
-  intro: null,
-  chase: null,
-  introPlayed: false,
-  phase: 'idle', // 'idle' | 'intro' | 'download' | 'stopped'
-  fadeTimers: new Set(),
-
-  ensureIntro() {
-    if (!this.intro) {
-      this.intro = new Audio('assets/theme-setup.mp3');
-      this.intro.preload = 'auto';
-      this.intro.loop = false;
-      this.intro.volume = 0;
-    }
-    return this.intro;
-  },
-
-  ensureChase() {
-    if (!this.chase) {
-      this.chase = new Audio('assets/theme-download-loop.ogg');
-      this.chase.preload = 'auto';
-      this.chase.loop = true;
-      this.chase.volume = 0;
-    }
-    return this.chase;
-  },
-
-  clearFades() {
-    for (const id of this.fadeTimers) clearInterval(id);
-    this.fadeTimers.clear();
-  },
-
-  fadeElement(el, targetVol, ms, pauseOnZero = false, onDone = null) {
-    if (!el) return;
-    const startVol = el.volume;
-    const steps = 12;
-    let step = 0;
-    const timer = setInterval(() => {
-      step++;
-      const frac = Math.min(1, step / steps);
-      el.volume = Math.max(0, Math.min(1, startVol + (targetVol - startVol) * frac));
-      if (frac >= 1) {
-        clearInterval(timer);
-        this.fadeTimers.delete(timer);
-        if (pauseOnZero && targetVol === 0) {
-          el.pause();
-        }
-        if (onDone) onDone();
-      }
-    }, Math.max(25, Math.round(ms / steps)));
-    this.fadeTimers.add(timer);
-  },
-
-  startOpeningTrack() {
-    if (state.audioMuted || this.introPlayed || this.phase !== 'idle') return;
-    const el = this.ensureIntro();
-    this.phase = 'intro';
-    el.volume = 0;
-    el.play()
-      .then(() => {
-        this.introPlayed = true;
-        this.fadeElement(el, VOL_SETUP, 1200, false);
-      })
-      .catch(() => {
-        this.phase = 'idle';
-        const resume = () => {
-          window.removeEventListener('pointerdown', resume, true);
-          window.removeEventListener('keydown', resume, true);
-          if (!state.audioMuted && !this.introPlayed && this.phase === 'idle') {
-            this.startOpeningTrack();
-          }
-        };
-        window.addEventListener('pointerdown', resume, true);
-        window.addEventListener('keydown', resume, true);
-      });
-  },
-
-  transitionToDownloadLoop() {
-    this.clearFades();
-    this.phase = 'download';
-    const beginChase = () => {
-      if (state.audioMuted || this.phase !== 'download') return;
-      const chase = this.ensureChase();
-      chase.volume = 0;
-      chase.play()
-        .then(() => {
-          this.fadeElement(chase, VOL_CHASE, 1400, false);
-        })
-        .catch(() => {});
-    };
-
-    if (this.intro && !this.intro.paused) {
-      this.fadeElement(this.intro, 0, 1400, true, beginChase);
-    } else {
-      beginChase();
-    }
-  },
-
-  pauseDownloadLoop() {
-    if (this.chase && !this.chase.paused) {
-      this.fadeElement(this.chase, 0, 500, true);
-    }
-  },
-
-  stopAll(ms = 600) {
-    this.clearFades();
-    this.phase = 'stopped';
-    if (this.intro && !this.intro.paused) this.fadeElement(this.intro, 0, ms, true);
-    if (this.chase && !this.chase.paused) this.fadeElement(this.chase, 0, ms, true);
-  },
-
-  applyMute(muted) {
-    this.clearFades();
-    if (muted) {
-      if (this.intro && !this.intro.paused) this.fadeElement(this.intro, 0, 260, true);
-      if (this.chase && !this.chase.paused) this.fadeElement(this.chase, 0, 260, true);
-    } else if (this.phase === 'download' && state.downloading) {
-      const chase = this.ensureChase();
-      chase.volume = 0;
-      chase.play().then(() => this.fadeElement(chase, VOL_CHASE, 600, false)).catch(() => {});
-    } else if (!this.introPlayed && this.phase === 'idle') {
-      this.startOpeningTrack();
-    } else if (this.phase === 'intro' && this.intro && this.intro.paused && this.intro.currentTime < this.intro.duration) {
-      this.intro.volume = 0;
-      this.intro.play().then(() => this.fadeElement(this.intro, VOL_SETUP, 500, false)).catch(() => {});
-    }
-  },
+  startOpeningTrack() {},
+  transitionToDownloadLoop() {},
+  pauseDownloadLoop() {},
+  stopAll() {},
+  applyMute() {},
 };
 
-function updateAudioButtonUi() {
-  const btn = $('btnAudioToggle');
-  $('icoAudioOn').toggleAttribute('hidden', state.audioMuted);
-  $('icoAudioOff').toggleAttribute('hidden', !state.audioMuted);
-  btn.classList.toggle('is-muted', state.audioMuted);
-  btn.setAttribute('aria-pressed', String(state.audioMuted));
-  btn.title = state.audioMuted ? t('unmuteMusic') : t('muteMusic');
-}
+function updateAudioButtonUi() {}
 
 function applyTranslations() {
   state.dict = dictionaries[state.lang] || dictionaries.en;

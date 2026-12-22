@@ -22,11 +22,12 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::{
-    activation::{ActivationReceipt, atomic_write_bytes, atomic_write_bytes_unsynced, encode_receipt_header},
+    activation::{ActivationReceipt, atomic_write_bytes, atomic_write_bytes_unsynced},
     installer::{SETUP_VERSION, check_min_client_version, sha256_file_hex},
     preflight::{
-        DiskSpaceProvider, FilesystemChecker, OsSystemProvider, format_gb, is_fat32_or_fat,
-        probe_mirrors, required_space_with_headroom, validate_target_filesystem,
+        DiskSpaceProvider, FilesystemChecker, MAX_DISK_HEADROOM_BYTES, OsSystemProvider,
+        RESUME_MIN_DISK_HEADROOM_BYTES, format_gb, is_fat32_or_fat, probe_mirrors,
+        remaining_space_needed_with_cap, required_space_with_headroom, validate_target_filesystem,
     },
     telemetry::{TelemetryReport, sanitize_host_label, send_telemetry_with_receipt},
 };
@@ -50,9 +51,9 @@ fn attach_receipt_header(
     receipt: Option<&ActivationReceipt>,
 ) -> RequestBuilder {
     if let Some(r) = receipt
-        && !r.signature.is_empty()
+        && r.signature.as_deref().is_some_and(|s| !s.is_empty())
         && should_attach_receipt_url(url)
-        && let Ok(encoded) = encode_receipt_header(r)
+        && let Ok(encoded) = crate::activation::encode_receipt_header(r)
     {
         return req.header("X-Dukkan-Receipt", encoded);
     }
@@ -906,11 +907,20 @@ fn is_storage_full_error(err: &anyhow::Error) -> bool {
     false
 }
 
+const GIB: u64 = 1024 * 1024 * 1024;
+const CACHE_V08_RESERVE_BYTES: u64 = 6 * GIB;
+const PORT_DIR_RESERVE_BYTES: u64 = 2 * GIB;
+
 #[derive(Debug)]
 enum ChunkTransferError {
     Aborted,
     DiskFull { deficit_bytes: u64 },
+    DiskCheckFailed(String),
     Unauthorized(#[allow(dead_code)] String),
+    Forbidden(#[allow(dead_code)] String),
+    NotFound(#[allow(dead_code)] String),
+    RateLimited(#[allow(dead_code)] String),
+    TlsOrProxy(#[allow(dead_code)] String),
     NetworkOrServer(#[allow(dead_code)] String),
 }
 
@@ -921,7 +931,7 @@ async fn ensure_space_for_chunk(
 ) -> std::result::Result<(), ChunkTransferError> {
     let avail = space_provider
         .available_bytes(target_dir)
-        .unwrap_or(u64::MAX);
+        .map_err(|e| ChunkTransferError::DiskCheckFailed(format!("{e}")))?;
     if avail < needed_bytes {
         Err(ChunkTransferError::DiskFull {
             deficit_bytes: needed_bytes.saturating_sub(avail),
@@ -929,6 +939,21 @@ async fn ensure_space_for_chunk(
     } else {
         Ok(())
     }
+}
+
+fn parse_retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(secs.clamp(1, 60))
+}
+
+fn is_tls_or_proxy_error(err: &reqwest::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("certificate")
+        || msg.contains("tls")
+        || msg.contains("ssl")
+        || msg.contains("handshake")
+        || msg.contains("proxy")
 }
 
 async fn probe_host_alive(client: &Client, url: &str, receipt: Option<&ActivationReceipt>) -> bool {
@@ -1071,7 +1096,9 @@ async fn transfer_single_chunk<F>(
     client: &Client,
     cfg: &DownloaderConfig,
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
-    pfile: &std::sync::Mutex<File>,
+    pfile: &std::sync::Arc<std::sync::Mutex<File>>,
+    non_range_detected: &std::sync::atomic::AtomicBool,
+    non_range_gate: &tokio::sync::Mutex<()>,
     shared: &tokio::sync::Mutex<SharedTransferState<'_, F>>,
 ) -> std::result::Result<(), ChunkTransferError>
 where
@@ -1098,6 +1125,7 @@ where
     let mut chunk_done = chunk_offset == chunk_total_len;
     let mut mirror_attempts = 0usize;
     let mut unauthorized_err: Option<String> = None;
+    let mut typed_err: Option<ChunkTransferError> = None;
 
     while !chunk_done && mirror_attempts < mirrors.len() {
         let m_idx = (mirror_offset + mirror_attempts) % mirrors.len();
@@ -1161,6 +1189,11 @@ where
                 }
             }
 
+            let _non_range_guard = if non_range_detected.load(std::sync::atomic::Ordering::Acquire) {
+                Some(non_range_gate.lock().await)
+            } else {
+                None
+            };
             let req_start = chunk_start + chunk_offset;
             let req_end_incl = chunk_end_excl - 1;
             let chunk_req = attach_receipt_header(
@@ -1187,28 +1220,64 @@ where
                         unauthorized_err = Some(format!("HTTP 401 Unauthorized from {host_key}"));
                         break;
                     }
-                    let tripped = if mirrors.len() > 1 {
+                    let retry_after = (status_u16 == 429)
+                        .then(|| parse_retry_after_seconds(r.headers()))
+                        .flatten();
+                    let tripped = {
                         let mut guard = shared.lock().await;
                         guard.pool.record_failure(&host_key)
-                    } else {
-                        false
                     };
                     hard_errors = hard_errors.saturating_add(1);
-                    if tripped || status_u16 == 404 || status_u16 == 403 || hard_errors >= cfg.retries_per_host {
+                    if status_u16 == 403 {
+                        typed_err = Some(ChunkTransferError::Forbidden(format!(
+                            "HTTP 403 Forbidden from {host_key}"
+                        )));
+                        break;
+                    }
+                    if status_u16 == 404 {
+                        typed_err = Some(ChunkTransferError::NotFound(format!(
+                            "HTTP 404 Not Found from {host_key}"
+                        )));
+                        break;
+                    }
+                    if status_u16 == 429 {
+                        typed_err = Some(ChunkTransferError::RateLimited(format!(
+                            "HTTP 429 Rate Limited by {host_key}"
+                        )));
+                    }
+                    if (mirrors.len() > 1 && tripped) || hard_errors >= cfg.retries_per_host {
+                        break;
+                    }
+                    pending_sleep = Some(match retry_after {
+                        Some(secs) => Duration::from_secs(secs),
+                        None => backoff_with_jitter(cfg.backoff_base, hard_errors - 1),
+                    });
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    if is_tls_or_proxy_error(&err) {
+                        typed_err = Some(ChunkTransferError::TlsOrProxy(format!(
+                            "TLS/proxy error connecting to {host_key}: {err}"
+                        )));
+                    }
+                    let tripped = {
+                        let mut guard = shared.lock().await;
+                        guard.pool.record_failure(&host_key)
+                    };
+                    hard_errors = hard_errors.saturating_add(1);
+                    if (mirrors.len() > 1 && tripped) || hard_errors >= cfg.retries_per_host {
                         break;
                     }
                     pending_sleep = Some(backoff_with_jitter(cfg.backoff_base, hard_errors - 1));
                     continue;
                 }
-                Ok(Err(_)) | Err(_) => {
-                    let tripped = if mirrors.len() > 1 {
+                Err(_) => {
+                    let tripped = {
                         let mut guard = shared.lock().await;
                         guard.pool.record_failure(&host_key)
-                    } else {
-                        false
                     };
                     hard_errors = hard_errors.saturating_add(1);
-                    if tripped || hard_errors >= cfg.retries_per_host {
+                    if (mirrors.len() > 1 && tripped) || hard_errors >= cfg.retries_per_host {
                         break;
                     }
                     pending_sleep = Some(backoff_with_jitter(cfg.backoff_base, hard_errors - 1));
@@ -1217,6 +1286,9 @@ where
             };
 
             let is_full_body_fallback = resp.status().as_u16() == 200 && req_start > 0;
+            if is_full_body_fallback {
+                non_range_detected.store(true, std::sync::atomic::Ordering::Release);
+            }
             let mut stream = resp.bytes_stream();
 
             let mut stream_err = false;
@@ -1256,26 +1328,28 @@ where
                 }
                 match next_item {
                     Ok(bytes) => {
-                        let mut slice: &[u8] = &bytes;
+                        let mut slice_start = 0usize;
+                        let total_len = bytes.len();
                         if is_full_body_fallback && stream_position < req_start {
                             let to_skip = (req_start - stream_position) as usize;
-                            if to_skip >= slice.len() {
-                                stream_position += slice.len() as u64;
+                            if to_skip >= total_len {
+                                stream_position += total_len as u64;
                                 continue;
                             }
-                            slice = &slice[to_skip..];
+                            slice_start = to_skip;
                             stream_position += to_skip as u64;
                         }
                         let max_remaining = (chunk_end_excl - (chunk_start + chunk_offset)) as usize;
-                        let write_slice = &slice[..slice.len().min(max_remaining)];
-                        if write_slice.is_empty() {
+                        let avail_len = total_len.saturating_sub(slice_start);
+                        let write_len = avail_len.min(max_remaining);
+                        if write_len == 0 {
                             if chunk_start + chunk_offset >= chunk_end_excl {
                                 break;
                             }
                             continue;
                         }
 
-                        let written_now = write_slice.len() as u64;
+                        let written_now = write_len as u64;
                         bytes_since_space_check = bytes_since_space_check.saturating_add(written_now);
                         if bytes_since_space_check >= 4 * 1024 * 1024 {
                             ensure_space_for_chunk(
@@ -1288,14 +1362,16 @@ where
                         }
 
                         let write_pos = chunk_start + chunk_offset;
-                        {
-                            let mut fguard = pfile
+                        let chunk_bytes = bytes.slice(slice_start..slice_start + write_len);
+                        let pfile_clone = std::sync::Arc::clone(pfile);
+                        let write_res = tokio::task::spawn_blocking(move || -> std::result::Result<(), ChunkTransferError> {
+                            let mut fguard = pfile_clone
                                 .lock()
                                 .map_err(|e| ChunkTransferError::NetworkOrServer(format!("File lock poisoned: {e}")))?;
                             fguard
                                 .seek(SeekFrom::Start(write_pos))
                                 .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
-                            fguard.write_all(write_slice).map_err(|e| {
+                            fguard.write_all(&chunk_bytes).map_err(|e| {
                                 let wrapped = anyhow!(e);
                                 if is_storage_full_error(&wrapped) {
                                     ChunkTransferError::DiskFull {
@@ -1304,8 +1380,11 @@ where
                                 } else {
                                     ChunkTransferError::NetworkOrServer(wrapped.to_string())
                                 }
-                            })?;
-                        }
+                            })
+                        })
+                        .await
+                        .map_err(|e| ChunkTransferError::NetworkOrServer(format!("Write task failed: {e}")))?;
+                        write_res?;
 
                         chunk_offset += written_now;
                         stream_position += written_now;
@@ -1338,7 +1417,9 @@ where
                                 state.journal_dirty = false;
                                 state.last_journal_save = Instant::now();
                                 state.pending_checkpoint = Some(tokio::task::spawn_blocking(move || {
-                                    let _ = save_journal_checkpoint(&dir_clone, &mut snap);
+                                    if let Err(err) = save_journal_checkpoint(&dir_clone, &mut snap) {
+                                        eprintln!("[gamedownloader] journal save failed: {err:#}");
+                                    }
                                 }));
                             }
 
@@ -1465,14 +1546,12 @@ where
                 }
                 pending_sleep = Some(backoff_with_jitter(Duration::from_millis(80), slow_swaps.saturating_sub(1)));
             } else {
-                let tripped = if mirrors.len() > 1 {
+                let tripped = {
                     let mut guard = shared.lock().await;
                     guard.pool.record_failure(&host_key)
-                } else {
-                    false
                 };
                 hard_errors = hard_errors.saturating_add(1);
-                if tripped || hard_errors >= cfg.retries_per_host {
+                if (mirrors.len() > 1 && tripped) || hard_errors >= cfg.retries_per_host {
                     break;
                 }
                 pending_sleep = Some(backoff_with_jitter(cfg.backoff_base, hard_errors - 1));
@@ -1492,6 +1571,9 @@ where
     if !chunk_done {
         if let Some(auth_msg) = unauthorized_err {
             return Err(ChunkTransferError::Unauthorized(auth_msg));
+        }
+        if let Some(err) = typed_err {
+            return Err(err);
         }
         return Err(ChunkTransferError::NetworkOrServer(format!(
             "All mirrors exhausted while downloading {} chunk {}",
@@ -1546,7 +1628,9 @@ where
                         entry.status = FileJournalStatus::Verified;
                         entry.bytes_committed = mf.size;
                     }
-                    let _ = save_journal(target_dir, journal);
+                    if let Err(err) = save_journal(target_dir, journal) {
+                        eprintln!("[gamedownloader] journal save failed: {err:#}");
+                    }
                     return Ok(());
                 }
                 _ => {}
@@ -1584,7 +1668,9 @@ where
                 entry.status = FileJournalStatus::Verified;
                 entry.bytes_committed = 0;
             }
-            let _ = save_journal(target_dir, journal);
+            if let Err(err) = save_journal(target_dir, journal) {
+                eprintln!("[gamedownloader] journal save failed: {err:#}");
+            }
             return Ok(());
         }
         return Err(ChunkTransferError::NetworkOrServer("Zero-byte hash mismatch".to_owned()));
@@ -1653,7 +1739,9 @@ where
                 entry.status = FileJournalStatus::Partial;
             }
         }
-        let _ = save_journal(target_dir, journal);
+        if let Err(err) = save_journal(target_dir, journal) {
+            eprintln!("[gamedownloader] journal save failed: {err:#}");
+        }
 
         let completed_set: BTreeSet<u64> = journal
             .files
@@ -1687,7 +1775,9 @@ where
             .sum();
 
         let round_mirror_offset = mirror_offset;
-        let pfile_sync = std::sync::Mutex::new(pfile);
+        let pfile_sync = std::sync::Arc::new(std::sync::Mutex::new(pfile));
+        let non_range_detected = std::sync::atomic::AtomicBool::new(false);
+        let non_range_gate = tokio::sync::Mutex::new(());
         {
             let shared = tokio::sync::Mutex::new(SharedTransferState {
                 journal,
@@ -1726,6 +1816,8 @@ where
                         cfg,
                         cancel_flag,
                         &pfile_sync,
+                        &non_range_detected,
+                        &non_range_gate,
                         &shared,
                     )
                 }))
@@ -1743,20 +1835,30 @@ where
             if let Some(handle) = shared_state.pending_checkpoint.take() {
                 let _ = handle.await;
             }
-            let flush_res = pfile_sync
-                .into_inner()
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|mut f| f.flush());
+            let pfile_flush = std::sync::Arc::clone(&pfile_sync);
+            let flush_res = tokio::task::spawn_blocking(move || {
+                pfile_flush
+                    .lock()
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .and_then(|mut f| f.flush())
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|r| r);
 
             if let Some(err) = first_err {
-                let _ = save_journal(target_dir, shared_state.journal);
+                if let Err(jerr) = save_journal(target_dir, shared_state.journal) {
+                    eprintln!("[gamedownloader] journal save failed: {jerr:#}");
+                }
                 if fs::metadata(&part_path).is_ok_and(|m| m.len() == 0) {
                     let _ = fs::remove_file(&part_path);
                 }
                 return Err(err);
             }
             flush_res.map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
-            let _ = save_journal(target_dir, shared_state.journal);
+            if let Err(jerr) = save_journal(target_dir, shared_state.journal) {
+                eprintln!("[gamedownloader] journal save failed: {jerr:#}");
+            }
         }
 
         let part_meta = fs::metadata(&part_path)
@@ -1778,7 +1880,9 @@ where
                 entry.status = FileJournalStatus::Verified;
                 entry.bytes_committed = mf.size;
             }
-            let _ = save_journal(target_dir, journal);
+            if let Err(err) = save_journal(target_dir, journal) {
+                eprintln!("[gamedownloader] journal save failed: {err:#}");
+            }
             return Ok(());
         }
 
@@ -1795,7 +1899,9 @@ where
             entry.chunk_progress.clear();
             entry.bytes_committed = 0;
         }
-        let _ = save_journal(target_dir, journal);
+        if let Err(err) = save_journal(target_dir, journal) {
+            eprintln!("[gamedownloader] journal save failed: {err:#}");
+        }
         if mirrors.len() > 1 {
             mirror_offset = (mirror_offset + 1) % mirrors.len();
             *mirror_switches = mirror_switches.saturating_add(1);
@@ -1879,6 +1985,7 @@ where
         });
     }
 
+    let is_cohort_d_resume = journal_path(target_dir).exists();
     let mut journal = load_or_init_journal(manifest, target_dir, cfg.chunk_size)?;
     save_journal(target_dir, &mut journal)?;
 
@@ -1893,14 +2000,63 @@ where
     // Keep system awake while active game download is running; RAII drops back to normal sleep.
     let _sleep_guard = SleepLockGuard::acquire();
 
-    // D4 pre-flight step (1): disk space gate capped at +12 GiB headroom, selected-mode aware
+    // D4 pre-flight step (1): disk space gate (fresh installs require 24 GiB headroom;
+    // Cohort D resume compares against 12 GiB hard floor and warns below 24 GiB headroom)
     let already_committed = journal_committed_bytes_selected(&journal, &selected_paths)
         .max(estimate_committed_bytes_selected(manifest, target_dir, &selected_paths));
-    let required_with_headroom = required_space_with_headroom(selected_total_bytes);
-    let remaining_needed = required_with_headroom.saturating_sub(already_committed);
-    let avail = cfg.space_provider.available_bytes(target_dir).unwrap_or(0);
-    if avail < remaining_needed {
-        let deficit = remaining_needed.saturating_sub(avail);
+    let has_partial_progress = is_cohort_d_resume && already_committed > 0;
+    let extra_reserve = if selected_total_bytes >= GIB {
+        CACHE_V08_RESERVE_BYTES + PORT_DIR_RESERVE_BYTES
+    } else {
+        0
+    };
+    let remaining_floor = remaining_space_needed_with_cap(
+        selected_total_bytes,
+        already_committed,
+        if has_partial_progress {
+            RESUME_MIN_DISK_HEADROOM_BYTES
+        } else {
+            MAX_DISK_HEADROOM_BYTES
+        },
+    )
+    .saturating_add(extra_reserve);
+    let remaining_recommended = remaining_space_needed_with_cap(
+        selected_total_bytes,
+        already_committed,
+        MAX_DISK_HEADROOM_BYTES,
+    )
+    .saturating_add(extra_reserve);
+    let avail = match cfg.space_provider.available_bytes(target_dir) {
+        Ok(b) => b,
+        Err(err) => {
+            return Ok(DownloadOutcome {
+                status: "failed".to_owned(),
+                degradation_step: 1,
+                verify_result: "failed".to_owned(),
+                files_verified: 0,
+                files_deferred: 0,
+                files_repaired: 0,
+                bytes_transferred: 0,
+                total_bytes: selected_total_bytes,
+                mirror_switches: 0,
+                retry_count: 0,
+                host_used: "none".to_owned(),
+                quarantined_files: Vec::new(),
+                deficit_bytes: None,
+                message_en: format!("Could not check free disk space on target drive ({err})."),
+                message_ar: "تعذر فحص المساحة المتاحة على القرص المختار.".to_owned(),
+            });
+        }
+    };
+    if has_partial_progress && avail >= remaining_floor && avail < remaining_recommended {
+        eprintln!(
+            "[gamedownloader] warning: Cohort D resume proceeding above 12 GiB floor but below 24 GiB recommended headroom (avail={:.2} GB, recommended={:.2} GB)",
+            format_gb(avail),
+            format_gb(remaining_recommended)
+        );
+    }
+    if avail < remaining_floor {
+        let deficit = remaining_floor.saturating_sub(avail);
         let deficit_gb = format_gb(deficit).max(0.01);
         return Ok(DownloadOutcome {
             status: "paused_disk_full".to_owned(),
@@ -2104,6 +2260,91 @@ where
                     message_en: "Download authorization was rejected (HTTP 401). Click Back, paste your DKN code on Step 3, and click Activate to refresh your PC license.".to_owned(),
                     message_ar: "تم رفض تصريح التحميل من الخادم (401). اضغط «رجوع» وأعد لصق كود التفعيل DKN في الخطوة 3 لتحديث ترخيص جهازك ثم أعد المحاولة.".to_owned(),
                 }),
+                ChunkTransferError::DiskCheckFailed(detail) => Ok(DownloadOutcome {
+                    status: "failed".to_owned(),
+                    degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else { 1 },
+                    verify_result: "failed".to_owned(),
+                    files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+                    files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+                    files_repaired: 0,
+                    bytes_transferred,
+                    total_bytes: selected_total_bytes,
+                    mirror_switches,
+                    retry_count,
+                    host_used: sanitize_host_label(&last_host_used),
+                    quarantined_files,
+                    deficit_bytes: None,
+                    message_en: format!("Could not check free disk space ({detail}). Make sure the drive stays connected and click Resume."),
+                    message_ar: "تعذر فحص المساحة المتاحة على القرص. تأكد من اتصال القرص ثم اضغط «استئناف».".to_owned(),
+                }),
+                ChunkTransferError::Forbidden(_) => Ok(DownloadOutcome {
+                    status: "failed".to_owned(),
+                    degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else if mirror_switches > 0 { 2 } else { 1 },
+                    verify_result: "failed".to_owned(),
+                    files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+                    files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+                    files_repaired: 0,
+                    bytes_transferred,
+                    total_bytes: selected_total_bytes,
+                    mirror_switches,
+                    retry_count,
+                    host_used: sanitize_host_label(&last_host_used),
+                    quarantined_files,
+                    deficit_bytes: None,
+                    message_en: "A download server refused access (HTTP 403). Click Resume later or contact DukkanGames support.".to_owned(),
+                    message_ar: "رفض خادم التحميل الوصول (403). أعد المحاولة لاحقاً أو تواصل مع دعم دكّان.".to_owned(),
+                }),
+                ChunkTransferError::NotFound(_) => Ok(DownloadOutcome {
+                    status: "failed".to_owned(),
+                    degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else if mirror_switches > 0 { 2 } else { 1 },
+                    verify_result: "failed".to_owned(),
+                    files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+                    files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+                    files_repaired: 0,
+                    bytes_transferred,
+                    total_bytes: selected_total_bytes,
+                    mirror_switches,
+                    retry_count,
+                    host_used: sanitize_host_label(&last_host_used),
+                    quarantined_files,
+                    deficit_bytes: None,
+                    message_en: "A game file was missing on the download mirror (HTTP 404). Update the launcher or contact DukkanGames support.".to_owned(),
+                    message_ar: "أحد ملفات اللعبة غير موجود على خادم التحميل (404). حدّث المشغّل أو تواصل مع دعم دكّان.".to_owned(),
+                }),
+                ChunkTransferError::RateLimited(_) => Ok(DownloadOutcome {
+                    status: "failed".to_owned(),
+                    degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else if mirror_switches > 0 { 2 } else { 1 },
+                    verify_result: "failed".to_owned(),
+                    files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+                    files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+                    files_repaired: 0,
+                    bytes_transferred,
+                    total_bytes: selected_total_bytes,
+                    mirror_switches,
+                    retry_count,
+                    host_used: sanitize_host_label(&last_host_used),
+                    quarantined_files,
+                    deficit_bytes: None,
+                    message_en: "The download server is temporarily busy (HTTP 429). Wait a minute and click Resume.".to_owned(),
+                    message_ar: "خادم التحميل مزدحم مؤقتاً (429). انتظر دقيقة ثم اضغط «استئناف».".to_owned(),
+                }),
+                ChunkTransferError::TlsOrProxy(_) => Ok(DownloadOutcome {
+                    status: "failed".to_owned(),
+                    degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else if mirror_switches > 0 { 2 } else { 1 },
+                    verify_result: "failed".to_owned(),
+                    files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+                    files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+                    files_repaired: 0,
+                    bytes_transferred,
+                    total_bytes: selected_total_bytes,
+                    mirror_switches,
+                    retry_count,
+                    host_used: sanitize_host_label(&last_host_used),
+                    quarantined_files,
+                    deficit_bytes: None,
+                    message_en: "A secure connection (TLS/proxy) error interrupted the download. Check your system clock, antivirus HTTPS scanning, or VPN and click Resume.".to_owned(),
+                    message_ar: "حدث خطأ في الاتصال الآمن (TLS/Proxy). تأكد من تاريخ وساعة الجهاز أو إيقاف فحص HTTPS مؤقتاً أو الـ VPN ثم اضغط «استئناف».".to_owned(),
+                }),
                 ChunkTransferError::NetworkOrServer(_) => Ok(DownloadOutcome {
                     status: "failed".to_owned(),
                     degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else if mirror_switches > 0 { 2 } else { 1 },
@@ -2246,13 +2487,32 @@ where
             retry_count: 0,
             host_used: "local-verify".to_owned(),
             message_en: format!(
-                "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanGamesLauncher.exe and try again.",
+                "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanGamesLauncher-Setup.exe and try again.",
                 ver_status.current_version, ver_status.min_required_version
             ),
             message_ar: format!(
-                "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanGamesLauncher.exe وأعد المحاولة.",
+                "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanGamesLauncher-Setup.exe وأعد المحاولة.",
                 ver_status.current_version, ver_status.min_required_version
             ),
+        });
+    }
+    if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Ok(VerifyRepairReport {
+            ok: false,
+            cancelled: true,
+            update_required: false,
+            auth_failed: false,
+            verified_ok: 0,
+            repaired: 0,
+            fetched_deferred: 0,
+            missing_unrepaired: 0,
+            quarantined_files: Vec::new(),
+            bytes_transferred: 0,
+            mirror_switches: 0,
+            retry_count: 0,
+            host_used: "local-verify".to_owned(),
+            message_en: "Verification paused cleanly.".to_owned(),
+            message_ar: "تم إيقاف الفحص مؤقتاً.".to_owned(),
         });
     }
     if refetch_missing {
@@ -2281,6 +2541,59 @@ where
             });
         }
         fs::create_dir_all(target_dir)?;
+        let all_paths: BTreeSet<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
+        let already = estimate_committed_bytes_selected(manifest, target_dir, &all_paths);
+        let needed = remaining_space_needed_with_cap(
+            manifest.total_bytes,
+            already,
+            RESUME_MIN_DISK_HEADROOM_BYTES,
+        );
+        match cfg.space_provider.available_bytes(target_dir) {
+            Ok(avail) if avail < needed => {
+                let deficit_gb = format_gb(needed.saturating_sub(avail)).max(0.01);
+                return Ok(VerifyRepairReport {
+                    ok: false,
+                    cancelled: false,
+                    update_required: false,
+                    auth_failed: false,
+                    verified_ok: 0,
+                    repaired: 0,
+                    fetched_deferred: 0,
+                    missing_unrepaired: 0,
+                    quarantined_files: Vec::new(),
+                    bytes_transferred: 0,
+                    mirror_switches: 0,
+                    retry_count: 0,
+                    host_used: "local-verify".to_owned(),
+                    message_en: format!(
+                        "Not enough free space to repair missing files (free up {deficit_gb:.2} GB and try again)."
+                    ),
+                    message_ar: format!(
+                        "المساحة المتاحة غير كافية لإصلاح الملفات الناقصة (حرّر {deficit_gb:.2} غيغابايت ثم أعد المحاولة)."
+                    ),
+                });
+            }
+            Err(err) => {
+                return Ok(VerifyRepairReport {
+                    ok: false,
+                    cancelled: false,
+                    update_required: false,
+                    auth_failed: false,
+                    verified_ok: 0,
+                    repaired: 0,
+                    fetched_deferred: 0,
+                    missing_unrepaired: 0,
+                    quarantined_files: Vec::new(),
+                    bytes_transferred: 0,
+                    mirror_switches: 0,
+                    retry_count: 0,
+                    host_used: "local-verify".to_owned(),
+                    message_en: format!("Could not check free disk space before repair ({err})."),
+                    message_ar: "تعذر فحص المساحة المتاحة على القرص قبل الإصلاح.".to_owned(),
+                });
+            }
+            Ok(_) => {}
+        }
     }
 
     let _sleep_guard = if refetch_missing { Some(SleepLockGuard::acquire()) } else { None };
@@ -2680,11 +2993,11 @@ where
             retry_count: 0,
             host_used: "offline-bundle".to_owned(),
             message_en: format!(
-                "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanGamesLauncher.exe and retry offline import.",
+                "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanGamesLauncher-Setup.exe and retry offline import.",
                 ver_status.current_version, ver_status.min_required_version
             ),
             message_ar: format!(
-                "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanGamesLauncher.exe ثم أعد المحاولة.",
+                "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanGamesLauncher-Setup.exe ثم أعد المحاولة.",
                 ver_status.current_version, ver_status.min_required_version
             ),
         });
@@ -3244,9 +3557,9 @@ mod tests {
                 version: Some(1),
                 code_prefix: "DKN-ABCD".to_owned(),
                 machine_hash: "a".repeat(64),
-                activated_at: "2026-12-14T00:00:00Z".to_owned(),
-                issued_at: Some("2026-12-14T00:01:00Z".to_owned()),
-                signature: "hmac".to_owned(),
+                activated_at: serde_json::Value::String("2026-12-14T00:00:00Z".to_owned()),
+                issued_at: Some(serde_json::Value::String("2026-12-14T00:01:00Z".to_owned())),
+                signature: Some("hmac".to_owned()),
                 ed25519_sig: Some("01".repeat(64)),
             }),
             fs_checker: Arc::new(TestFs),
@@ -3261,5 +3574,19 @@ mod tests {
         assert_eq!(out.status, "completed");
         let sent_hdr = seen_header.lock().unwrap().clone().expect("X-Dukkan-Receipt header must be sent");
         assert!(!sent_hdr.is_empty());
+    }
+
+    #[test]
+    fn parse_retry_after_seconds_clamps_to_safe_bounds() {
+        let mut h = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after_seconds(&h), None);
+        h.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(parse_retry_after_seconds(&h), Some(1));
+        h.insert(reqwest::header::RETRY_AFTER, "15".parse().unwrap());
+        assert_eq!(parse_retry_after_seconds(&h), Some(15));
+        h.insert(reqwest::header::RETRY_AFTER, "999".parse().unwrap());
+        assert_eq!(parse_retry_after_seconds(&h), Some(60));
+        h.insert(reqwest::header::RETRY_AFTER, "not-a-number".parse().unwrap());
+        assert_eq!(parse_retry_after_seconds(&h), None);
     }
 }

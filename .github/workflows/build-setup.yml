@@ -1,4 +1,4 @@
-name: Build DukkanGamesLauncher.exe
+name: Build DukkanGamesLauncher-Setup.exe
 
 on:
   push:
@@ -23,7 +23,7 @@ jobs:
         with:
           node-version: "24"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           targets: x86_64-pc-windows-msvc
 
@@ -33,25 +33,49 @@ jobs:
           workspaces: "src-tauri"
           prefix-key: "v1-msvc"
 
+      - name: Install frontend dependencies, typecheck, and build
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Verify pre-build guardrails (hooks.nsh BOM, Ed25519 pub keys, no e2e_driver)
+        shell: pwsh
+        run: |
+          $bom = [IO.File]::ReadAllBytes((Resolve-Path 'src-tauri/nsis/hooks.nsh'))[0..2]
+          if ($bom[0] -ne 0xEF -or $bom[1] -ne 0xBB -or $bom[2] -ne 0xBF) {
+            throw "FATAL: src-tauri/nsis/hooks.nsh is missing UTF-8 BOM (got $($bom -join ','))!"
+          }
+          $pub1 = [IO.File]::ReadAllBytes((Resolve-Path 'src-tauri/dukkan-update-ed25519.pub'))
+          $pub2 = [IO.File]::ReadAllBytes((Resolve-Path 'src-tauri/keys/dukkan-port-release.pub'))
+          if ($pub1.Length -ne 32 -or $pub2.Length -ne 32 -or -not [System.Linq.Enumerable]::SequenceEqual($pub1, $pub2)) {
+            throw 'FATAL: src-tauri/dukkan-update-ed25519.pub and src-tauri/keys/dukkan-port-release.pub must be identical 32-byte keys!'
+          }
+          Write-Host 'Pre-build guardrails PASSED: hooks.nsh UTF-8 BOM valid, Ed25519 public keys match (32 bytes).'
+
       - name: Verify Manifest v2 tests
         run: node --test tools/manifest/manifest.test.mjs
 
-      - name: Run DukkanGames Launcher Rust test suite
-        working-directory: src-tauri
-        run: cargo test --locked
+      - name: Run DukkanGames Launcher Rust test suites
+        run: |
+          cargo test --manifest-path crates/larp-settings-core/Cargo.toml --locked
+          cargo test --manifest-path crates/larp-modman/Cargo.toml --locked
+          cargo test --manifest-path src-tauri/Cargo.toml --locked
 
-      - name: Build Tauri setup binary (release, MSVC static WebView2Loader)
-        working-directory: src-tauri
+      - name: Build Tauri NSIS installer (release, MSVC static WebView2Loader)
         env:
           DUKKAN_SETUP_API_BASE: https://dukkangames.com
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin DukkanGamesLauncher
+        run: npx tauri build --bundles nsis --target x86_64-pc-windows-msvc
 
-      - name: Package DukkanGamesLauncher.exe and verify standalone PE contract
+      - name: Package DukkanGamesLauncher-Setup.exe and verify inner PE contract
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item src-tauri/target/x86_64-pc-windows-msvc/release/DukkanGamesLauncher.exe dist/DukkanGamesLauncher.exe -Force
-          $bytes = [IO.File]::ReadAllBytes((Resolve-Path 'dist/DukkanGamesLauncher.exe'))
+          if (Test-Path 'src-tauri/target/x86_64-pc-windows-msvc/release/e2e_driver.exe') {
+            throw 'FATAL: e2e_driver.exe must never exist in release build output!'
+          }
+          New-Item -ItemType Directory -Force release-out | Out-Null
+          $innerExe = 'src-tauri/target/x86_64-pc-windows-msvc/release/DukkanGamesLauncher.exe'
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $innerExe))
           $ascii = [Text.Encoding]::ASCII.GetString($bytes)
           if ($ascii.Contains('WebView2Loader.dll')) {
             throw 'FATAL: DukkanGamesLauncher.exe dynamically imports WebView2Loader.dll instead of statically linking WebView2LoaderStatic.lib!'
@@ -59,7 +83,13 @@ jobs:
           if (-not $ascii.Contains('PerMonitorV2')) {
             throw 'FATAL: DukkanGamesLauncher.exe is missing embedded PerMonitorV2 DPI awareness manifest!'
           }
-          Write-Host "PE check PASSED: static WebView2Loader, PerMonitorV2 manifest embedded ($($bytes.Length) bytes)."
+          if ($bytes.Length -ge 104857600) {
+            throw "FATAL: DukkanGamesLauncher.exe exceeds 100 MiB size gate ($($bytes.Length) bytes >= 104857600 bytes)!"
+          }
+          Write-Host "PE check PASSED: static WebView2Loader, PerMonitorV2 manifest embedded, no e2e_driver.exe, size < 100 MiB ($($bytes.Length) bytes)."
+          $nsisExe = Get-ChildItem 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*-setup.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $nsisExe) { throw 'FATAL: NSIS installer (*-setup.exe) not found under bundle/nsis!' }
+          Copy-Item $nsisExe release-out/DukkanGamesLauncher-Setup.exe -Force
 
       - name: Optional Authenticode signing hook
         if: env.ENABLE_AUTHENTICODE == 'true'
@@ -74,38 +104,61 @@ jobs:
           try {
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
             if (-not $signtool) { throw 'signtool.exe not found on runner.' }
-            & $signtool sign /f $pfxPath /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist/DukkanGamesLauncher.exe
+            & $signtool sign /f $pfxPath /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 release-out/DukkanGamesLauncher-Setup.exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $signtool verify /pa dist/DukkanGamesLauncher.exe
+            & $signtool verify /pa release-out/DukkanGamesLauncher-Setup.exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Generate signed SHA256SUMS.txt
+      - name: Build GPL-3.0 corresponding source archive
+        shell: pwsh
+        run: |
+          git archive --format=zip --output=release-out/dukkangames-launcher-source.zip HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $srcBytes = (Get-Item release-out/dukkangames-launcher-source.zip).Length
+          Write-Host "Built release-out/dukkangames-launcher-source.zip ($srcBytes bytes)."
+
+      - name: Generate signed SHA256SUMS.txt and verify Ed25519 signature
         shell: pwsh
         env:
           RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
-          $hash = (Get-FileHash dist/DukkanGamesLauncher.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $isTagRelease = $env:GITHUB_REF -like 'refs/tags/v*'
+          if ($isTagRelease -and -not $env:RELEASE_SIGNING_PRIVATE_KEY) {
+            throw 'FATAL: RELEASE_SIGNING_PRIVATE_KEY is required for tag releases (fail-closed signing).'
+          }
+          $exeHash = (Get-FileHash release-out/DukkanGamesLauncher-Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $srcHash = (Get-FileHash release-out/dukkangames-launcher-source.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           $cargoVersion = $null
           if (Test-Path 'src-tauri/Cargo.toml') {
             $cargoMatch = [regex]::Match((Get-Content 'src-tauri/Cargo.toml' -Raw), '(?m)^version\s*=\s*"([^"]+)"')
             if ($cargoMatch.Success) { $cargoVersion = "v$($cargoMatch.Groups[1].Value)" }
           }
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } elseif ($cargoVersion) { $cargoVersion } else { 'v2.4.0' }
-          $manifest = "# DukkanGames Launcher $($env:GITHUB_REPOSITORY) $tag`n$hash  DukkanGamesLauncher.exe`n"
-          [IO.File]::WriteAllText((Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'), $manifest, [Text.UTF8Encoding]::new($false))
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } elseif ($cargoVersion) { $cargoVersion } else { throw 'FATAL: Cannot determine release version from GITHUB_REF_NAME or src-tauri/Cargo.toml.' }
+          $manifest = ("# DukkanGames Launcher $($env:GITHUB_REPOSITORY) $tag`n$exeHash  DukkanGamesLauncher-Setup.exe`n$srcHash  dukkangames-launcher-source.zip`n").Replace("`r`n", "`n").Replace("`r", "`n")
+          [IO.File]::WriteAllText((Join-Path (Resolve-Path release-out) 'SHA256SUMS.txt'), $manifest, [Text.UTF8Encoding]::new($false))
           if ($env:RELEASE_SIGNING_PRIVATE_KEY) {
-            node -e "
-              import('node:fs').then(({readFileSync, writeFileSync}) =>
-                import('node:crypto').then(({createPrivateKey, sign}) => {
-                  const key = createPrivateKey(process.env.RELEASE_SIGNING_PRIVATE_KEY);
-                  const sig = sign(null, readFileSync('dist/SHA256SUMS.txt'), key).toString('hex');
-                  writeFileSync('dist/SHA256SUMS.txt.sig', sig + '\n', 'utf8');
-                })
-              );
+            node --input-type=module -e "
+              import { readFileSync, writeFileSync } from 'node:fs';
+              import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
+              const data = Buffer.from(readFileSync('release-out/SHA256SUMS.txt', 'utf8').replace(/\r\n?/g, '\n'), 'utf8');
+              const privKey = createPrivateKey(process.env.RELEASE_SIGNING_PRIVATE_KEY);
+              const sigBuf = sign(null, data, privKey);
+              writeFileSync('release-out/SHA256SUMS.txt.sig', sigBuf.toString('hex') + '\n', 'utf8');
+              const rawPub = readFileSync('src-tauri/keys/dukkan-port-release.pub');
+              const pubKey = rawPub.length === 32
+                ? createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), rawPub]), format: 'der', type: 'spki' })
+                : createPublicKey(rawPub);
+              const ok = verify(null, data, pubKey, Buffer.from(readFileSync('release-out/SHA256SUMS.txt.sig', 'utf8').trim(), 'hex'));
+              if (!ok) {
+                console.error('FATAL: Ed25519 signature verification failed against src-tauri/keys/dukkan-port-release.pub');
+                process.exit(1);
+              }
+              console.log('Ed25519 signature verification PASSED.');
             "
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
       - name: Publish Release artifacts on tag
@@ -113,6 +166,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/DukkanGamesLauncher.exe
-            dist/SHA256SUMS.txt
-            dist/SHA256SUMS.txt.sig
+            release-out/DukkanGamesLauncher-Setup.exe
+            release-out/dukkangames-launcher-source.zip
+            release-out/SHA256SUMS.txt
+            release-out/SHA256SUMS.txt.sig

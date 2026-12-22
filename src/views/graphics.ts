@@ -1,0 +1,1019 @@
+import { invoke } from '@tauri-apps/api/core'
+import {
+  allowedFrameGenChoices,
+  allowedResolutions,
+  clampFrameGen,
+  clampResolution,
+  effectiveFrameGenBackend,
+  frameGenLabel,
+  hardwareSummaryPill,
+  monitorMaxLabel,
+} from '../hardware-caps'
+import { getLang, t } from '../i18n/index'
+import { currentFit, renderCompactFitMeter } from '../vram-fit'
+import type {
+  Config,
+  Hardware,
+  LmbChoiceDto,
+  LmbFeatureTruthDto,
+  LmbPresetDto,
+  LmbRawKeyMetaDto,
+  LmbSettingMetaDto,
+  LmbStateDto,
+  LmbValuePatch,
+  ShellViewContext,
+  Values,
+} from '../types'
+
+const PRESET_ORDER = [
+  'ultra_low_6gb',
+  'low_spec_8gb',
+  'series_s',
+  'series_x',
+  'ps5_pro',
+  'high_end_pc',
+] as const
+
+const ESSENTIAL_AND_HIDDEN_KEYS: Record<string, true> = {
+  'display.resolution': true,
+  'graphics.upscaler': true,
+  'graphics.upscaler_mode': true,
+  'graphics.dlss_mode': true,
+  'graphics.ray_reconstruction': true,
+  'graphics.fg_backend': true,
+  'graphics.frame_generator': true,
+  'graphics.frame_generation': true,
+  'graphics.fg_multiplier': true,
+  'display.window_mode': true,
+  'graphics.frame_rate': true,
+  'display.frame_rate': true,
+  'meta.profile': true,
+}
+
+const FPS_SNAP_CHOICES = ['30', '60', '120', '144', '240', 'unlimited'] as const
+
+const ADV_TABS = [
+  { id: 'graphics', labelKey: 'ovh.advanced.sections.graphics', fallbackEn: 'Quality & Textures', fallbackAr: 'الجودة والقوام' },
+  { id: 'displayHdr', labelKey: 'ovh.advanced.sections.displayHdr', fallbackEn: 'Display & HDR', fallbackAr: 'العرض و HDR' },
+  { id: 'overlayHud', labelKey: 'ovh.advanced.sections.overlayHud', fallbackEn: 'Overlay & HUD', fallbackAr: 'المؤشرات وواجهة العرض' },
+  { id: 'experimental', labelKey: 'ovh.advanced.sections.experimental', fallbackEn: 'Experimental', fallbackAr: 'تجريبي' },
+  { id: 'preLaunch', labelKey: 'ovh.advanced.sections.preLaunch', fallbackEn: 'Startup & Memory', fallbackAr: 'التشغيل والذاكرة' },
+  { id: 'raw', labelKey: 'ovh.advanced.sections.rawEngineTweaks', fallbackEn: 'Raw Engine Tweaks', fallbackAr: 'تعديلات المحرك المباشرة' },
+] as const
+
+type AdvTabId = (typeof ADV_TABS)[number]['id']
+
+const esc = (v: string): string =>
+  v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] ?? c))
+
+const bdi = (v: string): string => `<bdi dir="ltr" class="ltr-isolate">${esc(v)}</bdi>`
+
+const isTruthy = (v: string | undefined): boolean => {
+  if (!v) return false
+  const n = v.trim().toLowerCase()
+  return n === 'on' || n === 'true' || n === '1' || n === 'yes' || n === 'enabled'
+}
+
+const fullKey = (section: string, key: string): string => `${section}.${key}`
+
+function findSetting(settings: LmbSettingMetaDto[], candidates: string[]): LmbSettingMetaDto | undefined {
+  for (const cand of candidates) {
+    if (cand.includes('.')) {
+      const hit = settings.find((s) => fullKey(s.section, s.key) === cand)
+      if (hit) return hit
+    } else {
+      const hit = settings.find((s) => s.key === cand)
+      if (hit) return hit
+    }
+  }
+  return undefined
+}
+
+function adaptLmbValuesForVramFit(state: LmbStateDto, settings: LmbSettingMetaDto[]): Values {
+  const out: Values = {}
+  for (const [k, v] of Object.entries(state.values)) {
+    const dot = k.indexOf('.')
+    const bare = dot >= 0 ? k.slice(dot + 1) : k
+    out[bare] = v
+  }
+  // Ensure common fit keys map cleanly
+  const rrDef = findSetting(settings, ['graphics.ray_reconstruction', 'ray_reconstruction'])
+  if (rrDef) {
+    out.ray_reconstruction = state.values[fullKey(rrDef.section, rrDef.key)] ?? rrDef.defaultValue
+  }
+  const fgDef = findSetting(settings, ['graphics.frame_generation', 'graphics.fg_multiplier', 'frame_generation', 'fg_multiplier'])
+  if (fgDef) {
+    out.frame_generation = state.values[fullKey(fgDef.section, fgDef.key)] ?? fgDef.defaultValue
+  }
+  const fgBackendDef = findSetting(settings, ['graphics.fg_backend', 'graphics.frame_generator', 'fg_backend', 'frame_generator'])
+  if (fgBackendDef) {
+    const rawFg = state.values[fullKey(fgBackendDef.section, fgBackendDef.key)] ?? fgBackendDef.defaultValue
+    out.frame_generator = narrowFrameGenerator(rawFg)
+  }
+  const upscalerDef = findSetting(settings, ['graphics.upscaler', 'upscaler'])
+  if (upscalerDef) {
+    out.upscaler = state.values[fullKey(upscalerDef.section, upscalerDef.key)] ?? upscalerDef.defaultValue
+  }
+  const modeDef = findSetting(settings, ['graphics.upscaler_mode', 'graphics.dlss_mode', 'upscaler_mode', 'dlss_mode'])
+  if (modeDef) {
+    out.upscaler_mode = state.values[fullKey(modeDef.section, modeDef.key)] ?? modeDef.defaultValue
+  }
+  return out
+}
+
+const FRAME_GENERATORS = ['auto', 'dlss', 'dlss_streamline', 'dlss_ngx', 'fsr', 'mvfg', 'ditto', 'xess', 'skodar', 'off'] as const
+
+function narrowFrameGenerator(value: string | undefined): Config['launch']['frameGenerator'] {
+  if (value === 'dlss_streamline' || value === 'dlss_ngx') return 'dlss'
+  if (value === 'dlss' || value === 'fsr' || value === 'mvfg' || value === 'ditto' || value === 'xess' || value === 'skodar') {
+    return value
+  }
+  return 'auto'
+}
+
+function adaptConfigForVramFit(base: Config, state: LmbStateDto, hw: Hardware | undefined): Config {
+  const resVal = state.values['display.resolution']
+  const consoleVal = state.effectiveConsole === 'series-s' ? 'series-s' : 'series-x'
+  const rawRes = (resVal ?? '').trim()
+  const resolvedRes =
+    rawRes && rawRes.toLowerCase() !== 'match_monitor'
+      ? rawRes
+      : hw?.monitorMaxWidth && hw?.monitorMaxHeight
+        ? `${hw.monitorMaxWidth}x${hw.monitorMaxHeight}`
+        : base.launch.resolution
+  const resolved = effectiveFrameGenBackend(hw, state.values['graphics.fg_backend'] || base.launch.frameGenerator, state.pipeline.fgBackend)
+  const fgBackend = narrowFrameGenerator(resolved)
+  return {
+    ...base,
+    launch: {
+      ...base.launch,
+      console: consoleVal,
+      resolution: resolvedRes,
+      frameGenerator: fgBackend,
+    },
+  }
+}
+
+function pillClass(status: string): string {
+  if (status === 'active') return 'is-ok'
+  if (status === 'adjusted' || status === 'blocked' || status === 'overridden') return 'is-warn'
+  return 'is-muted'
+}
+
+function formatTruthPill(label: string, truth: LmbFeatureTruthDto): string {
+  const eff = truth.effective || 'off'
+  const showDetail = Boolean(truth.detail && !eff.toLowerCase().includes(truth.detail.toLowerCase()))
+  const detail = showDetail ? ` — ${truth.detail}` : ''
+  const cls = pillClass(truth.status)
+  return `<span class="gfx-pipeline-pill ${cls}" title="${esc(detail || truth.status)}">${esc(label)}: ${bdi(eff)}${showDetail ? ` · ${bdi(truth.detail!)}` : ''}</span>`
+}
+
+function tierName(presetId: string, preset?: LmbPresetDto): string {
+  const localized = t(`ovh.tiers.${presetId}.name`)
+  if (localized && !localized.startsWith('ovh.tiers.')) return localized
+  if (presetId === 'ultra_low_6gb') {
+    return getLang() === 'ar' ? 'منخفض جداً (6 جيجابايت)' : 'Ultra Low (6 GB)'
+  }
+  return preset?.label ?? presetId
+}
+
+function tierDesc(presetId: string, preset?: LmbPresetDto): string {
+  const localized = t(`ovh.tiers.${presetId}.desc`)
+  if (localized && !localized.startsWith('ovh.tiers.')) return localized
+  if (presetId === 'ultra_low_6gb') {
+    return getLang() === 'ar'
+      ? 'مُحسّن لبطاقات 6 GB VRAM'
+      : 'Tuned for 6 GB VRAM GPUs'
+  }
+  return preset?.description ?? ''
+}
+
+function tabLabel(tabId: AdvTabId, isAr: boolean): string {
+  const meta = ADV_TABS.find((x) => x.id === tabId)
+  if (!meta) return tabId
+  const localized = t(meta.labelKey)
+  if (localized && !localized.startsWith('ovh.')) return localized
+  return isAr ? meta.fallbackAr : meta.fallbackEn
+}
+
+function settingSearchText(def: LmbSettingMetaDto): string {
+  return `${def.label} ${def.section}.${def.key} ${def.section} ${def.key} ${def.tab}`.toLowerCase()
+}
+
+function rawSearchText(raw: LmbRawKeyMetaDto): string {
+  return `${raw.label} raw_block.${raw.key} raw_block ${raw.key} raw engine tweaks`.toLowerCase()
+}
+
+export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext): () => void {
+  let disposed = false
+  let hw: Hardware | undefined
+  let hwPending = true
+  let lmbState: LmbStateDto | null = null
+  let activeTab: AdvTabId = 'graphics'
+  let searchQuery = ''
+  let busy = false
+  let toastText = ''
+  let toastTone: 'ok' | 'warn' | 'danger' | '' = ''
+  let toastTimer: number | undefined
+  let advancedBuiltForKeyCount = -1
+
+  // Build skeleton ONCE on mount (zero full-container innerHTML rewrites on edits).
+  container.innerHTML = `
+    <div class="vc-stack gfx-root">
+      <div class="vc-card">
+        <div class="vc-card-head">
+          <div>
+            <h2 class="vc-card-title" data-el="page-title"></h2>
+            <p class="vc-card-sub" data-el="hw-summary"></p>
+          </div>
+          <div class="vc-row">
+            <span class="badge-custom" data-el="custom-badge" hidden></span>
+            <button type="button" class="gfx-reset-btn" data-el="header-reset-btn"></button>
+          </div>
+        </div>
+        <div data-el="lock-banner" class="vc-banner is-danger" hidden role="alert"></div>
+        <div data-el="vram-meter"></div>
+      </div>
+      <div class="vc-toast-host" aria-live="polite"><div data-el="toast" class="vc-toast" hidden role="status"></div></div>
+
+      <section class="vc-card">
+        <div class="vc-card-head">
+          <h3 class="vc-card-title" data-el="presets-title"></h3>
+        </div>
+        <div class="gfx-preset-grid" data-el="preset-grid"></div>
+      </section>
+
+      <section class="vc-card">
+        <div class="vc-card-head">
+          <h3 class="vc-card-title" data-el="essentials-title"></h3>
+          <span class="vc-badge vc-badge-muted" data-el="monitor-cap-pill"></span>
+        </div>
+        <div class="gfx-essentials-strip" data-el="essentials-strip">
+          <div class="gfx-field" data-ess="resolution"></div>
+          <div class="gfx-field" data-ess="upscaler"></div>
+          <div class="gfx-field" data-ess="upscaler_mode"></div>
+          <div class="gfx-field" data-ess="ray_reconstruction"></div>
+          <div class="gfx-field" data-ess="fg_backend"></div>
+          <div class="gfx-field" data-ess="frame_generation"></div>
+          <div class="gfx-field" data-ess="window_mode"></div>
+          <div class="gfx-field" data-ess="frame_rate"></div>
+          <div class="gfx-pipeline-pills" data-el="pipeline-pills"></div>
+        </div>
+      </section>
+
+      <details class="gfx-advanced-panel" data-el="advanced-panel">
+        <summary class="gfx-advanced-summary">
+          <span class="gfx-acc-title" data-el="advanced-summary-title"></span>
+          <span class="vc-badge vc-badge-muted" data-el="advanced-summary-count"></span>
+        </summary>
+        <div class="gfx-advanced-body">
+          <div class="gfx-toolbar">
+            <input type="search" class="gfx-search-input" data-el="search-input" autocomplete="off" spellcheck="false" />
+            <button type="button" class="gfx-reset-btn" data-el="reset-preset-btn"></button>
+          </div>
+          <div class="gfx-tab-bar" role="tablist" data-el="tab-bar"></div>
+          <div class="vc-banner is-warn" data-el="raw-warning" hidden></div>
+          <div class="gfx-row-list" data-el="row-list"></div>
+        </div>
+      </details>
+    </div>
+  `
+
+  const q = <T extends HTMLElement>(el: string): T => container.querySelector<T>(`[data-el="${el}"]`)!
+  const els = {
+    pageTitle: q<HTMLElement>('page-title'),
+    hwSummary: q<HTMLElement>('hw-summary'),
+    customBadge: q<HTMLElement>('custom-badge'),
+    headerResetBtn: q<HTMLButtonElement>('header-reset-btn'),
+    lockBanner: q<HTMLElement>('lock-banner'),
+    vramMeter: q<HTMLElement>('vram-meter'),
+    toast: q<HTMLElement>('toast'),
+    presetsTitle: q<HTMLElement>('presets-title'),
+    presetGrid: q<HTMLElement>('preset-grid'),
+    essentialsTitle: q<HTMLElement>('essentials-title'),
+    monitorCapPill: q<HTMLElement>('monitor-cap-pill'),
+    essentialsStrip: q<HTMLElement>('essentials-strip'),
+    pipelinePills: q<HTMLElement>('pipeline-pills'),
+    advancedPanel: q<HTMLDetailsElement>('advanced-panel'),
+    advancedSummaryTitle: q<HTMLElement>('advanced-summary-title'),
+    advancedSummaryCount: q<HTMLElement>('advanced-summary-count'),
+    searchInput: q<HTMLInputElement>('search-input'),
+    resetPresetBtn: q<HTMLButtonElement>('reset-preset-btn'),
+    tabBar: q<HTMLElement>('tab-bar'),
+    rawWarning: q<HTMLElement>('raw-warning'),
+    rowList: q<HTMLElement>('row-list'),
+  }
+
+  const essSlots = {
+    resolution: container.querySelector<HTMLElement>('[data-ess="resolution"]')!,
+    upscaler: container.querySelector<HTMLElement>('[data-ess="upscaler"]')!,
+    upscaler_mode: container.querySelector<HTMLElement>('[data-ess="upscaler_mode"]')!,
+    ray_reconstruction: container.querySelector<HTMLElement>('[data-ess="ray_reconstruction"]')!,
+    fg_backend: container.querySelector<HTMLElement>('[data-ess="fg_backend"]')!,
+    frame_generation: container.querySelector<HTMLElement>('[data-ess="frame_generation"]')!,
+    window_mode: container.querySelector<HTMLElement>('[data-ess="window_mode"]')!,
+    frame_rate: container.querySelector<HTMLElement>('[data-ess="frame_rate"]')!,
+  }
+
+  const showToast = (msg: string, tone: 'ok' | 'warn' | 'danger' = 'ok') => {
+    toastText = msg
+    toastTone = tone
+    patchToast()
+    if (toastTimer) window.clearTimeout(toastTimer)
+    toastTimer = window.setTimeout(() => {
+      if (disposed) return
+      toastText = ''
+      toastTone = ''
+      patchToast()
+    }, 3600)
+  }
+
+  const patchToast = () => {
+    if (!toastText) {
+      els.toast.hidden = true
+      els.toast.textContent = ''
+      els.toast.className = 'vc-toast'
+      return
+    }
+    els.toast.hidden = false
+    els.toast.textContent = toastText
+    els.toast.className = `vc-toast${toastTone === 'ok' ? ' is-ok' : toastTone === 'warn' ? ' is-warn' : toastTone === 'danger' ? ' is-danger' : ''}`
+  }
+
+  const setBusy = (next: boolean) => {
+    busy = next
+    if (lmbState) {
+      patchLockAndButtons(lmbState)
+    }
+  }
+
+  const applyPatches = async (patches: LmbValuePatch[]) => {
+    if (!lmbState || patches.length === 0) return
+    setBusy(true)
+    try {
+      const updated = await invoke<LmbStateDto>('lmb_set_values', { patches })
+      if (disposed) return
+      lmbState = updated
+      patchState(updated)
+    } catch (err) {
+      if (!disposed) {
+        showToast(String(err), 'danger')
+      }
+    } finally {
+      if (!disposed) setBusy(false)
+    }
+  }
+
+  const applyPreset = async (presetId: string) => {
+    if (!lmbState) return
+    const isAr = getLang() === 'ar'
+    setBusy(true)
+    try {
+      const updated = await invoke<LmbStateDto>('lmb_apply_preset', { presetId })
+      if (disposed) return
+      lmbState = updated
+      patchState(updated)
+      const label = tierName(presetId, updated.presets.find((p) => p.id === presetId))
+      showToast(isAr ? `تم تطبيق الإعداد: ${label}` : `Applied preset: ${label}`, 'ok')
+    } catch (err) {
+      if (!disposed) showToast(String(err), 'danger')
+    } finally {
+      if (!disposed) setBusy(false)
+    }
+  }
+
+  const resetToRecommendedOrPreset = async () => {
+    if (!lmbState) return
+    const isAr = getLang() === 'ar'
+    setBusy(true)
+    try {
+      const updated =
+        lmbState.activePreset.toLowerCase() === 'custom'
+          ? await invoke<LmbStateDto>('lmb_reset_to_recommended')
+          : await invoke<LmbStateDto>('lmb_apply_preset', { presetId: lmbState.activePreset })
+      if (disposed) return
+      lmbState = updated
+      patchState(updated)
+      showToast(isAr ? 'تمت إعادة ضبط الإعدادات بنجاح' : 'Settings reset to preset', 'ok')
+    } catch (err) {
+      if (!disposed) showToast(String(err), 'danger')
+    } finally {
+      if (!disposed) setBusy(false)
+    }
+  }
+
+  // Build static preset cards once state arrives
+  let presetCardsBuilt = false
+  const ensurePresetCards = (state: LmbStateDto) => {
+    if (presetCardsBuilt) return
+    presetCardsBuilt = true
+    const byId = new Map(state.presets.map((p) => [p.id, p]))
+    const orderedIds = [
+      ...PRESET_ORDER.filter((id) => byId.has(id)),
+      ...state.presets.map((p) => p.id).filter((id) => !PRESET_ORDER.includes(id as (typeof PRESET_ORDER)[number])),
+    ]
+    els.presetGrid.innerHTML = orderedIds
+      .map((id) => {
+        const preset = byId.get(id)
+        return `<button type="button" class="gfx-preset-card" data-preset-id="${esc(id)}">
+          <div class="vc-row-between" style="width:100%;gap:6px">
+            <strong data-preset-name="${esc(id)}"></strong>
+            <span class="badge-recommended" data-preset-rec="${esc(id)}" hidden></span>
+          </div>
+          <span class="gfx-row-desc" data-preset-desc="${esc(id)}"></span>
+          <span class="vc-badge vc-badge-muted" data-preset-console="${esc(id)}">${preset?.console ? bdi(preset.console.toLowerCase() === 'series-s' ? 'Xbox Series S' : preset.console.toLowerCase() === 'series-x' ? 'Xbox Series X' : preset.console) : ''}</span>
+        </button>`
+      })
+      .join('')
+
+    els.presetGrid.querySelectorAll<HTMLButtonElement>('[data-preset-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.presetId
+        if (!id || busy || lmbState?.lock.locked) return
+        void applyPreset(id)
+      })
+    })
+  }
+
+  const buildTabsOnce = () => {
+    if (els.tabBar.children.length > 0) return
+    els.tabBar.innerHTML = ADV_TABS.map(
+      (tab) => `<button type="button" role="tab" class="gfx-tab-btn" data-adv-tab="${tab.id}" aria-selected="false"></button>`,
+    ).join('')
+    els.tabBar.querySelectorAll<HTMLButtonElement>('[data-adv-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.advTab as AdvTabId | undefined
+        if (!next || next === activeTab) return
+        activeTab = next
+        patchTabs()
+        patchFilterAndTabVisibility()
+      })
+    })
+  }
+
+  const patchTabs = () => {
+    const isAr = getLang() === 'ar'
+    els.tabBar.querySelectorAll<HTMLButtonElement>('[data-adv-tab]').forEach((btn) => {
+      const id = btn.dataset.advTab as AdvTabId
+      const isAct = id === activeTab
+      btn.classList.toggle('is-active', isAct)
+      btn.setAttribute('aria-selected', String(isAct))
+      btn.textContent = tabLabel(id, isAr)
+    })
+  }
+
+  const renderControlInput = (
+    section: string,
+    key: string,
+    kind: string,
+    choices: LmbChoiceDto[],
+    min: number | null,
+    max: number | null,
+    step: number | null,
+    unit: string | null,
+    floatValues: number[] | null,
+    isRestartLocked: boolean,
+  ): string => {
+    const fk = fullKey(section, key)
+    const disAttr = isRestartLocked ? ' disabled' : ''
+    if (kind === 'bool') {
+      return `<label class="vc-toggle">
+        <input type="checkbox" data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(section)}" data-ctl-name="${esc(key)}" data-ctl-kind="bool"${disAttr} />
+        <span data-ctl-state="${esc(fk)}"></span>
+      </label>`
+    }
+    if (kind === 'enum' || (choices && choices.length > 0)) {
+      const opts = choices
+        .map((c) => `<option value="${esc(c.value)}">${esc(c.label)}</option>`)
+        .join('')
+      return `<select data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(section)}" data-ctl-name="${esc(key)}" data-ctl-kind="enum"${disAttr}>${opts}</select>`
+    }
+    if (kind === 'floatStep' && floatValues && floatValues.length > 0) {
+      const opts = floatValues
+        .map((n) => `<option value="${esc(String(n))}">${esc(String(n))}</option>`)
+        .join('')
+      return `<select data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(section)}" data-ctl-name="${esc(key)}" data-ctl-kind="floatStep"${disAttr}>${opts}</select>`
+    }
+    if (kind === 'intRange') {
+      const minA = min !== null ? ` min="${min}"` : ''
+      const maxA = max !== null ? ` max="${max}"` : ''
+      const stepA = step !== null ? ` step="${step}"` : ''
+      const unitHtml = unit ? `<span class="gfx-row-desc">${bdi(unit)}</span>` : ''
+      return `<div class="vc-row" style="flex-wrap:nowrap">
+        <input type="range" data-ctl-range="${esc(fk)}" data-ctl-sec="${esc(section)}" data-ctl-name="${esc(key)}"${minA}${maxA}${stepA}${disAttr} />
+        <input type="number" data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(section)}" data-ctl-name="${esc(key)}" data-ctl-kind="intRange"${minA}${maxA}${stepA}${disAttr} style="width:76px" />
+        ${unitHtml}
+      </div>`
+    }
+    if (kind === 'u32' || kind === 'i32' || kind === 'f32') {
+      const stepA = kind === 'f32' ? ' step="0.01"' : ' step="1"'
+      return `<input type="number" data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(section)}" data-ctl-name="${esc(key)}" data-ctl-kind="${esc(kind)}"${stepA}${disAttr} />`
+    }
+    if (kind === 'resolution') {
+      const resChoices = allowedResolutions(hw, 'advanced')
+      const opts = resChoices
+        .map((r) => `<option value="${esc(r)}">${esc(r)}</option>`)
+        .join('')
+      return `<select data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(section)}" data-ctl-name="${esc(key)}" data-ctl-kind="resolution"${disAttr}>${opts}</select>`
+    }
+    return `<input type="text" data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(section)}" data-ctl-name="${esc(key)}" data-ctl-kind="text"${disAttr} />`
+  }
+
+  const bindRowControlListeners = (root: HTMLElement) => {
+    root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-ctl-key]').forEach((input) => {
+      const sec = input.dataset.ctlSec ?? ''
+      const name = input.dataset.ctlName ?? ''
+      const kind = input.dataset.ctlKind ?? 'text'
+      if (kind === 'bool' && input instanceof HTMLInputElement) {
+        input.addEventListener('change', () => {
+          void applyPatches([{ section: sec, key: name, value: input.checked ? 'on' : 'off' }])
+        })
+      } else {
+        input.addEventListener('change', () => {
+          const val = input.value.trim()
+          void applyPatches([{ section: sec, key: name, value: val === '' ? null : val }])
+        })
+      }
+    })
+    root.querySelectorAll<HTMLInputElement>('[data-ctl-range]').forEach((range) => {
+      const fk = range.dataset.ctlRange ?? ''
+      const sec = range.dataset.ctlSec ?? ''
+      const name = range.dataset.ctlName ?? ''
+      const num = root.querySelector<HTMLInputElement>(`input[data-ctl-key="${CSS.escape(fk)}"]`)
+      range.addEventListener('input', () => {
+        if (num) num.value = range.value
+      })
+      range.addEventListener('change', () => {
+        void applyPatches([{ section: sec, key: name, value: range.value }])
+      })
+    })
+    root.querySelectorAll<HTMLButtonElement>('[data-row-reset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sec = btn.dataset.resetSec ?? ''
+        const name = btn.dataset.resetName ?? ''
+        void applyPatches([{ section: sec, key: name, value: null }])
+      })
+    })
+  }
+
+  const buildAdvancedRowsOnce = (state: LmbStateDto) => {
+    const countKey = state.settings.length * 1000 + state.rawKeys.length
+    if (advancedBuiltForKeyCount === countKey) return
+    advancedBuiltForKeyCount = countKey
+
+    const isAr = getLang() === 'ar'
+    const resetTitle = isAr ? 'إعادة ضبط' : 'Reset'
+    const settingRows = state.settings
+      .filter((def) => {
+        const fk = fullKey(def.section, def.key)
+        if (def.section === 'controls') return false
+        if (fk === 'graphics.rr_rt_blend' && def.choices.length <= 1) return false
+        return true
+      })
+      .map((def) => {
+        const fk = fullKey(def.section, def.key)
+        const isShownAbove = fk in ESSENTIAL_AND_HIDDEN_KEYS
+        const whenBadge = def.when === 'restart'
+          ? `<span class="vc-badge vc-badge-warn" style="font-size:10px;padding:1px 6px;">${esc(isAr ? 'يتطلب إعادة تشغيل' : 'Restart needed')}</span>`
+          : `<span class="vc-badge vc-badge-muted" style="font-size:10px;padding:1px 6px;">${esc(isAr ? 'فوري' : 'Instant')}</span>`
+        const rowTip = [
+          fk,
+          isShownAbove ? (isAr ? 'ظاهر بالأعلى أيضاً' : 'Also shown in Essentials above') : '',
+        ].filter(Boolean).join(' · ')
+        const choices = fk === 'ui.perf_overlay'
+          ? [
+              { value: 'off', label: isAr ? 'إيقاف' : 'Off' },
+              { value: 'mini', label: isAr ? 'مصغّر' : 'Mini' },
+              { value: 'medium', label: isAr ? 'كامل' : 'Full' },
+            ]
+          : def.choices
+        const effectiveTab = fk === 'display.gamma'
+          ? 'displayHdr'
+          : (def.key === 'vram_limit' || def.key === 'card_budget' || def.key === 'stream_budget')
+            ? 'graphics'
+            : def.tab
+        const ctl = renderControlInput(
+          def.section,
+          def.key,
+          def.kind,
+          choices,
+          def.min,
+          def.max,
+          def.step,
+          def.unit,
+          def.floatValues,
+          false,
+        )
+        return `<div class="gfx-row" data-row-key="${esc(fk)}" data-row-tab="${esc(effectiveTab)}" data-row-hidden-default="${isShownAbove ? '1' : '0'}" data-row-when="${esc(def.when)}" data-row-default="${esc(def.defaultValue)}" data-search="${esc(settingSearchText(def))}" title="${esc(rowTip)}">
+          <div class="gfx-row-meta">
+            <span class="gfx-row-label">${esc(def.label)}</span>
+            <span class="gfx-row-desc">${whenBadge}</span>
+          </div>
+          <div>${ctl}</div>
+          <button type="button" class="gfx-reset-btn" data-row-reset="1" data-reset-sec="${esc(def.section)}" data-reset-name="${esc(def.key)}" title="${esc(resetTitle)}">↺</button>
+        </div>`
+      })
+
+    const rawRows = state.rawKeys.map((raw) => {
+      const fk = fullKey('raw_block', raw.key)
+      const whenBadge = raw.when === 'restart'
+        ? `<span class="vc-badge vc-badge-warn" style="font-size:10px;padding:1px 6px;">${esc(isAr ? 'يتطلب إعادة تشغيل' : 'Restart needed')}</span>`
+        : `<span class="vc-badge vc-badge-muted" style="font-size:10px;padding:1px 6px;">${esc(isAr ? 'فوري' : 'Instant')}</span>`
+      const rawTip = `+${raw.offset} · ${raw.key}`
+      const ctl = renderControlInput(
+        'raw_block',
+        raw.key,
+        raw.kind,
+        raw.choices,
+        null,
+        null,
+        null,
+        null,
+        null,
+        false,
+      )
+      return `<div class="gfx-row" data-row-key="${esc(fk)}" data-row-tab="raw" data-row-when="${esc(raw.when)}" data-row-default="" data-search="${esc(rawSearchText(raw))}" title="${esc(rawTip)}">
+        <div class="gfx-row-meta">
+          <span class="gfx-row-label">${esc(raw.label)}</span>
+          <span class="gfx-row-desc">${whenBadge}</span>
+        </div>
+        <div>${ctl}</div>
+        <button type="button" class="gfx-reset-btn" data-row-reset="1" data-reset-sec="raw_block" data-reset-name="${esc(raw.key)}" title="${esc(resetTitle)}">↺</button>
+      </div>`
+    })
+
+    els.rowList.innerHTML = [...settingRows, ...rawRows].join('')
+    bindRowControlListeners(els.rowList)
+    els.advancedSummaryCount.textContent = `${state.settings.length + state.rawKeys.length}`
+  }
+
+  let essentialsBuilt = false
+  const buildEssentialsOnce = (state: LmbStateDto) => {
+    if (essentialsBuilt) return
+    essentialsBuilt = true
+    const isAr = getLang() === 'ar'
+    const settings = state.settings
+
+    const resDef = findSetting(settings, ['display.resolution', 'resolution'])
+    const upDef = findSetting(settings, ['graphics.upscaler', 'upscaler'])
+    const upModeDef = findSetting(settings, ['graphics.upscaler_mode', 'graphics.dlss_mode', 'upscaler_mode', 'dlss_mode'])
+    const rrDef = findSetting(settings, ['graphics.ray_reconstruction', 'ray_reconstruction'])
+    const fgBackDef = findSetting(settings, ['graphics.fg_backend', 'graphics.frame_generator', 'fg_backend', 'frame_generator'])
+    const fgMultDef = findSetting(settings, ['graphics.frame_generation', 'graphics.fg_multiplier', 'frame_generation', 'fg_multiplier'])
+    const winDef = findSetting(settings, ['display.window_mode', 'window_mode'])
+    const fpsDef = findSetting(settings, ['graphics.frame_rate', 'display.frame_rate', 'frame_rate'])
+
+    const mountEssSlot = (
+      slot: HTMLElement,
+      label: string,
+      def: LmbSettingMetaDto | undefined,
+      overrideHtml?: string,
+    ) => {
+      if (!def) {
+        slot.hidden = true
+        return
+      }
+      slot.hidden = false
+      slot.dataset.essKey = fullKey(def.section, def.key)
+      slot.dataset.essWhen = def.when
+      slot.innerHTML = `<label class="gfx-field-label">${esc(label)}</label>${
+        overrideHtml ??
+        renderControlInput(
+          def.section,
+          def.key,
+          def.kind,
+          def.choices,
+          def.min,
+          def.max,
+          def.step,
+          def.unit,
+          def.floatValues,
+          false,
+        )
+      }`
+    }
+
+    if (resDef) {
+      const allowedRes = allowedResolutions(hw, 'advanced')
+      const resOpts = allowedRes.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')
+      const fk = fullKey(resDef.section, resDef.key)
+      mountEssSlot(
+        essSlots.resolution,
+        t('ovh.essentials.resolution'),
+        resDef,
+        `<select data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(resDef.section)}" data-ctl-name="${esc(resDef.key)}" data-ctl-kind="resolution">${resOpts}</select>`,
+      )
+    } else {
+      essSlots.resolution.hidden = true
+    }
+
+    mountEssSlot(essSlots.upscaler, t('ovh.essentials.upscalerAndMode'), upDef)
+    mountEssSlot(essSlots.upscaler_mode, isAr ? 'وضع مُحسّن الدقة' : 'Upscaler Mode', upModeDef)
+    mountEssSlot(essSlots.ray_reconstruction, t('ovh.essentials.rayReconstruction'), rrDef)
+    mountEssSlot(essSlots.fg_backend, isAr ? 'محرك توليد الإطارات' : 'FG Backend', fgBackDef)
+
+    if (fgMultDef) {
+      const fgBackVal = fgBackDef ? state.values[fullKey(fgBackDef.section, fgBackDef.key)] : undefined
+      const useMfg = state.values['graphics.mfg_unlocker'] === 'auto'
+      const allowedFg = allowedFrameGenChoices(hw, fgBackVal, useMfg)
+      const opts = allowedFg
+        .map((val) => `<option value="${esc(val)}">${esc(frameGenLabel(val, hw, fgBackVal, isAr, state.pipeline.fgBackend))}</option>`)
+        .join('')
+      const fk = fullKey(fgMultDef.section, fgMultDef.key)
+      mountEssSlot(
+        essSlots.frame_generation,
+        t('ovh.essentials.frameGeneration'),
+        fgMultDef,
+        `<select data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(fgMultDef.section)}" data-ctl-name="${esc(fgMultDef.key)}" data-ctl-kind="enum">${opts}</select>`,
+      )
+    } else {
+      essSlots.frame_generation.hidden = true
+    }
+
+    mountEssSlot(essSlots.window_mode, t('ovh.essentials.windowMode'), winDef)
+    if (fpsDef) {
+      essSlots.frame_rate.style.gridColumn = 'span 2'
+      const fpsChipsHtml = `<div class="vc-row" style="gap:4px;margin-top:4px;flex-wrap:wrap" data-fps-chips="1">${FPS_SNAP_CHOICES.map((c) => `<button type="button" class="gfx-reset-btn" data-fps-chip="${esc(c)}" data-fps-sec="${esc(fpsDef.section)}" data-fps-name="${esc(fpsDef.key)}">${esc(c === 'unlimited' ? (isAr ? 'بلا حد' : 'Unlimited') : c)}</button>`).join('')}</div>`
+      mountEssSlot(
+        essSlots.frame_rate,
+        t('ovh.essentials.fpsCap'),
+        fpsDef,
+        renderControlInput(
+          fpsDef.section,
+          fpsDef.key,
+          fpsDef.kind,
+          fpsDef.choices,
+          fpsDef.min,
+          fpsDef.max,
+          fpsDef.step,
+          fpsDef.unit,
+          fpsDef.floatValues,
+          false,
+        ) + fpsChipsHtml,
+      )
+      essSlots.frame_rate.querySelectorAll<HTMLButtonElement>('[data-fps-chip]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const val = btn.dataset.fpsChip ?? ''
+          const sec = btn.dataset.fpsSec ?? ''
+          const name = btn.dataset.fpsName ?? ''
+          void applyPatches([{ section: sec, key: name, value: val === 'unlimited' ? '0' : val }])
+        })
+      })
+    } else {
+      essSlots.frame_rate.hidden = true
+    }
+
+    bindRowControlListeners(els.essentialsStrip)
+  }
+
+  const patchFilterAndTabVisibility = () => {
+    const isAr = getLang() === 'ar'
+    const query = searchQuery.trim().toLowerCase()
+    els.rawWarning.hidden = query.length > 0 || activeTab !== 'raw'
+    if (!els.rawWarning.hidden) {
+      els.rawWarning.textContent = isAr
+        ? 'تحذير: تعديلات المحرك المباشرة متقدمة وقد تسبب عدم استقرار أو أخطاء بصرية.'
+        : 'Warning: Raw engine tweaks are advanced and may cause instability or visual artifacts.'
+    }
+    let visibleCount = 0
+    els.rowList.querySelectorAll<HTMLElement>('.gfx-row').forEach((row) => {
+      const tab = row.dataset.rowTab ?? ''
+      const hay = row.dataset.search ?? ''
+      const hiddenDefault = row.dataset.rowHiddenDefault === '1'
+      const matchesTab = query.length > 0 || (tab === activeTab && !hiddenDefault)
+      const matchesSearch = query.length === 0 || hay.includes(query)
+      const show = matchesTab && matchesSearch
+      row.hidden = !show
+      if (show) visibleCount += 1
+    })
+    els.advancedSummaryCount.textContent = `${visibleCount}`
+  }
+
+  const patchLockAndButtons = (state: LmbStateDto) => {
+    const locked = state.lock.locked
+    if (locked) {
+      const hint = state.lock.reason || (state.lock.pid ? `PID ${state.lock.pid}` : '')
+      els.lockBanner.hidden = false
+      els.lockBanner.innerHTML = `${esc(t('ovh.advanced.lockWarning'))}${hint ? ` · ${bdi(hint)}` : ''}`
+    } else {
+      els.lockBanner.hidden = true
+      els.lockBanner.textContent = ''
+    }
+
+    els.presetGrid.querySelectorAll<HTMLButtonElement>('[data-preset-id]').forEach((btn) => {
+      btn.disabled = busy || locked
+    })
+    els.headerResetBtn.disabled = busy || locked
+    els.resetPresetBtn.disabled = busy || locked
+
+    container.querySelectorAll<HTMLElement>('.gfx-row, [data-ess]').forEach((row) => {
+      const disableRow = busy || locked
+      row.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('input, select, button').forEach((el) => {
+        el.disabled = disableRow
+      })
+    })
+  }
+
+  const patchStaticLabels = () => {
+    const isAr = getLang() === 'ar'
+    els.pageTitle.textContent = t('ovh.nav.graphics')
+    els.presetsTitle.textContent = isAr ? 'الإعدادات المسبقة' : 'Presets'
+    els.essentialsTitle.textContent = t('ovh.essentials.title')
+    els.advancedSummaryTitle.textContent = isAr ? 'الإعدادات المتقدمة' : 'Advanced Settings'
+    els.searchInput.placeholder = t('ovh.advanced.searchPlaceholder')
+    els.headerResetBtn.textContent = isAr ? 'إعادة ضبط الإعدادات الموصى بها' : 'Reset to Recommended'
+    els.resetPresetBtn.textContent = isAr ? 'إعادة ضبط القسم' : 'Reset Active Preset'
+    els.customBadge.textContent = t('ovh.badges.custom')
+    els.monitorCapPill.innerHTML = `${esc(t('ovh.essentials.resolutionCapped'))}: ${bdi(monitorMaxLabel(hw))}`
+    patchTabs()
+  }
+
+  const patchState = (state: LmbStateDto) => {
+    const isAr = getLang() === 'ar'
+    ensurePresetCards(state)
+    buildTabsOnce()
+    buildEssentialsOnce(state)
+    buildAdvancedRowsOnce(state)
+    patchStaticLabels()
+
+    // Hardware summary pill
+    const fgBack = state.values['graphics.fg_backend'] ?? state.pipeline.fgBackend
+    const useMfg = state.values['graphics.mfg_unlocker'] === 'auto'
+    els.hwSummary.textContent = hardwareSummaryPill(hw, fgBack, useMfg, state.pipeline.fgBackend)
+
+    // Custom badge
+    const activePresetNorm = (state.activePreset ?? '').toLowerCase()
+    els.customBadge.hidden = activePresetNorm !== 'custom'
+
+    // Preset cards
+    els.presetGrid.querySelectorAll<HTMLButtonElement>('[data-preset-id]').forEach((btn) => {
+      const id = btn.dataset.presetId ?? ''
+      const preset = state.presets.find((p) => p.id === id)
+      btn.classList.toggle('is-active', activePresetNorm === id.toLowerCase())
+      const nameEl = btn.querySelector<HTMLElement>(`[data-preset-name="${CSS.escape(id)}"]`)
+      const descEl = btn.querySelector<HTMLElement>(`[data-preset-desc="${CSS.escape(id)}"]`)
+      const recEl = btn.querySelector<HTMLElement>(`[data-preset-rec="${CSS.escape(id)}"]`)
+      if (nameEl) nameEl.innerHTML = esc(tierName(id, preset)).replace(/6 GB/g, bdi('6 GB'))
+      if (descEl) descEl.innerHTML = esc(tierDesc(id, preset)).replace(/6 GB/g, bdi('6 GB'))
+      if (recEl) {
+        const isRec = id === state.recommendedPreset
+        recEl.hidden = !isRec
+        if (isRec) recEl.textContent = `★ ${t('ovh.badges.recommended')}`
+      }
+    })
+
+    // VRAM Fit Meter (adapted from LmbStateDto)
+    const fitConfig = adaptConfigForVramFit(ctx.config, state, hw)
+    const fitValues = adaptLmbValuesForVramFit(state, state.settings)
+    const fit = currentFit(hw, hwPending, true, fitConfig, fitValues)
+    const budgetLabel = isAr ? 'الميزانية المتاحة المقاسة (DXGI)' : 'Measured DXGI Available Budget'
+    const estLabel = isAr ? 'تقدير استهلاك اللعبة (تقديري)' : 'Estimated Game Footprint (Estimate)'
+    els.vramMeter.innerHTML = fit.budget_gb > 0
+      ? `<div class="vc-row-between" style="font-size:12px;opacity:0.85;margin-bottom:4px"><span>${esc(estLabel)}: ${bdi(`${fit.estimated_gb.toFixed(2)} GB`)}</span><span>${esc(budgetLabel)}: ${bdi(`${fit.budget_gb.toFixed(2)} GB`)}</span></div>${renderCompactFitMeter(fit)}`
+      : ''
+
+    // Pipeline effective pills
+    const p = state.pipeline
+    const pillsHtml = [
+      formatTruthPill(isAr ? 'مُحسّن الدقة' : 'Upscaler', p.upscaler),
+      formatTruthPill(isAr ? 'توليد الإطارات' : 'Frame Gen', p.frameGen),
+      formatTruthPill(isAr ? 'إعادة بناء الأشعة' : 'Ray Recon', p.rayReconstruction),
+      p.latency.status !== 'off' ? formatTruthPill(isAr ? 'التأخير' : 'Latency', p.latency) : '',
+      p.hdr.status !== 'off' ? formatTruthPill('HDR', p.hdr) : '',
+    ].filter(Boolean).join('')
+    els.pipelinePills.innerHTML = pillsHtml
+
+    // Patch Essentials hardware-clamped options if needed
+    const resDef = findSetting(state.settings, ['display.resolution', 'resolution'])
+    if (resDef) {
+      const fk = fullKey(resDef.section, resDef.key)
+      const allowedRes = allowedResolutions(hw, 'advanced')
+      const clampedRes = clampResolution(state.values[fk], allowedRes)
+      essSlots.resolution.querySelectorAll<HTMLSelectElement>(`select[data-ctl-key="${CSS.escape(fk)}"]`).forEach((sel) => {
+        if (sel.options.length !== allowedRes.length) {
+          sel.innerHTML = allowedRes.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')
+        }
+        sel.value = allowedRes.includes(state.values[fk] ?? '') ? state.values[fk] : clampedRes
+      })
+    }
+
+    const fgMultDef = findSetting(state.settings, ['graphics.frame_generation', 'graphics.fg_multiplier', 'frame_generation', 'fg_multiplier'])
+    if (fgMultDef) {
+      const fk = fullKey(fgMultDef.section, fgMultDef.key)
+      const useMfg = state.values['graphics.mfg_unlocker'] === 'auto'
+      const allowedFg = allowedFrameGenChoices(hw, fgBack, useMfg, state.pipeline.fgBackend)
+      const clampedFg = clampFrameGen(state.values[fk], allowedFg)
+      essSlots.frame_generation.querySelectorAll<HTMLSelectElement>(`select[data-ctl-key="${CSS.escape(fk)}"]`).forEach((sel) => {
+        sel.innerHTML = allowedFg
+          .map((val) => `<option value="${esc(val)}">${esc(frameGenLabel(val, hw, fgBack, isAr, state.pipeline.fgBackend))}</option>`)
+          .join('')
+        sel.value = allowedFg.includes((state.values[fk] ?? '').toLowerCase())
+          ? (state.values[fk] ?? '').toLowerCase()
+          : clampedFg
+      })
+    }
+
+    // Patch active FPS snap chip highlight
+    const fpsCur = (state.values['display.frame_rate'] ?? '').trim()
+    essSlots.frame_rate.querySelectorAll<HTMLButtonElement>('[data-fps-chip]').forEach((chip) => {
+      const cv = chip.dataset.fpsChip ?? ''
+      const isAct = (cv === 'unlimited' && (fpsCur === '0' || fpsCur === 'unlimited')) || cv === fpsCur
+      chip.classList.toggle('is-active', isAct)
+    })
+
+    // Patch all control values & modified classes across Essentials + Advanced
+    container.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-ctl-key]').forEach((input) => {
+      const fk = input.dataset.ctlKey ?? ''
+      const kind = input.dataset.ctlKind ?? 'text'
+      if (fk === 'display.resolution' || fk === 'graphics.fg_multiplier') return
+      const val = state.values[fk] ?? ''
+      if (kind === 'bool' && input instanceof HTMLInputElement) {
+        const checked = isTruthy(val)
+        input.checked = checked
+        const lbl = input.parentElement?.querySelector<HTMLElement>(`[data-ctl-state="${CSS.escape(fk)}"]`)
+        if (lbl) lbl.textContent = checked ? (isAr ? 'مفعّل' : 'On') : (isAr ? 'إيقاف' : 'Off')
+      } else if (kind === 'resolution' && input instanceof HTMLSelectElement) {
+        const hasOpt = Array.from(input.options).some((o) => o.value === val)
+        if (hasOpt) input.value = val
+      } else {
+        input.value = val
+      }
+    })
+
+    container.querySelectorAll<HTMLInputElement>('[data-ctl-range]').forEach((range) => {
+      const fk = range.dataset.ctlRange ?? ''
+      if (fk in state.values) range.value = state.values[fk]
+    })
+
+    els.rowList.querySelectorAll<HTMLElement>('.gfx-row').forEach((row) => {
+      const fk = row.dataset.rowKey ?? ''
+      const defVal = row.dataset.rowDefault ?? ''
+      const curVal = state.values[fk]
+      const isModified = fk.startsWith('raw_block.')
+        ? curVal !== undefined && curVal !== ''
+        : curVal !== undefined && curVal !== defVal
+      row.classList.toggle('gfx-row-modified', isModified)
+    })
+
+    patchLockAndButtons(state)
+
+    // Inline Ray Reconstruction guard when upscaler !== DLSS (applied after lock pass so it persists)
+    const upscalerVal = (state.values['graphics.upscaler'] ?? '').toLowerCase()
+    const rrGuardOk = upscalerVal.includes('dlss') || upscalerVal === '' || upscalerVal === 'default'
+    if (!rrGuardOk) {
+      essSlots.ray_reconstruction.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select').forEach((el) => {
+        el.disabled = true
+      })
+    }
+    essSlots.ray_reconstruction.title = rrGuardOk
+      ? ''
+      : (isAr ? 'يتطلب إعادة بناء الأشعة استخدام DLSS' : 'Ray Reconstruction requires DLSS upscaler')
+
+    patchFilterAndTabVisibility()
+  }
+
+  // Event listeners for toolbar
+  els.searchInput.addEventListener('input', () => {
+    searchQuery = els.searchInput.value
+    patchFilterAndTabVisibility()
+  })
+
+  els.headerResetBtn.addEventListener('click', () => {
+    void resetToRecommendedOrPreset()
+  })
+
+  els.resetPresetBtn.addEventListener('click', () => {
+    void resetToRecommendedOrPreset()
+  })
+
+  // Initial load
+  void (async () => {
+    try {
+      const [hwResult, stateResult] = await Promise.allSettled([
+        invoke<Hardware>('hardware_info'),
+        invoke<LmbStateDto>('lmb_get_state'),
+      ])
+      if (disposed) return
+      if (hwResult.status === 'fulfilled') {
+        hw = hwResult.value
+      }
+      hwPending = false
+      if (stateResult.status === 'fulfilled') {
+        lmbState = stateResult.value
+        patchState(lmbState)
+      } else {
+        showToast(String(stateResult.reason), 'danger')
+      }
+    } catch (err) {
+      if (!disposed) {
+        hwPending = false
+        showToast(String(err), 'danger')
+      }
+    }
+  })()
+
+  return () => {
+    disposed = true
+    if (toastTimer) window.clearTimeout(toastTimer)
+  }
+}

@@ -47,6 +47,20 @@ fn main() {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "https://dukkangames.com".to_owned());
     println!("cargo:rustc-env=DUKKAN_SETUP_API_BASE={api_base}");
+    println!("cargo:rustc-env=DUKKAN_PORT_APP_VERSION=3.0.0");
+    println!("cargo:rustc-env=DUKKAN_PORT_UPDATE_REPO=Lhbsh12/dukkangames-launcher");
+    println!("cargo:rustc-env=DUKKAN_PORT_BUILD_ID=v3.0.0");
+    println!(
+        "cargo:rustc-env=DUKKAN_SHADER_ABI_SIG={}",
+        std::env::var("DUKKAN_SHADER_ABI_SIG")
+            .unwrap_or_else(|_| "c84b03fa12f22039cf3548ebeff094e63cb9a5071ea911decd95efe0b5ba816b".to_owned())
+    );
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    std::fs::write(
+        out_dir.join("shipped_shaders.rs"),
+        "pub(crate) const SHIPPED_SHADERS: &[&str] = &[];\npub(crate) const RELEASE_SHADERS: &[&str] = &[];\n",
+    )
+    .expect("failed to write shipped_shaders.rs");
     let windows = tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_MANIFEST);
     tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
         .expect("failed to run tauri-build");

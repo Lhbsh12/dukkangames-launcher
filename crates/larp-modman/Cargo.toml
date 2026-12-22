@@ -1,0 +1,16 @@
+[package]
+name = "larp-modman"
+description = "Mods folder manager: list, enable, disable, add, remove and order native mods with Arabic localization boundary protection."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Pure std by design: the desktop launcher links this crate and must not pull
+# in engine dependencies through it.
+[dependencies]
+
+[[bin]]
+name = "DukkanGamesMods"
+path = "src/main.rs"
+

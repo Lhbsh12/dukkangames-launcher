@@ -1,9 +1,10 @@
 [package]
 name = "dukkan-setup"
-version = "2.4.3"
+version = "3.0.0"
 edition = "2024"
-description = "DukkanGames Launcher bilingual Windows wizard and hardened game-data downloader"
-license = "MIT"
+description = "DukkanGames Launcher v3 — Unified GPL-3.0 Setup, Game Downloader, Engine & Mod Manager"
+license = "GPL-3.0-or-later"
+default-run = "DukkanGamesLauncher"
 
 [lib]
 name = "dukkan_setup"
@@ -13,25 +14,35 @@ path = "src/lib.rs"
 name = "DukkanGamesLauncher"
 path = "src/main.rs"
 
+[features]
+default = []
+e2e-driver = []
+
 [[bin]]
 name = "e2e_driver"
 path = "src/bin/e2e_driver.rs"
+required-features = ["e2e-driver"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 futures-util = "0.3"
 hex = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+larp-modman = { path = "../crates/larp-modman" }
+larp-settings-core = { path = "../crates/larp-settings-core" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
 ring = "0.17"
+same-file = "1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tauri = { version = "2", features = ["custom-protocol"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }
@@ -42,6 +53,7 @@ windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_DataExchange",
@@ -50,7 +62,11 @@ windows = { version = "0.61", features = [
   "Win32_System_Memory",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
+
 
 [profile.release]
 lto = true

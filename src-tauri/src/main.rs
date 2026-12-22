@@ -1,12 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
+use std::{path::{Path, PathBuf}, sync::atomic::Ordering, time::Duration};
 
 use dukkan_setup::{
     DownloaderRuntimeState, ExistingFolderResult, InitialWizardState, ManifestPreview,
     activation::{
         ActivationReceipt, ActivationResult, DEFAULT_API_BASE, activate_code_with_api,
-        default_activation_cache_path, default_port_receipt_path, load_verified_cdn_receipt,
+        default_activation_cache_path, default_port_receipt_path,
         sync_receipt_to_port_cache,
     },
     build_initial_wizard_state, evaluate_existing_folder,
@@ -22,8 +22,8 @@ use dukkan_setup::{
         SETUP_LATEST_DOWNLOAD_URL, SETUP_VERSION, SetupSelfUpdateInfo, check_min_client_version,
         check_setup_update as check_setup_update_inner, cleanup_old_setup_binary,
         default_port_config_path, default_port_install_dir, detect_installed_port,
-        install_setup_update as install_setup_update_inner, install_verified_port,
-        load_saved_port_config_primary, port_tag_meets_minimum, save_port_config,
+        install_setup_update as install_setup_update_inner,
+        load_saved_port_config_primary, save_port_config,
         save_port_config_full, write_port_portable_launcher_config,
     },
     preflight::{
@@ -45,12 +45,16 @@ fn require_non_empty_trimmed(raw: &str, label: &str) -> Result<String, String> {
 
 fn load_current_machine_receipt() -> Option<ActivationReceipt> {
     collect_fingerprint().ok().and_then(|fp| {
-        load_verified_cdn_receipt(
+        let extras = dukkan_setup::activation::legacy_receipt_candidates();
+        dukkan_setup::activation::resolve_verified_activation_with_extras(
             &default_activation_cache_path(),
             &default_port_receipt_path(),
+            &extras,
             &fp.machine_hash,
             DEFAULT_PORT_REPO,
         )
+        .0
+        .map(|cached| cached.receipt)
     })
 }
 
@@ -106,27 +110,62 @@ async fn check_setup_update(
 async fn install_setup_update(
     app: AppHandle,
     state: State<'_, DownloaderRuntimeState>,
-) -> Result<(), String> {
-    let info = check_setup_update_inner(
-        &state.client,
-        "https://api.github.com",
-        DEFAULT_SETUP_REPO,
-        SETUP_VERSION,
-        PORT_RELEASE_PUBLIC_KEY,
-    )
+    launcher: State<'_, dukkan_setup::Launcher>,
+) -> Result<bool, String> {
+    let launcher_bg = launcher.inner().clone();
+    let client = state.client.clone();
+    let app_bg = app.clone();
+    let did_update = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let _lock = dukkan_setup::ops_lock::try_acquire_owned(
+            &launcher_bg.op_lock,
+            dukkan_setup::ops_lock::OpKind::LauncherUpdate,
+        )
+        .map_err(|c| format!("Cannot update launcher while {} is active", c.blocked_by.label()))?;
+        let _op_guard = launcher_bg
+            .operations
+            .try_lock()
+            .map_err(|_| "Wait for the current operation to finish before updating the launcher.".to_owned())?;
+        if launcher_bg.runner.busy() || dukkan_setup::arabic_mod::is_busy() {
+            return Err("Stop GTA VI and wait for running installs before updating the launcher.".to_owned());
+        }
+        tauri::async_runtime::block_on(async move {
+            let info = check_setup_update_inner(
+                &client,
+                "https://api.github.com",
+                DEFAULT_SETUP_REPO,
+                SETUP_VERSION,
+                PORT_RELEASE_PUBLIC_KEY,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            if !info.update_available {
+                return Ok(false);
+            }
+            if !info.verified_signature {
+                return Err("Launcher update signature is missing; use the release page instead.".to_owned());
+            }
+            let app_for_progress = app_bg.clone();
+            install_setup_update_inner(&client, &info, move |stage, done, total| {
+                let _ = app_for_progress.emit(
+                    "setup-update-progress",
+                    serde_json::json!({
+                        "stage": stage,
+                        "bytesDownloaded": done,
+                        "totalBytes": total,
+                    }),
+                );
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+    })
     .await
-    .map_err(|e| e.to_string())?;
-    if !info.update_available {
-        return Ok(());
+    .map_err(|e| e.to_string())??;
+    if did_update {
+        app.exit(0);
     }
-    let updated_exe = install_setup_update_inner(&state.client, &info)
-        .await
-        .map_err(|e| e.to_string())?;
-    std::process::Command::new(&updated_exe)
-        .spawn()
-        .map_err(|e| format!("Failed launching updated setup: {e}"))?;
-    app.exit(0);
-    Ok(())
+    Ok(did_update)
 }
 
 #[tauri::command]
@@ -222,10 +261,10 @@ async fn run_preflight(
                         "يلزم تحديث أداة التثبيت (v{} ← v{})",
                         ver_status.current_version, ver_status.min_required_version
                     ),
-                    detail_en: "A newer DukkanGamesLauncher.exe is required for this release. Click below to download it, then open the new file.".to_owned(),
-                    detail_ar: "يتطلب هذا الإصدار نسخة أحدث من DukkanGamesLauncher.exe. اضغط بالأسفل لتحميلها ثم افتح الملف الجديد.".to_owned(),
+                    detail_en: "A newer DukkanGamesLauncher-Setup.exe is required for this release. Click below to download it, then open the new file.".to_owned(),
+                    detail_ar: "يتطلب هذا الإصدار نسخة أحدث من DukkanGamesLauncher-Setup.exe. اضغط بالأسفل لتحميلها ثم افتح الملف الجديد.".to_owned(),
                     action_url: Some(SETUP_LATEST_DOWNLOAD_URL.to_owned()),
-                    action_label_en: Some("Download Latest DukkanGamesLauncher.exe ↗".to_owned()),
+                    action_label_en: Some("Download Latest DukkanGamesLauncher-Setup.exe ↗".to_owned()),
                     action_label_ar: Some("تحميل أحدث إصدار من أداة التثبيت ↗".to_owned()),
                     action_kind: None,
                 });
@@ -271,69 +310,40 @@ async fn install_vcpp_runtime() -> Result<VcppInstallResult, String> {
 
 #[tauri::command]
 async fn install_port(
-    app: AppHandle,
-    state: State<'_, DownloaderRuntimeState>,
-    repo: Option<String>,
-    min_port_version: Option<String>,
-    install_dir: String,
-    language: String,
-    game_path: Option<String>,
-    create_shortcuts: bool,
+    _app: AppHandle,
+    _state: State<'_, DownloaderRuntimeState>,
+    _repo: Option<String>,
+    _min_port_version: Option<String>,
+    _install_dir: String,
+    _language: String,
+    _game_path: Option<String>,
+    _create_shortcuts: bool,
 ) -> Result<PortInstallResult, String> {
-    let repo_name = repo
-        .filter(|s| !s.trim().is_empty())
-        .map(|r| {
-            if r.eq_ignore_ascii_case("Lhbsh12/dukkan-port") {
-                DEFAULT_PORT_REPO.to_owned()
-            } else {
-                r
-            }
-        })
-        .unwrap_or_else(|| DEFAULT_PORT_REPO.to_owned());
-    let install_trimmed = require_non_empty_trimmed(&install_dir, "DukkanGames Port install folder")?;
-    let install_path = PathBuf::from(&install_trimmed);
-    let cfg_path = default_port_config_path();
-    let app_clone = app.clone();
-    let installed = install_verified_port(
-        &state.client,
-        "https://api.github.com",
-        &repo_name,
-        &install_path,
-        &cfg_path,
-        &language,
-        game_path.as_deref(),
-        PORT_RELEASE_PUBLIC_KEY,
-        create_shortcuts,
-        move |evt| {
-            let _ = app_clone.emit("port-install-progress", evt);
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    if let Some(min_ver) = min_port_version.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(false) = port_tag_meets_minimum(&installed.version, min_ver)
-    {
-        return Err(format!(
-            "Latest published DukkanGames Port release {} is still below minimum supported version {}. Please retry in a few minutes.",
-            installed.version, min_ver
-        ));
-    }
-    if let Some(receipt) = load_current_machine_receipt() {
-        let _ = sync_receipt_to_port_cache(&receipt);
-    }
-    Ok(installed)
+    Err("Deprecated in v3.0.0: use engine_ensure_installed to install or verify DukkanGamesEngine.exe.".to_owned())
 }
 
 #[tauri::command]
 async fn start_game_download(
     app: AppHandle,
     state: State<'_, DownloaderRuntimeState>,
+    launcher: State<'_, dukkan_setup::Launcher>,
     manifest_url: String,
     target_dir: String,
     mode: String,
 ) -> Result<DownloadOutcome, String> {
     let target_trimmed = require_non_empty_trimmed(&target_dir, "Game target folder")?;
+    if launcher.runner.busy() {
+        return Err("Close GTA VI before starting a game download.".to_owned());
+    }
+    let _dl_guard = dukkan_setup::ops_lock::try_acquire_owned(
+        &launcher.op_lock,
+        dukkan_setup::ops_lock::OpKind::Download,
+    )
+    .map_err(|c| format!("Cannot start download while {} is active", c.blocked_by.label()))?;
+    dukkan_setup::preflight::assert_target_is_not_hdd(Path::new(&target_trimmed))
+        .map_err(|e| format!("{e:#}"))?;
     state.cancel_flag.store(false, Ordering::SeqCst);
+    launcher.cancel_flag.store(false, Ordering::SeqCst);
     let manifest_res = tokio::select! {
         biased;
         _ = dukkan_setup::wait_for_cancel(Some(&state.cancel_flag)) => {
@@ -390,20 +400,31 @@ async fn start_game_download(
 }
 
 #[tauri::command]
-fn cancel_game_download(state: State<'_, DownloaderRuntimeState>) {
+fn cancel_game_download(
+    state: State<'_, DownloaderRuntimeState>,
+    launcher: State<'_, dukkan_setup::Launcher>,
+) {
     state.cancel_flag.store(true, Ordering::SeqCst);
+    launcher.cancel_flag.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
 async fn verify_or_repair_data(
     app: AppHandle,
     state: State<'_, DownloaderRuntimeState>,
+    launcher: State<'_, dukkan_setup::Launcher>,
     manifest_url: String,
     target_dir: String,
     refetch_missing: bool,
 ) -> Result<VerifyRepairReport, String> {
     let target_trimmed = require_non_empty_trimmed(&target_dir, "Game target folder")?;
+    let _vr_guard = dukkan_setup::ops_lock::try_acquire_owned(
+        &launcher.op_lock,
+        dukkan_setup::ops_lock::OpKind::VerifyRepair,
+    )
+    .map_err(|c| format!("Cannot verify/repair while {} is active", c.blocked_by.label()))?;
     state.cancel_flag.store(false, Ordering::SeqCst);
+    launcher.cancel_flag.store(false, Ordering::SeqCst);
     let manifest_res = tokio::select! {
         biased;
         _ = dukkan_setup::wait_for_cancel(Some(&state.cancel_flag)) => {
@@ -457,11 +478,18 @@ async fn verify_or_repair_data(
 async fn verify_existing_folder(
     app: AppHandle,
     state: State<'_, DownloaderRuntimeState>,
+    launcher: State<'_, dukkan_setup::Launcher>,
     target_dir: String,
     manifest_url: Option<String>,
 ) -> Result<ExistingFolderResult, String> {
     let trimmed = require_non_empty_trimmed(&target_dir, "Game target folder")?;
+    let _vr_guard = dukkan_setup::ops_lock::try_acquire_owned(
+        &launcher.op_lock,
+        dukkan_setup::ops_lock::OpKind::VerifyRepair,
+    )
+    .map_err(|c| format!("Cannot check folder while {} is active", c.blocked_by.label()))?;
     state.cancel_flag.store(false, Ordering::SeqCst);
+    launcher.cancel_flag.store(false, Ordering::SeqCst);
     let cfg = DownloaderConfig {
         activation_receipt: load_current_machine_receipt(),
         ..DownloaderConfig::default()
@@ -501,12 +529,21 @@ async fn export_checklist(
 async fn import_offline_package(
     app: AppHandle,
     state: State<'_, DownloaderRuntimeState>,
+    launcher: State<'_, dukkan_setup::Launcher>,
     bundle_dir: String,
     target_dir: String,
 ) -> Result<VerifyRepairReport, String> {
     let b_trimmed = require_non_empty_trimmed(&bundle_dir, "Offline bundle folder")?;
     let t_trimmed = require_non_empty_trimmed(&target_dir, "Game target folder")?;
+    let _dl_guard = dukkan_setup::ops_lock::try_acquire_owned(
+        &launcher.op_lock,
+        dukkan_setup::ops_lock::OpKind::Download,
+    )
+    .map_err(|c| format!("Cannot import offline package while {} is active", c.blocked_by.label()))?;
+    dukkan_setup::preflight::assert_target_is_not_hdd(Path::new(&t_trimmed))
+        .map_err(|e| format!("{e:#}"))?;
     state.cancel_flag.store(false, Ordering::SeqCst);
+    launcher.cancel_flag.store(false, Ordering::SeqCst);
     let cancel = std::sync::Arc::clone(&state.cancel_flag);
     let bdir = PathBuf::from(&b_trimmed);
     let tdir = PathBuf::from(&t_trimmed);
@@ -592,6 +629,9 @@ fn open_external_url(url: String) -> Result<(), String> {
     if parsed.scheme() != "https" {
         return Err("Only HTTPS external URLs are permitted".to_owned());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("External URLs must not contain embedded credentials".to_owned());
+    }
     let host = parsed
         .host_str()
         .map(|h| h.to_ascii_lowercase())
@@ -609,10 +649,13 @@ fn open_external_url(url: String) -> Result<(), String> {
             | "learn.microsoft.com"
             | "support.microsoft.com"
             | "www.microsoft.com"
+            | "discord.gg"
+            | "discord.com"
     ) || host.ends_with(".dukkangames.com")
         || host.ends_with(".github.com")
         || host.ends_with(".nvidia.com")
-        || host.ends_with(".microsoft.com");
+        || host.ends_with(".microsoft.com")
+        || host.ends_with(".discord.com");
     if !allowed {
         return Err("Untrusted external host is not permitted".to_owned());
     }
@@ -650,6 +693,566 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn load_custom_wallpaper(path: String) -> Result<String, String> {
+    dukkan_setup::load_custom_wallpaper_data_uri(Path::new(&path))
+}
+
+fn resolve_active_cache_dir(base: &Path) -> Option<PathBuf> {
+    if let Ok(doc) = dukkan_setup::lmb_settings::load_doc(base) {
+        if let Some(meta_dir) = doc
+            .get("meta", "cache_dir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            let resolved = dukkan_setup::config::resolve_v07_cache_dir(&meta_dir);
+            if dukkan_setup::config::validate_path("cacheDir", &resolved).is_ok() {
+                return Some(resolved);
+            }
+        }
+    }
+    if let Ok(config) = dukkan_setup::config::Config::load(base) {
+        let resolved = dukkan_setup::config::resolve_v07_cache_dir(&config.paths.cache_dir);
+        if !resolved.as_os_str().is_empty()
+            && dukkan_setup::config::validate_path("cacheDir", &resolved).is_ok()
+        {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+#[tauri::command]
+fn storage_scan(
+    state: State<'_, dukkan_setup::Launcher>,
+    port_dir: Option<String>,
+) -> Result<dukkan_setup::storage::StorageScanResult, String> {
+    let base = port_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.base.clone());
+    let game_running = state.runner.is_running();
+    let download_active = state.op_lock.is_active(dukkan_setup::ops_lock::OpKind::Download);
+    let active_cache_dir = resolve_active_cache_dir(&base);
+    let game_dir = dukkan_setup::config::Config::load(&state.base)
+        .ok()
+        .map(|c| c.paths.game_dir)
+        .filter(|p| !p.as_os_str().is_empty());
+    Ok(dukkan_setup::storage::scan_reclaimable_storage(
+        &base,
+        game_running,
+        download_active,
+        active_cache_dir.as_deref(),
+        game_dir.as_deref(),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageCleanRequest {
+    #[serde(default)]
+    include_rollback_protected: bool,
+    #[serde(default)]
+    pub ids: Option<Vec<String>>,
+}
+
+#[tauri::command]
+fn storage_clean(
+    state: State<'_, dukkan_setup::Launcher>,
+    request: StorageCleanRequest,
+    port_dir: Option<String>,
+) -> Result<dukkan_setup::storage::StorageCleanResult, String> {
+    let _guard = state
+        .op_lock
+        .try_acquire(dukkan_setup::ops_lock::OpKind::CacheCleaning)
+        .map_err(|c| format!("Cannot clean cache while {} is active", c.blocked_by.label()))?;
+    let base = port_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.base.clone());
+    let game_running = state.runner.is_running();
+    let download_active = state.op_lock.is_active(dukkan_setup::ops_lock::OpKind::Download);
+    let active_cache_dir = resolve_active_cache_dir(&base);
+    let game_dir = dukkan_setup::config::Config::load(&state.base)
+        .ok()
+        .map(|c| c.paths.game_dir)
+        .filter(|p| !p.as_os_str().is_empty());
+    Ok(dukkan_setup::storage::clean_reclaimable_storage(
+        &base,
+        game_running,
+        download_active,
+        request.include_rollback_protected,
+        request.ids.as_deref(),
+        active_cache_dir.as_deref(),
+        game_dir.as_deref(),
+    ))
+}
+
+#[tauri::command]
+fn preflight_enable_large_pages(
+    state: State<'_, dukkan_setup::Launcher>,
+    ram_gb: Option<f64>,
+) -> Result<String, String> {
+    let _guard = state
+        .op_lock
+        .try_acquire(dukkan_setup::ops_lock::OpKind::LargePages)
+        .map_err(|c| format!("Cannot adjust large pages while {} is active", c.blocked_by.label()))?;
+    let detected_ram = ram_gb.filter(|v| v.is_finite() && *v > 0.0).unwrap_or_else(|| {
+        use dukkan_setup::preflight::HardwareProvider;
+        OsSystemProvider.collect_hardware().ram_gb
+    });
+    dukkan_setup::preflight::enable_large_pages_admin(detected_ram).map_err(|e| format!("{e:#}"))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrationStatusResponse {
+    detected: bool,
+    source_version: Option<String>,
+    source_dir: Option<String>,
+    target_dir: String,
+    migrated: bool,
+    items_migrated: Vec<String>,
+    warnings: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MigrationReceipt {
+    source_version: Option<String>,
+    source_dir: Option<String>,
+    migrated_at: String,
+    items_migrated: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn copy_missing_or_newer_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    if !src.is_file() {
+        return Ok(false);
+    }
+    if dst.is_file() {
+        let sm = std::fs::metadata(src)?.modified().ok();
+        let dm = std::fs::metadata(dst)?.modified().ok();
+        if let (Some(s), Some(d)) = (sm, dm) {
+            if s <= d {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(src, dst)?;
+    Ok(true)
+}
+
+fn copy_missing_or_newer_dir(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    if !src.is_dir() || dukkan_setup::storage::has_reparse_component(src) {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(src)?.flatten() {
+        let sp = entry.path();
+        if dukkan_setup::storage::is_reparse_point(&sp) {
+            continue;
+        }
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            copied += copy_missing_or_newer_dir(&sp, &dp)?;
+        } else if copy_missing_or_newer_file(&sp, &dp)? {
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+fn run_unified_boot_migrator(
+    base_dir: &Path,
+    cli: &dukkan_setup::installer::CliArgs,
+) {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    let roaming_prefs = appdata
+        .as_ref()
+        .map(|a| a.join("com.dukkangames.port").join("bridge-prefs.json"));
+    let roaming_prefs_exists = roaming_prefs.as_ref().is_some_and(|p| p.is_file());
+    let existing_cfg = dukkan_setup::Config::load(base_dir).ok();
+    let onboarding_done = existing_cfg.as_ref().is_some_and(|c| c.onboarding_completed);
+
+    let auto_legacy_dir = if !onboarding_done && cli.migrate_from.is_none() && !roaming_prefs_exists {
+        let mut cands = Vec::new();
+        if let Some(ref cfg) = existing_cfg {
+            if let Some(parent) = cfg.paths.game_dir.parent() {
+                cands.push(parent.join("DukkanGames Port"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(p) = exe.parent().and_then(Path::parent) {
+                cands.push(p.join("DukkanGames Port"));
+            }
+        }
+        cands.into_iter().find(|p| {
+            p != base_dir
+                && dukkan_setup::installer::has_port_marker(p)
+                && !dukkan_setup::storage::has_reparse_component(p)
+        })
+    } else {
+        None
+    };
+
+    let should_run = cli.migrate_from.is_some()
+        || cli.consume_bridge_prefs
+        || roaming_prefs_exists
+        || auto_legacy_dir.is_some();
+    if !should_run {
+        return;
+    }
+
+    let mut items_migrated: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut source_version: Option<String> = None;
+    let mut source_dir_path = cli.migrate_from.clone().or(auto_legacy_dir);
+
+    let mut cfg = existing_cfg.unwrap_or_else(|| dukkan_setup::Config::initial(base_dir));
+
+    if let Some(ref src_dir) = source_dir_path {
+        if let Err(err) = dukkan_setup::installer::create_pre_v3_backup(src_dir, base_dir) {
+            warnings.push(format!("Backup warning: {err:#}"));
+        } else {
+            items_migrated.push("pre-v3-backup".to_owned());
+        }
+    }
+
+    let dest_prefs = base_dir.join("bridge-prefs.json");
+    let imported_prefs = dukkan_setup::installer::import_bridge_prefs(
+        source_dir_path.as_deref(),
+        appdata.as_deref(),
+        &dest_prefs,
+    )
+    .unwrap_or(false);
+    let prefs_file_to_read = if dest_prefs.is_file() {
+        Some(dest_prefs.clone())
+    } else {
+        roaming_prefs.clone().filter(|p| p.is_file())
+    };
+    if let Some(pf) = prefs_file_to_read {
+        if let Ok(raw) = std::fs::read_to_string(&pf)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            if imported_prefs || roaming_prefs_exists || cli.consume_bridge_prefs {
+                items_migrated.push("bridge-prefs.json".to_owned());
+            }
+            if let Some(ver) = val["from_version"].as_str().filter(|s| !s.trim().is_empty()) {
+                source_version = Some(ver.to_owned());
+            }
+            if source_dir_path.is_none()
+                && let Some(sd) = val["port_install_dir"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                let cand = PathBuf::from(sd);
+                if cand.is_dir() && !dukkan_setup::storage::has_reparse_component(&cand) {
+                    source_dir_path = Some(cand);
+                }
+            }
+            if let Some(g) = val["game_dir"].as_str().filter(|s| !s.trim().is_empty()) {
+                cfg.paths.game_dir = PathBuf::from(g);
+            }
+            if let Some(d) = val["data_dir"].as_str().filter(|s| !s.trim().is_empty()) {
+                cfg.paths.data_dir = PathBuf::from(d);
+            }
+            if let Some(c) = val["cache_dir"].as_str().filter(|s| !s.trim().is_empty()) {
+                cfg.paths.cache_dir =
+                    dukkan_setup::config::resolve_v07_cache_dir(Path::new(c));
+            }
+            if let Some(am) = val["arabic_mode"].as_str().filter(|s| !s.trim().is_empty()) {
+                cfg.arabic_mode = dukkan_setup::arabic_mod::normalize_mode(am);
+            }
+            if let Some(af) = val["arabic_font"].as_str().filter(|s| !s.trim().is_empty()) {
+                cfg.arabic_font = dukkan_setup::arabic_mod::normalize_font(af);
+            }
+            if let Some(md) = val["mods_dir"].as_str().filter(|s| !s.trim().is_empty()) {
+                cfg.paths.mods_dir = PathBuf::from(md);
+            }
+            if let Some(le) = val["larp_exe"].as_str().filter(|s| !s.trim().is_empty()) {
+                let p = PathBuf::from(le);
+                if p.is_file() {
+                    cfg.paths.larp_exe = p;
+                }
+            }
+            if let Some(bp) = val["bindings_path"].as_str().filter(|s| !s.trim().is_empty()) {
+                let p = PathBuf::from(bp);
+                if p.is_file() {
+                    cfg.paths.bindings = p;
+                }
+            }
+        }
+    }
+
+    if let Some(ref src_dir) = source_dir_path {
+        if let Ok(Some(legacy_cfg)) = dukkan_setup::Config::read_saved(src_dir) {
+            if cfg.paths.game_dir.as_os_str().is_empty() && !legacy_cfg.paths.game_dir.as_os_str().is_empty() {
+                cfg.paths.game_dir = legacy_cfg.paths.game_dir;
+            }
+            if cfg.paths.data_dir.as_os_str().is_empty() && !legacy_cfg.paths.data_dir.as_os_str().is_empty() {
+                cfg.paths.data_dir = legacy_cfg.paths.data_dir;
+            }
+            if cfg.paths.cache_dir.as_os_str().is_empty() && !legacy_cfg.paths.cache_dir.as_os_str().is_empty() {
+                cfg.paths.cache_dir = dukkan_setup::config::resolve_v07_cache_dir(&legacy_cfg.paths.cache_dir);
+            }
+        }
+        if src_dir != base_dir {
+            for fname in ["lmb.toml", "bindings.ini", "controls.ini", "activation-receipt.json"] {
+                if copy_missing_or_newer_file(&src_dir.join(fname), &base_dir.join(fname)).unwrap_or(false) {
+                    items_migrated.push(fname.to_owned());
+                }
+            }
+            for dname in ["mods", "arabic", "SavesVault"] {
+                if copy_missing_or_newer_dir(&src_dir.join(dname), &base_dir.join(dname)).unwrap_or(0) > 0 {
+                    items_migrated.push(dname.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(ref a) = appdata {
+        let rr = a.join("com.dukkangames.port").join("activation-receipt.json");
+        if copy_missing_or_newer_file(&rr, &base_dir.join("activation-receipt.json")).unwrap_or(false)
+            && !items_migrated.contains(&"activation-receipt.json".to_owned())
+        {
+            items_migrated.push("activation-receipt.json".to_owned());
+        }
+    }
+
+    let game_ready = !cfg.paths.game_dir.as_os_str().is_empty()
+        && cfg.paths.game_dir.join(dukkan_setup::config::GAME_EXE).is_file();
+    let receipt_ok = dukkan_setup::receipt_gate::verify_local_receipt(Some(base_dir)).valid;
+    if game_ready && receipt_ok {
+        cfg.onboarding_completed = true;
+    }
+    if let Err(err) = cfg.save(base_dir) {
+        warnings.push(format!("Config save warning: {err:#}"));
+    }
+
+    // Rename consumed bridge-prefs.json so subsequent boots do not re-run migration.
+    if let Some(ref rp) = roaming_prefs {
+        if rp.is_file() {
+            let _ = std::fs::rename(rp, rp.with_file_name("bridge-prefs.migrated.json"));
+        }
+    }
+    if let Some(ref src_dir) = source_dir_path {
+        let sp = src_dir.join("bridge-prefs.json");
+        if sp.is_file() && src_dir != base_dir {
+            let _ = std::fs::rename(&sp, src_dir.join("bridge-prefs.migrated.json"));
+        }
+    }
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .to_string();
+    let receipt = MigrationReceipt {
+        source_version,
+        source_dir: source_dir_path
+            .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_owned()),
+        migrated_at: now_s,
+        items_migrated,
+        warnings,
+    };
+    if let Ok(encoded) = serde_json::to_vec_pretty(&receipt) {
+        let _ = dukkan_setup::activation::atomic_write_bytes(
+            &base_dir.join("migration-receipt.json"),
+            &encoded,
+        );
+    }
+}
+
+#[tauri::command]
+fn migration_status(state: State<'_, dukkan_setup::Launcher>) -> MigrationStatusResponse {
+    let receipt_path = state.base.join("migration-receipt.json");
+    if let Ok(raw) = std::fs::read_to_string(&receipt_path)
+        && let Ok(rec) = serde_json::from_str::<MigrationReceipt>(&raw)
+    {
+        return MigrationStatusResponse {
+            detected: true,
+            source_version: rec.source_version,
+            source_dir: rec.source_dir,
+            target_dir: state.base.to_string_lossy().into_owned(),
+            migrated: true,
+            items_migrated: rec.items_migrated,
+            warnings: rec.warnings,
+        };
+    }
+    let pre_v3 = state.base.join("pre-v3-backup");
+    let bridge_prefs = state.base.join("bridge-prefs.json");
+    let mut items = Vec::new();
+    if bridge_prefs.is_file() {
+        items.push("bridge-prefs.json".to_owned());
+    }
+    if state.base.join("SavesVault").is_dir() {
+        items.push("SavesVault".to_owned());
+    }
+    if state.base.join("activation-receipt.json").is_file() {
+        items.push("activation-receipt.json".to_owned());
+    }
+    if state.base.join("bindings.ini").is_file() {
+        items.push("bindings.ini".to_owned());
+    }
+    MigrationStatusResponse {
+        detected: pre_v3.is_dir() || bridge_prefs.is_file(),
+        source_version: None,
+        source_dir: None,
+        target_dir: state.base.to_string_lossy().into_owned(),
+        migrated: pre_v3.is_dir(),
+        items_migrated: items,
+        warnings: Vec::new(),
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineEnsureResult {
+    ready: bool,
+    exe_path: Option<String>,
+    source: Option<String>,
+}
+
+#[tauri::command]
+async fn engine_ensure_installed(
+    app: AppHandle,
+    state: State<'_, dukkan_setup::Launcher>,
+    config: Option<dukkan_setup::config::Config>,
+) -> Result<EngineEnsureResult, String> {
+    if state.runner.busy() {
+        return Err("Close GTA VI before installing or updating the engine.".to_owned());
+    }
+    let _eng_guard = dukkan_setup::ops_lock::try_acquire_owned(
+        &state.op_lock,
+        dukkan_setup::ops_lock::OpKind::EngineUpdate,
+    )
+    .map_err(|c| format!("Cannot install engine while {} is active", c.blocked_by.label()))?;
+
+    let launcher_bg = state.inner().clone();
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<EngineEnsureResult, String> {
+        let cfg = config
+            .or_else(|| dukkan_setup::Config::load(&launcher_bg.base).ok())
+            .unwrap_or_else(|| dukkan_setup::Config::initial(&launcher_bg.base));
+        let configured = cfg.paths.larp_exe.clone();
+        let mut roots: Vec<PathBuf> = vec![launcher_bg.base.clone()];
+        if let Some(parent) = configured.parent() {
+            if !parent.as_os_str().is_empty() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+        if !cfg.paths.data_dir.as_os_str().is_empty() {
+            roots.push(cfg.paths.data_dir.clone());
+        }
+        if let Some(parent) = cfg.paths.game_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                roots.push(parent.join("DukkanGames Port"));
+            }
+        }
+        let mut found: Option<PathBuf> = if !configured.as_os_str().is_empty() && configured.is_file()
+        {
+            Some(configured.clone())
+        } else {
+            None
+        };
+        if found.is_none() {
+            let root_refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+            found = dukkan_setup::engine_mgr::find_installed_engine(&root_refs);
+        }
+
+        if let Some(ref exe) = found {
+            if dukkan_setup::engine_mgr::is_v3_compatible_engine(exe) {
+                if cfg.paths.larp_exe != *exe {
+                    let _io = dukkan_setup::port_commands::lock_unpoisoned(&launcher_bg.settings_io);
+                    let mut saved = dukkan_setup::Config::load(&launcher_bg.base)
+                        .unwrap_or_else(|_| cfg.clone());
+                    saved.paths.larp_exe = exe.clone();
+                    let _ = saved.save(&launcher_bg.base);
+                }
+                return Ok(EngineEnsureResult {
+                    ready: true,
+                    exe_path: Some(exe.to_string_lossy().into_owned()),
+                    source: Some("existing".to_owned()),
+                });
+            }
+        }
+
+        let dest_dir = found
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| launcher_bg.base.join("engine"));
+        let client = reqwest::blocking::Client::builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(300))
+            .user_agent(format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+            .build()
+            .map_err(|e| format!("Failed to build engine HTTP client: {e}"))?;
+        let app_for_evt = app_bg.clone();
+        let (installed_exe, _meta) =
+            dukkan_setup::engine_mgr::install_verified_engine(&client, &dest_dir, move |stage, bytes, total, msg| {
+                let _ = app_for_evt.emit(
+                    "engine-install-progress",
+                    serde_json::json!({
+                        "stage": stage,
+                        "bytes": bytes,
+                        "total": total,
+                        "message": msg,
+                    }),
+                );
+            })
+            .map_err(|e| format!("{e:#}"))?;
+        {
+            let _io = dukkan_setup::port_commands::lock_unpoisoned(&launcher_bg.settings_io);
+            let mut saved = dukkan_setup::Config::load(&launcher_bg.base)
+                .unwrap_or_else(|_| cfg.clone());
+            saved.paths.larp_exe = installed_exe.clone();
+            saved
+                .save(&launcher_bg.base)
+                .map_err(|e| format!("Saving engine path failed: {e:#}"))?;
+        }
+        let source = if found.is_some() {
+            "upgraded"
+        } else {
+            "installed"
+        };
+        Ok(EngineEnsureResult {
+            ready: true,
+            exe_path: Some(installed_exe.to_string_lossy().into_owned()),
+            source: Some(source.to_owned()),
+        })
+    })
+    .await
+    .map_err(|e| format!("Engine install task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn engine_check_update(
+    state: State<'_, dukkan_setup::Launcher>,
+) -> Result<dukkan_setup::engine_mgr::EngineMeta, String> {
+    let op_lock = state.op_lock.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = op_lock
+            .try_acquire(dukkan_setup::ops_lock::OpKind::EngineUpdate)
+            .map_err(|c| format!("Cannot check engine update while {} is active", c.blocked_by.label()))?;
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+        dukkan_setup::engine_mgr::fetch_verified_engine_meta(&client)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
 fn set_webview_zoom(window: tauri::WebviewWindow, factor: f64) -> Result<(), String> {
     if !factor.is_finite() {
         return Err("Invalid zoom factor".to_owned());
@@ -658,27 +1261,138 @@ fn set_webview_zoom(window: tauri::WebviewWindow, factor: f64) -> Result<(), Str
     window.set_zoom(clamped).map_err(|e| e.to_string())
 }
 
+fn resolve_launch_mode(quick_play: bool, wizard: bool, onboarding_completed: bool) -> &'static str {
+    if quick_play {
+        "quick-play"
+    } else if wizard {
+        "wizard"
+    } else if onboarding_completed {
+        "full"
+    } else {
+        "wizard"
+    }
+}
+
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match dukkan_setup::installer::parse_cli_args(&raw_args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("[startup] ignoring invalid CLI args: {err:#}");
+            dukkan_setup::installer::CliArgs::default()
+        }
+    };
+    if let Some(pid) = cli.wait_pid {
+        let _ = dukkan_setup::installer::wait_for_pid_exit(pid);
+    }
+
+    let base_dir = dukkan_setup::installer::default_port_install_dir();
+    run_unified_boot_migrator(&base_dir, &cli);
+    let webview_dir = dukkan_setup::config::webview_user_data_dir(&base_dir);
+    let unified_state = dukkan_setup::Launcher::new(base_dir.clone());
+
+    let initial_mode = if cli.quick_play || cli.wizard {
+        resolve_launch_mode(cli.quick_play, cli.wizard, true).to_owned()
+    } else {
+        let cfg = dukkan_setup::Config::load(&base_dir)
+            .unwrap_or_else(|_| dukkan_setup::Config::initial(&base_dir));
+        resolve_launch_mode(false, false, cfg.onboarding_completed).to_owned()
+    };
+    let initial_from_steam = cli.from_steam;
+    let mode_state = dukkan_setup::port_commands::LaunchModeState::new(
+        initial_mode.clone(),
+        initial_from_steam,
+    );
+    let setup_mode = initial_mode;
+    let setup_base = base_dir.clone();
+    let single_instance_base = base_dir.clone();
+
     tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            cleanup_old_setup_binary();
-            if let Some(cfg) = app.config().app.windows.first() {
-                let (mut target_w, mut target_h) = (960.0_f64, 600.0_f64);
-                if let Ok(Some(mon)) = app.primary_monitor() {
-                    let scale = mon.scale_factor().max(1.0);
-                    let logical_w = mon.size().width as f64 / scale;
-                    let logical_h = mon.size().height as f64 / scale;
-                    target_w = target_w.min((logical_w - 32.0).max(640.0));
-                    target_h = target_h.min((logical_h - 48.0).max(420.0));
+        .plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
+            use tauri::Manager;
+            let parsed = match dukkan_setup::installer::parse_cli_args(args.iter().skip(1)) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("[single-instance] ignoring invalid CLI args: {err:#}");
+                    dukkan_setup::installer::CliArgs::default()
                 }
-                let builder = tauri::WebviewWindowBuilder::from_config(app, cfg)?
+            };
+            let new_mode = if parsed.quick_play || parsed.wizard {
+                resolve_launch_mode(parsed.quick_play, parsed.wizard, true)
+            } else {
+                let onboarded = dukkan_setup::Config::load(&single_instance_base)
+                    .map(|c| c.onboarding_completed)
+                    .unwrap_or(false);
+                resolve_launch_mode(false, false, onboarded)
+            };
+            if let Some(ms) = app.try_state::<dukkan_setup::port_commands::LaunchModeState>() {
+                *dukkan_setup::port_commands::lock_unpoisoned(&ms.mode) = new_mode.to_owned();
+                *dukkan_setup::port_commands::lock_unpoisoned(&ms.from_steam) = parsed.from_steam;
+            }
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = dukkan_setup::port_commands::apply_window_mode_sizing(&win, new_mode);
+                let _ = win.emit(
+                    "app-mode-switch",
+                    serde_json::json!({
+                        "mode": new_mode,
+                        "fromSteam": parsed.from_steam,
+                    }),
+                );
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            cleanup_old_setup_binary();
+            if let Ok(loaded_cfg) = dukkan_setup::Config::load(&setup_base) {
+                let port_root = dukkan_setup::process::runtime_dir(&loaded_cfg.paths.larp_exe)
+                    .unwrap_or_else(|_| setup_base.clone());
+                if port_root.exists() {
+                    let _ = dukkan_setup::mods::migrate_mods_isolation_once(&port_root);
+                }
+                let legacy_primary = loaded_cfg.paths.data_dir.join("7952987A").join("settings.ini");
+                let legacy_secondary = setup_base.join("data").join("7952987A").join("settings.ini");
+                if (loaded_cfg.paths.data_dir.exists() || port_root.exists())
+                    && (legacy_primary.is_file() || legacy_secondary.is_file())
+                {
+                    let hw = dukkan_setup::hardware::detect();
+                    let _ = dukkan_setup::lmb_settings::migrate_legacy_settings_ini_once(
+                        &port_root,
+                        &loaded_cfg.paths.data_dir,
+                        &setup_base,
+                        &hw,
+                    );
+                }
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Ok(icon) = dukkan_setup::installer::ensure_game_icon_extracted(&setup_base) {
+                    let _ = dukkan_setup::steam::migrate_legacy_port_shortcuts(&exe, &icon);
+                }
+            }
+            if let Some(cfg) = app.config().app.windows.first() {
+                let is_quick_play = setup_mode == "quick-play";
+                let (target_w, target_h, min_wh) = if is_quick_play {
+                    (780.0_f64, 500.0_f64, None)
+                } else {
+                    let mon = app.primary_monitor().ok().flatten();
+                    let (w, h) = dukkan_setup::port_commands::full_window_standard_size(mon.as_ref());
+                    let min_s = dukkan_setup::port_commands::full_window_min_size(mon.as_ref());
+                    (w, h, Some(min_s))
+                };
+                let mut builder = tauri::WebviewWindowBuilder::from_config(app, cfg)?
                     .inner_size(target_w, target_h)
+                    .resizable(!is_quick_play)
+                    .maximizable(false)
                     .center()
+                    .data_directory(webview_dir.clone())
                     .zoom_hotkeys_enabled(false);
+                if let Some((min_w, min_h)) = min_wh {
+                    builder = builder.min_inner_size(min_w, min_h);
+                }
                 #[cfg(windows)]
                 let builder = builder.additional_browser_args(
-                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
+                    "--disable-features=msWebOOUI,msPdfOOUI",
                 );
                 let win = builder.build()?;
                 let _ = win.set_zoom(1.0);
@@ -686,7 +1400,10 @@ fn main() {
             Ok(())
         })
         .manage(DownloaderRuntimeState::default())
+        .manage(unified_state)
+        .manage(mode_state)
         .invoke_handler(tauri::generate_handler![
+            // Unified v3 & Setup commands (23 original + v3 additions)
             get_initial_state,
             list_drives,
             derive_target_layout,
@@ -710,7 +1427,116 @@ fn main() {
             import_offline_package,
             finalize_port_config,
             open_external_url,
+            load_custom_wallpaper,
+            storage_scan,
+            storage_clean,
+            preflight_enable_large_pages,
+            migration_status,
+            engine_ensure_installed,
+            engine_check_update,
+            // Port & Engine commands (75 non-colliding -> 104 total unified commands)
+            dukkan_setup::port_commands::get_launch_mode,
+            dukkan_setup::port_commands::set_window_mode,
+            dukkan_setup::port_commands::steam_status,
+            dukkan_setup::port_commands::steam_set_shortcut,
+            dukkan_setup::port_commands::create_gta_quickplay_shortcut,
+            dukkan_setup::port_commands::open_folder,
+            dukkan_setup::port_commands::complete_onboarding,
+            dukkan_setup::port_commands::apply_quick_language,
+            dukkan_setup::port_commands::get_engine_log_tail,
+            dukkan_setup::port_commands::bootstrap,
+            dukkan_setup::port_commands::set_language,
+            dukkan_setup::port_commands::hardware_info,
+            dukkan_setup::port_commands::recommend_hardware_profile,
+            dukkan_setup::port_commands::auto_find_game_dir,
+            dukkan_setup::port_commands::check_path,
+            dukkan_setup::port_commands::save_config,
+            dukkan_setup::port_commands::load_settings,
+            dukkan_setup::port_commands::save_settings,
+            dukkan_setup::port_commands::load_bindings,
+            dukkan_setup::port_commands::save_bindings,
+            dukkan_setup::port_commands::reset_bindings,
+            dukkan_setup::port_commands::start_process,
+            dukkan_setup::port_commands::stop_process,
+            dukkan_setup::port_commands::get_process_state,
+            dukkan_setup::port_commands::lmb_get_state,
+            dukkan_setup::port_commands::lmb_apply_preset,
+            dukkan_setup::port_commands::lmb_set_values,
+            dukkan_setup::port_commands::lmb_reset_to_recommended,
+            dukkan_setup::port_commands::shader_prep_status,
+            dukkan_setup::port_commands::runtime_status,
+            dukkan_setup::port_commands::install_runtimes,
+            dukkan_setup::port_commands::import_runtime,
+            dukkan_setup::port_commands::arabic_mod_status,
+            dukkan_setup::port_commands::set_arabic_mod,
+            dukkan_setup::port_commands::ensure_arabic_mod,
+            dukkan_setup::port_commands::arabic_mod_busy,
+            dukkan_setup::port_commands::list_profiles,
+            dukkan_setup::port_commands::save_profile,
+            dukkan_setup::port_commands::apply_profile,
+            dukkan_setup::port_commands::rename_profile,
+            dukkan_setup::port_commands::delete_profile,
+            dukkan_setup::port_commands::undo_last_profile_switch,
+            dukkan_setup::port_commands::export_profile,
+            dukkan_setup::port_commands::import_profile,
+            dukkan_setup::port_commands::is_experimental_unlocked,
+            dukkan_setup::port_commands::check_channel_release,
+            dukkan_setup::port_commands::switch_release_channel,
+            dukkan_setup::port_commands::classic_rollback_status,
+            dukkan_setup::port_commands::confirm_new_port_upgrade,
+            dukkan_setup::port_commands::rollback_to_classic_port,
+            dukkan_setup::port_commands::check_game_update,
+            dukkan_setup::port_commands::launch_setup_updater,
+            dukkan_setup::port_commands::open_logs,
+            dukkan_setup::diagnostics::build_diagnostics,
+            dukkan_setup::port_commands::open_link,
+            dukkan_setup::port_commands::open_runtime_folder,
+            dukkan_setup::port_commands::pc_checks,
+            dukkan_setup::port_commands::pc_fix,
+            dukkan_setup::port_commands::pc_fix_batch,
+            dukkan_setup::port_commands::find_saves,
+            dukkan_setup::port_commands::import_saves,
+            dukkan_setup::port_commands::activation_status,
+            dukkan_setup::port_commands::open_whatsapp_reset,
+            dukkan_setup::port_commands::backup_saves,
+            dukkan_setup::port_commands::restore_saves,
+            dukkan_setup::mods::mods_list,
+            dukkan_setup::mods::mods_set_all_off,
+            dukkan_setup::mods::mods_enable,
+            dukkan_setup::mods::mods_enable_many,
+            dukkan_setup::mods::mods_disable,
+            dukkan_setup::mods::mods_disable_many,
+            dukkan_setup::mods::mods_remove,
+            dukkan_setup::mods::mods_remove_with_dependents,
+            dukkan_setup::mods::mods_add,
+            dukkan_setup::mods::mods_set_order,
+            dukkan_setup::mods::mods_open_folder,
+            dukkan_setup::mods::mods_standard_available,
+            dukkan_setup::mods::mods_restore_standard_mod,
+            dukkan_setup::mods::builtin_menus_list,
+            dukkan_setup::mods::builtin_menu_set_enabled,
+            dukkan_setup::mod_catalog::mod_catalog_list,
+            dukkan_setup::mod_catalog::mod_catalog_install,
+            dukkan_setup::mod_catalog::mod_catalog_set_enabled,
+            dukkan_setup::mod_catalog::mod_catalog_remove,
+            dukkan_setup::mod_catalog::mod_catalog_open_source,
+            dukkan_setup::mod_health::mod_catalog_health,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Dukkan Games Setup");
+        .expect("error while running DukkanGames Launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_launch_mode;
+
+    #[test]
+    fn resolve_launch_mode_respects_flags_and_onboarding() {
+        assert_eq!(resolve_launch_mode(false, false, false), "wizard");
+        assert_eq!(resolve_launch_mode(false, false, true), "full");
+        assert_eq!(resolve_launch_mode(true, false, false), "quick-play");
+        assert_eq!(resolve_launch_mode(true, false, true), "quick-play");
+        assert_eq!(resolve_launch_mode(false, true, true), "wizard");
+        assert_eq!(resolve_launch_mode(false, true, false), "wizard");
+    }
 }

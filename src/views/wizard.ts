@@ -1,0 +1,1329 @@
+import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { open } from '@tauri-apps/plugin-dialog'
+import heroUrl from '../assets/gta-vi-hero.webp'
+import logoUrl from '../assets/logo.png'
+import { getLang, setLang } from '../i18n/index'
+import type {
+  ActivationStatus,
+  ArabicModStatus,
+  BatchFixReport,
+  DownloadOutcome,
+  DownloadProgress,
+  DriveInfo,
+  EngineEnsureResult,
+  ExistingFolderResult,
+  Hardware,
+  LmbPresetId,
+  LmbStateDto,
+  ManifestPreview,
+  Package,
+  PortActivationResult,
+  PreflightReport,
+  RuntimeProgress,
+  SetupCheck,
+  ShellViewContext,
+  SteamStatus,
+  VcppInstallResult,
+  VerifyRepairReport,
+} from '../types'
+
+const MANIFEST_URL = 'https://cdn.dukkangames.com/data/data-manifest.json'
+const BUY_CODE_URL = 'https://dukkangames.com/gta-vi'
+const FALLBACK_REQUIRED_BYTES = 250 * 1024 ** 3
+
+const esc = (v: string): string =>
+  v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] ?? c))
+
+const bdi = (v: string): string => `<bdi dir="ltr" class="ltr-isolate">${esc(v)}</bdi>`
+
+const formatBidiTokens = (v: string): string =>
+  esc(v).replace(
+    /([A-Za-z0-9][A-Za-z0-9+.\-:_/\\()]*(?:[ \t]+[A-Za-z0-9+.\-:_/\\()]+)*)/g,
+    (match) => {
+      const trimmed = match.trim()
+      if (!/[A-Za-z]/.test(trimmed) && !/\\/.test(trimmed)) return match
+      return `<bdi dir="ltr" class="ltr-isolate">${trimmed}</bdi>`
+    },
+  )
+
+const fmtSize = (bytes: number): string => {
+  const safe = Math.max(0, bytes)
+  if (safe >= 1024 ** 4) return `${(safe / 1024 ** 4).toFixed(1)} TB`
+  return `${(safe / 1024 ** 3).toFixed(1)} GB`
+}
+
+const fmtEta = (sec: number | null | undefined, isAr: boolean): string => {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return ''
+  const mins = Math.floor(sec / 60)
+  const rem = Math.floor(sec % 60)
+  if (mins >= 60) return isAr ? `${Math.floor(mins / 60)}س ${mins % 60}د` : `${Math.floor(mins / 60)}h ${mins % 60}m`
+  if (mins > 0) return isAr ? `${mins}د ${rem}ث` : `${mins}m ${rem}s`
+  return isAr ? `${rem}ث` : `${rem}s`
+}
+
+const ICON_MIN = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M2 6h8"/></svg>`
+const ICON_CLOSE = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>`
+const ICON_ARROW_RIGHT = `<svg class="vc-icon-flip-rtl" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`
+const ICON_ARROW_LEFT = `<svg class="vc-icon-flip-rtl" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>`
+const ICON_PLAY = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>`
+
+const TIERS: Array<{ id: Exclude<LmbPresetId, 'custom'>; en: string; ar: string; descEn: string; descAr: string; memTag?: string }> = [
+  { id: 'ultra_low_6gb', en: 'Ultra-Low', ar: 'منخفض جداً', memTag: '6 GB', descEn: 'Safe 6 GB VRAM · FG 2x · 1080p', descAr: 'ذاكرة 6 GB · توليد الإطارات 2x · 1080p' },
+  { id: 'low_spec_8gb', en: 'Low-Spec', ar: 'مواصفات اقتصادية', memTag: '8 GB', descEn: 'Safe VRAM · 1080p · Smooth Baseline', descAr: 'حماية الذاكرة · 1080p · أداء مستقر' },
+  { id: 'series_s', en: 'Xbox Series S', ar: 'Xbox Series S', descEn: 'Balanced · 1080p · Smart Detail', descAr: 'متوازن · 1080p · تفاصيل ذكية' },
+  { id: 'series_x', en: 'Xbox Series X', ar: 'Xbox Series X', descEn: 'Quality · Crisp Reflections & World', descAr: 'جودة عالية · انعكاسات وعالم واضح' },
+  { id: 'ps5_pro', en: 'PS5 Pro', ar: 'PS5 Pro', descEn: 'Ultra High · Enhanced RT & Clarity', descAr: 'جودة فائقة · تتبع أشعة ووضوح أعلى' },
+  { id: 'high_end_pc', en: 'High-End PC', ar: 'حاسوب فائق', descEn: 'Maximum Fidelity · Best Visuals', descAr: 'أقصى جودة رسومية وتفاصيل' },
+]
+
+const VALID_TIER_IDS = new Set<string>(TIERS.map((t) => t.id))
+
+const normalizeTierId = (raw?: string | null): Exclude<LmbPresetId, 'custom'> | null => {
+  const norm = (raw ?? '').trim().toLowerCase()
+  if (VALID_TIER_IDS.has(norm)) return norm as Exclude<LmbPresetId, 'custom'>
+  return null
+}
+
+let savedWizardStep: number | null = null
+
+export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): () => void {
+  let disposed = false
+  let step = savedWizardStep ?? 1
+  let existingGameDetected = Boolean(ctx.launchModeInfo?.existingGameDetected)
+  let activationValid = Boolean(ctx.launchModeInfo?.hasValidReceipt)
+  let showAltCodeInput = !activationValid
+  let pcCheckDone = false
+  let codeDraft = ''
+  let statusMsg = ''
+  let statusKind: 'info' | 'ok' | 'warn' | 'err' = 'info'
+  let busy = false
+
+  let drives: DriveInfo[] = []
+  let selectedRoot = ''
+  let targetGameDir = ctx.config.paths.gameDir || ''
+  let manifestTotalBytes = FALLBACK_REQUIRED_BYTES
+  let preflight: PreflightReport | null = null
+  let existingFolderWarning = ''
+  let verifiedExistingOnHdd = false
+
+  let dlProgress: DownloadProgress | null = null
+  let dlRunning = false
+  let dlPausePending = false
+  let dlDone = existingGameDetected
+  let redlConfirmStep: 0 | 1 | 2 = 0
+  let pendingNavStep: number | null = null
+  let showPauseBackConfirm = false
+  let runtimeStatusMsg = ''
+
+  let hw: Hardware | null = null
+  let existingLmb = false
+  let optOptimize = true
+  let recommendedTier: Exclude<LmbPresetId, 'custom'> = 'low_spec_8gb'
+  let selectedTier: Exclude<LmbPresetId, 'custom'> = 'low_spec_8gb'
+  let optSteam = false
+  let steam: SteamStatus = { installed: false, running: false, added: false, steamPath: null, userCount: 0 }
+  let runtimes: Package[] = []
+  let prepBusy = false
+  let prepMsg = ''
+  let prepPct: number | null = null
+  let prepDone = false
+  let prepError = false
+
+  let unlistenProgress: UnlistenFn | null = null
+  let unlistenRt: UnlistenFn | null = null
+  let unlistenEngine: UnlistenFn | null = null
+
+  const canVisitStep = (n: number): boolean => {
+    if (n === 1) return true
+    if (n === 2) return activationValid
+    if (n === 3) {
+      return (
+        activationValid &&
+        Boolean(targetGameDir) &&
+        (Boolean(preflight?.canProceed) || existingGameDetected || verifiedExistingOnHdd)
+      )
+    }
+    if (n === 4) return activationValid && (dlDone || existingGameDetected)
+    return false
+  }
+
+  const getWin = () => {
+    try {
+      return getCurrentWindow()
+    } catch {
+      return null
+    }
+  }
+
+  const deriveDriveKind = (d: DriveInfo): 'ssd' | 'hdd' | 'unknown' => {
+    const raw = (d.driveKind ?? '').trim().toLowerCase()
+    if (raw === 'ssd' || raw === 'hdd' || raw === 'unknown') return raw
+    return d.isSsd ? 'ssd' : 'unknown'
+  }
+
+  const matchSelectedRootFromDir = (dir: string) => {
+    if (!dir || drives.length === 0) return
+    const lower = dir.toLowerCase()
+    const match = drives.find((d) => lower.startsWith((d.rootPath || d.letter).toLowerCase()))
+    if (match) selectedRoot = match.rootPath || match.letter
+  }
+
+  const patchDlProgressInPlace = () => {
+    if (step !== 3) return
+    const isAr = getLang() === 'ar'
+    const pct =
+      dlProgress && dlProgress.totalBytes > 0
+        ? Math.min(100, Math.round((dlProgress.bytesDone / dlProgress.totalBytes) * 100))
+        : dlDone
+          ? 100
+          : 0
+    const mbps = dlProgress && dlProgress.speedBps > 0 ? `${(dlProgress.speedBps / (1024 * 1024)).toFixed(1)} MB/s` : '—'
+    const pctEl = container.querySelector<HTMLElement>('#wizDlPct')
+    if (pctEl) pctEl.innerHTML = bdi(`${pct}%`)
+    const bytesEl = container.querySelector<HTMLElement>('#wizDlBytes')
+    if (bytesEl) {
+      bytesEl.innerHTML = dlProgress ? bdi(`${fmtSize(dlProgress.bytesDone)} / ${fmtSize(dlProgress.totalBytes)}`) : bdi('0.0 GB')
+    }
+    const speedEl = container.querySelector<HTMLElement>('#wizDlSpeed')
+    if (speedEl) speedEl.innerHTML = bdi(mbps)
+    const etaEl = container.querySelector<HTMLElement>('#wizDlEta')
+    if (etaEl) etaEl.textContent = fmtEta(dlProgress?.etaSeconds, isAr)
+    const fillEl = container.querySelector<HTMLElement>('#wizDlFill')
+    if (fillEl) fillEl.style.width = `${pct}%`
+    const fileEl = container.querySelector<HTMLElement>('#wizDlFile')
+    if (fileEl) {
+      fileEl.textContent = dlProgress?.currentFile
+        ? dlProgress.currentFile
+        : dlDone
+          ? isAr ? 'اكتمل التحميل والتجهيز!' : 'Download & runtime setup complete!'
+          : isAr ? 'اضغط بدء التحميل للمتابعة.' : 'Press Start Download to begin.'
+    }
+  }
+
+  const patchPrepInPlace = () => {
+    if (step !== 4) return
+    const msgEl = container.querySelector<HTMLElement>('#wizPrepMsg')
+    if (msgEl) {
+      msgEl.textContent = prepMsg
+      msgEl.style.color = prepDone ? '#a7f3d0' : prepError ? '#fca5a5' : '#bae6fd'
+    }
+    const fillEl = container.querySelector<HTMLElement>('#wizPrepFill')
+    if (fillEl) fillEl.style.width = `${prepPct ?? 35}%`
+  }
+
+  const refreshPreflight = async (dir: string) => {
+    if (!dir) return
+    try {
+      preflight = await invoke<PreflightReport>('run_preflight', {
+        targetDir: dir,
+        manifestUrl: MANIFEST_URL,
+        fallbackTotalBytes: manifestTotalBytes,
+      })
+      pcCheckDone = Boolean(preflight)
+    } catch (err) {
+      preflight = null
+      pcCheckDone = false
+      statusKind = 'err'
+      statusMsg = getLang() === 'ar' ? `تعذّر فحص القرص: ${String(err)}` : `Could not check drive: ${String(err)}`
+    }
+    if (!disposed) render()
+  }
+
+  const selectDriveRoot = async (rootPath: string) => {
+    selectedRoot = rootPath
+    existingFolderWarning = ''
+    verifiedExistingOnHdd = false
+    statusMsg = ''
+    try {
+      const layout = await invoke<{ gameDir?: string }>('derive_target_layout', { selectedPath: rootPath })
+      if (layout?.gameDir) {
+        targetGameDir = layout.gameDir
+        ctx.setConfig({ ...ctx.config, paths: { ...ctx.config.paths, gameDir: targetGameDir } })
+        await ctx.saveConfig().catch(() => undefined)
+      }
+    } catch {
+      targetGameDir = rootPath
+    }
+    render()
+    void refreshPreflight(targetGameDir)
+  }
+
+  const verifyExistingFolderAtTarget = async () => {
+    if (!targetGameDir || busy) return
+    const isAr = getLang() === 'ar'
+    busy = true
+    statusMsg = ''
+    render()
+    try {
+      const res = await invoke<ExistingFolderResult>('verify_existing_folder', {
+        targetDir: targetGameDir,
+        manifestUrl: MANIFEST_URL,
+      })
+      if (res.cancelled) {
+        statusKind = 'info'
+        statusMsg = isAr ? 'تم إلغاء الفحص.' : 'Verification cancelled.'
+      } else if (res.ok) {
+        existingGameDetected = true
+        dlDone = true
+        verifiedExistingOnHdd = res.driveKind === 'hdd'
+        existingFolderWarning = (isAr ? res.warningAr : res.warningEn) || ''
+        statusKind = existingFolderWarning ? 'warn' : 'ok'
+        statusMsg = existingFolderWarning || (isAr ? res.messageAr : res.messageEn)
+      } else {
+        existingFolderWarning = (isAr ? res.warningAr : res.warningEn) || ''
+        statusKind = 'err'
+        statusMsg = isAr ? res.messageAr : res.messageEn
+      }
+    } catch (err) {
+      statusKind = 'err'
+      statusMsg = String(err)
+    } finally {
+      busy = false
+      if (!disposed) render()
+    }
+  }
+
+  const prepareEverything = async (): Promise<boolean> => {
+    if (prepBusy || disposed) return false
+    prepBusy = true
+    prepDone = false
+    prepError = false
+    prepPct = 10
+    const isAr = getLang() === 'ar'
+    try {
+      // 1. Ensure verified v3-compatible DukkanGamesEngine.exe is installed first.
+      prepMsg = isAr ? 'جارٍ التحقق من محرك اللعبة…' : 'Checking game engine…'
+      render()
+      const eng = await invoke<EngineEnsureResult>('engine_ensure_installed', { config: ctx.config })
+      if (!eng?.ready || !eng.exePath) {
+        throw new Error(
+          isAr ? 'تعذّر تجهيز محرك اللعبة المعتمد.' : 'Could not verify or install the game engine.',
+        )
+      }
+      if (eng.exePath !== ctx.config.paths.larpExe) {
+        ctx.setConfig({
+          ...ctx.config,
+          paths: { ...ctx.config.paths, larpExe: eng.exePath },
+        })
+        await ctx.saveConfig().catch(() => undefined)
+      }
+
+      // 2. Download & verify ALL required runtimes.
+      runtimes = await invoke<Package[]>('runtime_status', { larpExe: ctx.config.paths.larpExe })
+      const missingRt = runtimes.filter((r) => !r.optional && r.status !== 'Verified')
+      if (missingRt.length > 0) {
+        prepMsg = isAr
+          ? `جارٍ تحميل ${missingRt.length} حزم تشغيل ورسوميات أساسية…`
+          : `Downloading ${missingRt.length} required runtime pack(s)…`
+        patchPrepInPlace()
+        runtimes = await invoke<Package[]>('install_runtimes', {
+          larpExe: ctx.config.paths.larpExe,
+          id: null,
+        })
+        const stillMissing = runtimes.filter((r) => !r.optional && r.status !== 'Verified')
+        if (stillMissing.length > 0) {
+          throw new Error(
+            isAr
+              ? `تعذر التحقق من ${stillMissing.length} حزم تشغيل أساسية (${stillMissing.map((r) => r.title || r.id).join(', ')}).`
+              : `Could not verify ${stillMissing.length} required runtime(s): ${stillMissing.map((r) => r.title || r.id).join(', ')}.`,
+          )
+        }
+      }
+
+      // 3. Install VC++ Redistributable if preflight flagged it.
+      if (!preflight && targetGameDir) {
+        await refreshPreflight(targetGameDir).catch(() => undefined)
+      }
+      const needsVc = preflight?.checks?.some((c) => c.id.toLowerCase().includes('vcpp') && c.level !== 'green')
+      if (needsVc) {
+        prepMsg = isAr ? 'جارٍ تثبيت حزمة Microsoft Visual C++…' : 'Installing Microsoft Visual C++ Runtime…'
+        patchPrepInPlace()
+        const vcRes = await invoke<VcppInstallResult>('install_vcpp_runtime')
+        if (vcRes.cancelled) {
+          throw new Error(isAr ? vcRes.messageAr : vcRes.messageEn)
+        } else if (!vcRes.ok) {
+          throw new Error(isAr ? vcRes.messageAr : vcRes.messageEn)
+        } else if (vcRes.rebootRecommended) {
+          prepMsg = isAr ? vcRes.messageAr : vcRes.messageEn
+          patchPrepInPlace()
+        }
+      }
+
+      // 4. Apply safe non-reboot PC health fixes.
+      prepMsg = isAr ? 'جارٍ تطبيق إصلاحات النظام الآمنة…' : 'Applying safe PC health fixes…'
+      patchPrepInPlace()
+      const checks = await invoke<SetupCheck[]>('pc_checks', {
+        config: ctx.config,
+        console: ctx.config.launch.console || null,
+        texture: null,
+      })
+      const safeIds = checks
+        .filter((c) => c.status !== 'ok' && c.fix && !c.reboot && !['driver', 'preset', 'nvprofile'].includes(c.id))
+        .map((c) => c.id)
+      if (safeIds.length > 0) {
+        const batch = await invoke<BatchFixReport>('pc_fix_batch', { config: ctx.config, ids: safeIds })
+        if (batch?.failed && batch.failed.length > 0) {
+          const names = batch.failed.map((f) => `${f.id}: ${f.error}`).join(', ')
+          throw new Error(
+            isAr ? `تعذّر تطبيق بعض الإصلاحات الآمنة (${names}).` : `Some PC fixes failed (${names}).`,
+          )
+        }
+      }
+
+      // 5. Always pre-install Arabic localization pack on disk (default English/off until toggled).
+      const desiredArabicMode =
+        ctx.config.arabicMode === 'full' || ctx.config.arabicMode === 'subtitles'
+          ? ctx.config.arabicMode
+          : 'off'
+      const desiredArabicFont = ctx.config.arabicFont || 'ibm_plex'
+      const arStatus = await invoke<ArabicModStatus>('arabic_mod_status', {
+        larpExe: ctx.config.paths.larpExe,
+        fallbackFont: desiredArabicFont,
+      })
+      if (
+        !arStatus.installed ||
+        arStatus.missingCount > 0 ||
+        arStatus.activeMode !== desiredArabicMode ||
+        arStatus.activeFont !== desiredArabicFont
+      ) {
+        prepMsg = isAr
+          ? 'جارٍ تجهيز حزمة التعريب (جاهزة للتفعيل في أي وقت)…'
+          : 'Pre-installing Arabic language pack (ready to toggle anytime)…'
+        patchPrepInPlace()
+        await invoke('set_arabic_mod', {
+          larpExe: ctx.config.paths.larpExe,
+          mode: desiredArabicMode,
+          font: desiredArabicFont,
+          downloadIfMissing: true,
+          preinstallPack: true,
+        })
+      }
+
+      prepDone = true
+      prepError = false
+      prepPct = 100
+      prepMsg = isAr
+        ? 'تم تجهيز جميع الحزم والتعريفات والإصلاحات بنجاح!'
+        : 'All required runtimes, drivers & PC checks are ready!'
+      return true
+    } catch (err) {
+      prepDone = false
+      prepError = true
+      prepPct = null
+      prepMsg = isAr ? `فشل التجهيز: ${String(err)}` : `Preparation failed: ${String(err)}`
+      return false
+    } finally {
+      prepBusy = false
+      if (!disposed) render()
+    }
+  }
+
+  const goToStep = (n: number) => {
+    if (disposed || busy || prepBusy || n < 1 || n > 4 || n === step) return
+    if (!canVisitStep(n)) return
+    if (step === 3 && dlRunning && n < 3) {
+      pendingNavStep = n
+      showPauseBackConfirm = true
+      render()
+      return
+    }
+    showPauseBackConfirm = false
+    pendingNavStep = null
+    step = n
+    statusMsg = ''
+    if (step === 2 && targetGameDir && !preflight) {
+      void refreshPreflight(targetGameDir)
+    }
+    render()
+  }
+
+  const finishOnboarding = async (launchNow: boolean) => {
+    if (busy || prepBusy) return
+    const isAr = getLang() === 'ar'
+    if (launchNow && !prepDone) {
+      const ok = await prepareEverything()
+      if (!ok) {
+        statusKind = 'err'
+        statusMsg = isAr
+          ? 'تعذر إكمال تجهيز الجهاز. راجع الخطأ أعلاه واضغط إعادة المحاولة.'
+          : 'PC preparation failed. Review the error above and click Retry.'
+        if (!disposed) render()
+        return
+      }
+    }
+    busy = true
+    statusMsg = ''
+    render()
+    try {
+      const shouldApplyOptimize = launchNow && optOptimize
+      const res = await invoke<{ steamWarning?: string | null }>('complete_onboarding', {
+        applyOptimize: shouldApplyOptimize,
+        tierId: shouldApplyOptimize ? selectedTier : null,
+        overwriteExistingLmb: launchNow && optOptimize,
+        createShortcut: true,
+        addToSteam: launchNow && optSteam && steam.installed,
+      })
+      if (!existingLmb && !existingGameDetected) {
+        try {
+          localStorage.setItem('dukkan.whatsNew.v3.seen', '1')
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+      const boot = await invoke<{ config?: typeof ctx.config }>('bootstrap').catch(() => null)
+      if (boot?.config) {
+        ctx.setConfig(boot.config)
+      } else {
+        ctx.setConfig({
+          ...ctx.config,
+          onboardingCompleted: true,
+          hardwareTier: shouldApplyOptimize ? selectedTier : ctx.config.hardwareTier,
+          autoTuneMode: (shouldApplyOptimize ? selectedTier : ctx.config.autoTuneMode) as typeof ctx.config.autoTuneMode,
+        })
+      }
+      if (res?.steamWarning) {
+        statusKind = 'warn'
+        statusMsg = String(res.steamWarning)
+      }
+      await ctx.switchAppMode('full')
+    } catch (err) {
+      statusKind = 'err'
+      statusMsg = isAr ? `تعذر إنهاء الإعداد: ${String(err)}` : `Could not finish setup: ${String(err)}`
+    } finally {
+      busy = false
+      if (!disposed) render()
+    }
+  }
+
+  const renderStepContent = (isAr: boolean): string => {
+    if (step === 1) {
+      return `
+        <div class="wiz-stage-scroll">
+          <div>
+            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 1 من 4' : 'Step 1 of 4'}</span>
+            <h1 style="margin-top:8px;">${isAr ? 'أدخل رمز التفعيل' : 'Enter Your Activation Code'}</h1>
+            <p class="wiz-lead">${isAr ? 'الصق رمز DKN الذي وصلك من طلبك في دكّان الألعاب أو عبر واتساب.' : 'Paste the DKN code from your Dukkan Games order or WhatsApp.'}</p>
+          </div>
+          ${
+            activationValid
+              ? `<div class="wiz-banner is-ok" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                  <span>✓ ${isAr ? 'تم التحقق من التفعيل على هذا الجهاز — يمكنك المتابعة مباشرة.' : 'Activation verified on this PC — ready to continue.'}</span>
+                  <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizToggleAltCode">${showAltCodeInput ? (isAr ? 'إخفاء الحقل' : 'Hide input') : (isAr ? 'استخدام رمز آخر' : 'Use a different code')}</button>
+                </div>`
+              : ''
+          }
+          ${
+            !activationValid || showAltCodeInput
+              ? `<div class="vc-card" style="display:flex;flex-direction:column;gap:12px;">
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <input type="text" dir="ltr" class="wiz-code-input" id="wizCodeInput" placeholder="DKN-XXXX-XXXX-XXXX" value="${esc(codeDraft)}" autocomplete="off" spellcheck="false" />
+                    <button type="button" class="vc-btn vc-btn-ghost" id="wizPasteBtn" ${busy ? 'disabled' : ''}>${isAr ? 'لصق' : 'Paste'}</button>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizBuyBtn">${isAr ? 'لا تملك رمزاً؟ اشترِ كود (5 دنانير)' : 'Need a code? Buy 1-PC Code (5 JOD)'}</button>
+                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizWaBtn">${isAr ? 'مساعدة واتساب' : 'WhatsApp Help'}</button>
+                  </div>
+                </div>`
+              : ''
+          }
+          ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : statusKind === 'ok' ? ' is-ok' : ''}">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
+        </div>
+        <div class="wiz-footer">
+          <span style="font-size:12px;color:#94a3b8;">${activationValid ? (isAr ? '✓ تم التحقق من التفعيل على هذا الجهاز.' : '✓ Activation verified on this PC.') : (isAr ? 'التفعيل يُحفظ تلقائياً على جهازك.' : 'Activation stays saved permanently on this PC.')}</span>
+          <div style="display:flex;gap:8px;align-items:center;">
+            ${
+              activationValid
+                ? `${showAltCodeInput ? `<button type="button" class="vc-btn vc-btn-ghost" id="wizActivateBtn" ${busy ? 'disabled' : ''}>${busy ? (isAr ? 'جارٍ التحقق…' : 'Checking…') : (isAr ? 'تحديث الرمز' : 'Verify New Code')}</button>` : ''}
+                   <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext1" ${busy ? 'disabled' : ''}><span>${isAr ? 'متابعة' : 'Continue'}</span>${ICON_ARROW_RIGHT}</button>`
+                : `<button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizActivateBtn" ${busy ? 'disabled' : ''}><span>${busy ? (isAr ? 'جارٍ التحقق…' : 'Checking…') : (isAr ? 'تفعيل والمتابعة' : 'Activate & Continue')}</span>${busy ? '' : ICON_ARROW_RIGHT}</button>`
+            }
+          </div>
+        </div>
+      `
+    }
+
+    if (step === 2) {
+      const checks = preflight?.checks ?? []
+      const selectedDrive = drives.find((d) => (d.rootPath || d.letter).toLowerCase() === selectedRoot.toLowerCase())
+      const selectedDriveKind = selectedDrive ? deriveDriveKind(selectedDrive) : ''
+      const hddBlocked = Boolean(preflight && !preflight.canProceed && !existingGameDetected && !verifiedExistingOnHdd)
+      const isConfirmedHddBlock =
+        hddBlocked &&
+        (selectedDriveKind === 'hdd' ||
+          checks.some((c) => c.id.toLowerCase().includes('drive') && c.level === 'red'))
+      const canContinueStep2 =
+        Boolean(targetGameDir) &&
+        Boolean(preflight?.canProceed || existingGameDetected || verifiedExistingOnHdd)
+
+      return `
+        <div class="wiz-stage-scroll is-step2">
+          <div>
+            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 2 من 4' : 'Step 2 of 4'}</span>
+            <h1 style="margin-top:4px;">${isAr ? 'فحص الجهاز واختيار القرص' : 'PC Check & Pick Your SSD'}</h1>
+            <p class="wiz-lead">${isAr ? formatBidiTokens('اختر قرص SSD بمساحة كافية وسيتم تنظيم ملفات اللعبة تلقائياً.') : 'Choose a fast SSD with enough free space — we organize everything for you.'}</p>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <strong style="font-size:12.5px;">${isAr ? 'اختر قرص التثبيت' : 'Choose Install Drive'}</strong>
+            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizBrowseBtn" ${busy ? 'disabled' : ''}>${isAr ? 'اختيار مجلد يدوياً…' : 'Browse custom folder…'}</button>
+          </div>
+          <div class="wiz-drive-grid">
+            ${drives
+              .map((d) => {
+                const root = d.rootPath || d.letter
+                const kind = deriveDriveKind(d)
+                const badgeCls = kind === 'ssd' ? 'vc-badge-ok' : kind === 'hdd' ? 'vc-badge-danger' : 'vc-badge-warn'
+                const badgeLabel =
+                  kind === 'ssd'
+                    ? 'SSD'
+                    : kind === 'hdd'
+                      ? 'HDD'
+                      : isAr ? 'غير مؤكد' : 'SSD?'
+                const active =
+                  selectedRoot.toLowerCase() === root.toLowerCase() ||
+                  (targetGameDir && targetGameDir.toLowerCase().startsWith(root.toLowerCase()))
+                return `<button type="button" class="wiz-drive-card${active ? ' is-active' : ''}" data-wiz-drive="${esc(root)}" ${busy ? 'disabled' : ''}>
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                    <strong style="font-size:12.5px;">${bdi(d.letter || root)}</strong>
+                    <span class="vc-badge ${badgeCls}" style="font-size:10px;padding:1px 6px;">${kind === 'unknown' ? esc(badgeLabel) : bdi(badgeLabel)}</span>
+                  </div>
+                  <span style="font-size:11px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(d.label || (isAr ? 'قرص محلي' : 'Local Drive'))}</span>
+                  <span style="font-size:11px;color:#94a3b8;">${bdi(fmtSize(d.freeBytes))} ${isAr ? 'متاحة' : 'free'}</span>
+                </button>`
+              })
+              .join('')}
+          </div>
+          ${targetGameDir ? `<div class="wiz-banner" style="padding:6px 10px;font-size:11.5px;">${isAr ? 'مجلد اللعبة:' : 'Game Folder:'} ${bdi(targetGameDir)}</div>` : ''}
+          ${
+            isConfirmedHddBlock
+              ? `<div class="wiz-banner is-err" style="padding:7px 10px;font-size:11.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                  <span>${isAr ? formatBidiTokens('التحميل الجديد يتطلب قرص SSD ولا يمكن المتابعة على HDD. إذا كانت اللعبة موجودة لديك مسبقاً يمكنك فحص المجلد.') : 'New downloads require an SSD and cannot continue on HDD. If your game is already here, verify the existing folder.'}</span>
+                  <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizVerifyExistingBtn" ${busy ? 'disabled' : ''}>${isAr ? 'فحص مجلد موجود' : 'Verify existing folder'}</button>
+                </div>`
+              : existingFolderWarning
+                ? `<div class="wiz-banner is-warn" style="padding:7px 10px;font-size:11.5px;">${isAr ? formatBidiTokens(existingFolderWarning) : esc(existingFolderWarning)}</div>`
+                : ''
+          }
+          ${
+            checks.length > 0
+              ? `<div class="wiz-check-grid">
+                  ${checks
+                    .map((c) => {
+                      const cls = c.level === 'green' ? 'vc-badge-ok' : c.level === 'yellow' ? 'vc-badge-warn' : 'vc-badge-danger'
+                      const needsVc = c.id.toLowerCase().includes('vcpp') && c.level !== 'green'
+                      const title = isAr ? c.titleAr : c.titleEn
+                      return `<div class="wiz-check-row">
+                        <span title="${esc(title)}">${isAr ? formatBidiTokens(title) : esc(title)}</span>
+                        <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+                          ${needsVc ? `<button type="button" class="vc-btn vc-btn-primary vc-btn-sm" style="padding:2px 8px;font-size:10.5px;" id="wizInstallVcBtn" ${busy ? 'disabled' : ''}>${isAr ? 'تثبيت' : 'Install'}</button>` : ''}
+                          <span class="vc-badge ${cls}" style="font-size:10px;padding:1px 6px;">${esc(c.level === 'green' ? (isAr ? 'ممتاز' : 'Ready') : c.level === 'yellow' ? (isAr ? 'ملاحظة' : 'Check') : (isAr ? 'يحتاج إجراء' : 'Action'))}</span>
+                        </div>
+                      </div>`
+                    })
+                    .join('')}
+                </div>`
+              : ''
+          }
+          ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : statusKind === 'ok' ? ' is-ok' : ''}" style="padding:6px 10px;font-size:11.5px;">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
+        </div>
+        <div class="wiz-footer">
+          <button type="button" class="vc-btn vc-btn-ghost" id="wizBack2" ${busy ? 'disabled' : ''}>${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
+          <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext2" ${!canContinueStep2 || busy ? 'disabled' : ''}><span>${isAr ? 'متابعة إلى التحميل' : 'Continue to Download'}</span>${ICON_ARROW_RIGHT}</button>
+        </div>
+      `
+    }
+
+    if (step === 3) {
+      const pct =
+        dlProgress && dlProgress.totalBytes > 0
+          ? Math.min(100, Math.round((dlProgress.bytesDone / dlProgress.totalBytes) * 100))
+          : dlDone
+            ? 100
+            : 0
+      const mbps = dlProgress && dlProgress.speedBps > 0 ? `${(dlProgress.speedBps / (1024 * 1024)).toFixed(1)} MB/s` : '—'
+      return `
+        <div class="wiz-stage-scroll">
+          <div>
+            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 3 من 4' : 'Step 3 of 4'}</span>
+            <h1 style="margin-top:8px;">${isAr ? 'تحميل اللعبة وتجهيز المكوّنات الأساسية' : 'Download Game & Essential Runtimes'}</h1>
+            <p class="wiz-lead">${isAr ? 'تحميل سريع وآمن مع إمكانية الإيقاف والاستئناف في أي وقت.' : 'Automatic high-speed download with safe pause & resume anytime.'}</p>
+          </div>
+          <div class="vc-card" style="display:flex;flex-direction:column;gap:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;">
+              <strong id="wizDlPct" style="font-size:32px;">${bdi(`${pct}%`)}</strong>
+              <div style="display:flex;gap:12px;font-size:12.5px;color:#cbd5e1;">
+                <span id="wizDlBytes">${dlProgress ? bdi(`${fmtSize(dlProgress.bytesDone)} / ${fmtSize(dlProgress.totalBytes)}`) : bdi('0.0 GB')}</span>
+                <span id="wizDlSpeed" style="color:#38bdf8;font-weight:700;">${bdi(mbps)}</span>
+                <span id="wizDlEta">${esc(fmtEta(dlProgress?.etaSeconds, isAr))}</span>
+              </div>
+            </div>
+            <div class="vc-progress-track"><div class="vc-progress-fill" id="wizDlFill" style="width:${pct}%"></div></div>
+            <span id="wizDlFile" style="font-size:12px;color:#94a3b8;">${esc(dlProgress?.currentFile ? dlProgress.currentFile : dlDone ? (isAr ? 'اكتمل التحميل والتجهيز!' : 'Download & runtime setup complete!') : (isAr ? 'اضغط بدء التحميل للمتابعة.' : 'Press Start Download to begin.'))}</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              ${
+                dlRunning
+                  ? `<button type="button" class="vc-btn vc-btn-danger" id="wizPauseDl" ${dlPausePending ? 'disabled' : ''}>${dlPausePending ? (isAr ? 'جارٍ الإيقاف…' : 'Pausing…') : (isAr ? 'إيقاف مؤقت' : 'Pause')}</button>`
+                  : existingGameDetected || dlDone
+                    ? `<button type="button" class="vc-btn vc-btn-primary" id="wizVerifyFilesBtn" ${busy ? 'disabled' : ''}>${isAr ? 'فحص الملفات' : 'Verify Files'}</button>
+                       <button type="button" class="vc-btn vc-btn-ghost" id="wizRedlBtn" ${busy ? 'disabled' : ''}>${isAr ? 'إعادة تحميل اللعبة' : 'Re-download Game'}</button>`
+                    : `<button type="button" class="vc-btn vc-btn-primary" id="wizStartDl" ${busy ? 'disabled' : ''}>${isAr ? 'بدء / استئناف التحميل' : 'Start / Resume Download'}</button>`
+              }
+            </div>
+            ${
+              showPauseBackConfirm && dlRunning
+                ? `<div class="wiz-banner is-warn" style="display:flex;flex-direction:column;gap:8px;">
+                    <span>${isAr ? 'التحميل جارٍ حالياً. هل تريد إيقافه مؤقتاً والرجوع للخطوة السابقة؟' : 'Download is currently running. Pause it and go back?'}</span>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                      <button type="button" class="vc-btn vc-btn-danger vc-btn-sm" id="wizConfirmPauseBack">${isAr ? 'إيقاف مؤقت والرجوع' : 'Pause & Go Back'}</button>
+                      <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizCancelPauseBack">${isAr ? 'البقاء هنا' : 'Stay Here'}</button>
+                    </div>
+                  </div>`
+                : ''
+            }
+            ${
+              !dlRunning && redlConfirmStep === 1
+                ? `<div class="wiz-banner is-err" style="display:flex;flex-direction:column;gap:8px;">
+                    <span>${isAr ? formatBidiTokens('هل تريد إعادة تحميل ملفات اللعبة؟ لن يتم حذف ملفات الحفظ أو مجلد SavesVault أو bindings.ini أو controls.ini أو activation-receipt.json أبداً.') : 'Re-download game files? Your saves, SavesVault, bindings.ini, controls.ini, and activation-receipt.json will NEVER be deleted.'}</span>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                      <button type="button" class="vc-btn vc-btn-danger vc-btn-sm" id="wizRedlConfirm1">${isAr ? 'متابعة للتأكيد' : 'Continue to Confirm'}</button>
+                      <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizRedlCancel">${isAr ? 'إلغاء' : 'Cancel'}</button>
+                    </div>
+                  </div>`
+                : !dlRunning && redlConfirmStep === 2
+                  ? `<div class="wiz-banner is-err" style="display:flex;flex-direction:column;gap:8px;">
+                      <span>${isAr ? formatBidiTokens('تأكيد نهائي: سيتم بدء إعادة تحميل اللعبة الآن. تبقى ملفات الحفظ وSavesVault وbindings.ini وcontrols.ini وactivation-receipt.json محفوظة بالكامل.') : 'Final confirmation: Game re-download will begin now. Your saves, SavesVault, bindings.ini, controls.ini, and activation-receipt.json remain 100% untouched.'}</span>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <button type="button" class="vc-btn vc-btn-danger vc-btn-sm" id="wizRedlConfirm2">${isAr ? 'نعم، أعد تحميل اللعبة' : 'Yes, Re-download Game'}</button>
+                        <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizRedlCancel">${isAr ? 'إلغاء' : 'Cancel'}</button>
+                      </div>
+                    </div>`
+                  : ''
+            }
+          </div>
+          ${runtimeStatusMsg ? `<div class="wiz-banner is-ok">${isAr ? formatBidiTokens(runtimeStatusMsg) : esc(runtimeStatusMsg)}</div>` : ''}
+          ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : ' is-ok'}">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
+        </div>
+        <div class="wiz-footer">
+          <button type="button" class="vc-btn vc-btn-ghost" id="wizBack3">${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
+          <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext3" ${!canVisitStep(4) || dlRunning || busy ? 'disabled' : ''}><span>${isAr ? 'الخطوة الأخيرة' : 'Continue to Final Step'}</span>${ICON_ARROW_RIGHT}</button>
+        </div>
+      `
+    }
+
+    // Step 4 — Finish & Auto-Optimize
+    const vramGb = hw?.vramBytes ? `${(hw.vramBytes / 1024 ** 3).toFixed(1)} GB` : '—'
+    return `
+      <div class="wiz-stage-scroll" style="gap:8px;">
+        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div>
+            <span class="vc-badge vc-badge-ok">${existingGameDetected ? (isAr ? 'تم العثور على نسختك' : 'Existing Install Detected') : (isAr ? 'الخطوة الأخيرة' : 'Final Step')}</span>
+            <h1 style="margin:4px 0 2px;font-size:21px;">${isAr ? 'ضبط اللعبة وإنهاء الإعداد' : 'Optimize & Finish Setup'}</h1>
+            <p class="wiz-lead" style="font-size:12px;">${isAr ? 'اخترنا أفضل إعدادات لجهازك على دقة 1080p بدون لمس ملفات الحفظ أو الأزرار.' : 'We matched the best 1080p settings for your PC without touching saves or keybinds.'}</p>
+          </div>
+        </div>
+        <div class="wiz-banner" style="padding:6px 10px;font-size:11.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="vc-badge vc-badge-accent" style="font-size:10px;">${isAr ? formatBidiTokens('الجديد في v3.0.0') : "What's New in v3.0.0"}</span>
+          <span>${isAr ? 'ملفات الحفظ والأزرار محفوظة 100% — تجميع المظللات إلزامي عند أول تشغيل.' : 'Saves & keybinds stay 100% safe — shader compilation runs automatically on first launch.'}</span>
+        </div>
+        ${
+          existingGameDetected
+            ? `<div class="wiz-banner is-ok" style="padding:6px 10px;font-size:11.5px;">${isAr ? formatBidiTokens('تم العثور على نسخة GTA VI مثبتة مسبقاً — تم الحفاظ على ملفات الحفظ والأزرار والتفعيل 100%!') : 'Existing GTA VI install detected — your saves, keybinds, and activation are 100% preserved!'}</div>`
+            : ''
+        }
+        <div class="vc-card" style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;">
+            <strong>${bdi(hw?.gpu ?? (isAr ? 'جارٍ الكشف…' : 'Detecting GPU…'))}</strong>
+            <span style="color:#94a3b8;">${bdi(`VRAM ${vramGb}`)} · ${isAr ? `${bdi(String(hw?.logicalCores ?? '—'))} مسار` : bdi(`${hw?.logicalCores ?? '—'} threads`)}</span>
+          </div>
+          <div class="wiz-tier-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;">
+            ${TIERS.map((tier) => {
+              const isRec = recommendedTier === tier.id
+              const active = selectedTier === tier.id
+              const titleHtml = tier.memTag ? `${esc(isAr ? tier.ar : tier.en)} ${bdi(tier.memTag)}` : esc(isAr ? tier.ar : tier.en)
+              return `<button type="button" class="wiz-tier-card${active ? ' is-active' : ''}" data-wiz-tier="${tier.id}" aria-pressed="${active ? 'true' : 'false'}" style="padding:7px 9px;gap:2px;">
+                <span class="vc-badge vc-badge-ok" data-wiz-rec="${tier.id}" style="align-self:flex-start;font-size:9px;${isRec ? '' : 'display:none;'}">★ ${isAr ? 'الأنسب' : 'Best Fit'}</span>
+                <strong style="font-size:12px;">${titleHtml}</strong>
+                <small style="font-size:10.5px;">${isAr ? formatBidiTokens(tier.descAr) : esc(tier.descEn)}</small>
+              </button>`
+            }).join('')}
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:5px;">
+          <label class="wiz-check-option" style="padding:6px 10px;gap:8px;">
+            <input type="checkbox" id="wizOptOptimize"${optOptimize ? ' checked' : ''} />
+            <div style="font-size:12px;">
+              <strong>${existingLmb ? (isAr ? 'إعادة ضبط وتطبيق المستوى المختار' : 'Reset & apply selected preset') : (isAr ? 'تحسين GTA VI تلقائياً لجهازي' : 'Optimize GTA VI for my PC')}</strong>
+              <span style="font-size:11px;color:#94a3b8;margin-inline-start:6px;">${existingLmb ? (isAr ? 'اتركه غير مفعّل للاحتفاظ بإعدادات الرسوميات الحالية.' : 'Leave unchecked to keep your existing graphics settings.') : (isAr ? formatBidiTokens('DLSS وتوليد الإطارات على 1080p بدون لمس الحفظ أو الأزرار.') : 'DLSS & Frame Gen at 1080p — saves & keybinds untouched.')}</span>
+            </div>
+          </label>
+          <label class="wiz-check-option" style="padding:6px 10px;gap:8px;">
+            <input type="checkbox" id="wizOptShortcut" checked disabled />
+            <div style="font-size:12px;">
+              <strong>${isAr ? formatBidiTokens('إنشاء اختصار التشغيل السريع لـ Grand Theft Auto VI') : 'Create Grand Theft Auto VI Quick Play Icon'}</strong>
+              <span style="font-size:11px;color:#94a3b8;margin-inline-start:6px;">${isAr ? 'سطح المكتب وقائمة ابدأ.' : 'Desktop & Start Menu.'}</span>
+            </div>
+          </label>
+          <label class="wiz-check-option${!steam.installed ? ' is-disabled' : ''}" style="padding:6px 10px;gap:8px;">
+            <input type="checkbox" id="wizOptSteam"${optSteam ? ' checked' : ''} ${!steam.installed ? 'disabled' : ''} />
+            <div style="font-size:12px;">
+              <strong>${isAr ? formatBidiTokens('إضافة Grand Theft Auto VI إلى Steam') : 'Add Grand Theft Auto VI to Steam'}</strong>
+              <span style="font-size:11px;color:#94a3b8;margin-inline-start:6px;">${steam.installed ? (isAr ? 'غلاف اللعبة + نافذة التشغيل السريع.' : 'Custom cover art + Quick Play popup.') : (isAr ? 'Steam غير مثبت حالياً.' : 'Steam not detected.')}</span>
+            </div>
+          </label>
+        </div>
+        <div class="vc-card" style="display:flex;flex-direction:column;gap:6px;padding:9px 12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:12.5px;">${isAr ? 'تجهيز الجهاز الكامل' : 'Complete PC Preparation'}</strong>
+              <div style="font-size:11px;color:#94a3b8;">${isAr ? `${bdi('DLSS, XeSS, FSR, Streamline, D3D12, SDL3, VC++')} وإصلاحات النظام الآمنة.` : 'DLSS, XeSS, FSR, Streamline, D3D12, SDL3, VC++ & safe PC fixes.'}</div>
+            </div>
+            <button type="button" class="vc-btn ${prepDone ? 'vc-btn-ghost' : prepError ? 'vc-btn-danger' : 'vc-btn-primary'} vc-btn-sm" id="wizPrepAllBtn" ${prepBusy || busy ? 'disabled' : ''}>
+              ${prepBusy ? (isAr ? 'جارٍ التجهيز…' : 'Preparing…') : prepDone ? (isAr ? '✓ جاهز' : '✓ Ready') : prepError ? (isAr ? 'إعادة المحاولة' : 'Retry') : (isAr ? 'تجهيز الكل الآن' : 'Prepare Everything Now')}
+            </button>
+          </div>
+          ${prepBusy || prepMsg ? `<div id="wizPrepMsg" style="font-size:11px;color:${prepDone ? '#a7f3d0' : prepError ? '#fca5a5' : '#bae6fd'};">${isAr ? formatBidiTokens(prepMsg) : esc(prepMsg)}</div>` : ''}
+          ${prepBusy ? `<div class="vc-progress-track"><div class="vc-progress-fill" id="wizPrepFill" style="width:${prepPct ?? 35}%"></div></div>` : ''}
+        </div>
+        ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : ' is-ok'}" style="padding:6px 10px;font-size:11.5px;">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
+      </div>
+      <div class="wiz-footer" style="align-items:center;">
+        <button type="button" class="vc-btn vc-btn-ghost" id="wizBack4" ${busy || prepBusy ? 'disabled' : ''}>${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
+        <div style="display:flex;flex-direction:column;align-items:flex-end;gap:3px;">
+          <button type="button" class="vc-btn vc-btn-play vc-btn-lg" id="wizLaunchNowBtn" ${busy || prepBusy ? 'disabled' : ''}>${busy || prepBusy ? `<span>${isAr ? 'جارٍ التجهيز…' : 'Preparing…'}</span>` : `${ICON_PLAY}<span>${isAr ? 'إنهاء وفتح المشغّل' : 'Finish & Open Launcher'}</span>`}</button>
+          <span style="font-size:11px;color:#94a3b8;">${isAr ? 'يُكمل الإعداد ويفتح مشغّل دكّان' : 'Completes setup & opens DukkanGames Launcher'}</span>
+        </div>
+      </div>
+    `
+  }
+
+  const patchStep4Presets = () => {
+    container.querySelectorAll<HTMLButtonElement>('[data-wiz-tier]').forEach((btn) => {
+      const id = btn.dataset.wizTier
+      const active = id === selectedTier
+      btn.classList.toggle('is-active', active)
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false')
+      const recBadge = btn.querySelector<HTMLElement>('[data-wiz-rec]')
+      if (recBadge) recBadge.style.display = id === recommendedTier ? '' : 'none'
+    })
+  }
+
+  const patchStepStatus = () => {
+    const doneFlags = [activationValid, pcCheckDone, dlDone, prepDone]
+    container.querySelectorAll<HTMLLIElement>('.wiz-step-list .wiz-step-item').forEach((li, idx) => {
+      const n = idx + 1
+      const locked = !canVisitStep(n)
+      const isDone = doneFlags[idx] && !locked
+      li.classList.toggle('is-active', n === step)
+      li.classList.toggle('is-done', isDone)
+      li.classList.toggle('is-locked', locked)
+      const dot = li.querySelector<HTMLElement>('.wiz-step-dot')
+      if (dot) dot.textContent = isDone ? '✓' : String(n)
+      const btn = li.querySelector<HTMLButtonElement>('[data-wiz-goto]')
+      if (btn) btn.disabled = locked || busy || prepBusy
+    })
+  }
+
+  const render = () => {
+    if (disposed) return
+    const isAr = getLang() === 'ar'
+    const steps = isAr
+      ? ['رمز التفعيل', 'فحص الجهاز والقرص', 'التحميل والتجهيز', 'التحسين والإنهاء']
+      : ['Activation Code', 'PC Check & Drive', 'Download & Ready', 'Optimize & Finish']
+
+    container.innerHTML = `
+      <div class="wiz-shell" dir="${isAr ? 'rtl' : 'ltr'}">
+        <header class="wiz-topbar" data-tauri-drag-region>
+          <div style="display:flex;align-items:center;gap:9px;" data-tauri-drag-region>
+            <img src="${logoUrl}" alt="" style="width:20px;height:20px;border-radius:5px;" aria-hidden="true" />
+            <strong style="font-size:13px;" data-tauri-drag-region>${isAr ? 'معالج إعداد دكّان الألعاب' : 'DukkanGames First-Time Setup'}</strong>
+            <span class="vc-badge vc-badge-muted">${bdi('v3.0.0')}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            ${existingGameDetected && activationValid ? `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizSkipBtn" ${busy || prepBusy ? 'disabled' : ''}>${isAr ? 'تخطي للمشغّل' : 'Skip to Launcher'}</button>` : ''}
+            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizLangBtn">${isAr ? 'English' : 'العربية'}</button>
+            <div class="win-controls">
+              <button type="button" class="win-btn" id="wizMinBtn" aria-label="${isAr ? 'تصغير' : 'Minimize'}">${ICON_MIN}</button>
+              <button type="button" class="win-btn close" id="wizCloseBtn" aria-label="${isAr ? 'إغلاق' : 'Close'}">${ICON_CLOSE}</button>
+            </div>
+          </div>
+        </header>
+
+        <div class="wiz-body">
+          <aside class="wiz-rail">
+            <img class="wiz-rail-bg" src="${heroUrl}" alt="" aria-hidden="true" />
+            <div class="wiz-rail-scrim" aria-hidden="true"></div>
+            <div class="wiz-rail-inner">
+              <div>
+                <span class="vc-badge vc-badge-accent">${bdi('GRAND THEFT AUTO VI')}</span>
+                <h2 style="margin:10px 0 4px;font-size:20px;font-weight:800;">${isAr ? 'أهلاً بك في دكّان' : 'Welcome to Dukkan'}</h2>
+                <p style="margin:0;font-size:12.5px;color:#cbd5e1;line-height:1.45;">${isAr ? '4 خطوات سهلة وتصبح اللعبة جاهزة للعب بأفضل أداء.' : '4 quick steps and GTA VI is ready at peak performance.'}</p>
+              </div>
+              <ol class="wiz-step-list">
+                ${steps
+                  .map((label, idx) => {
+                    const n = idx + 1
+                    const locked = !canVisitStep(n)
+                    const isDone = [activationValid, pcCheckDone, dlDone, prepDone][idx] && !locked
+                    const cls = `${n === step ? ' is-active' : ''}${isDone ? ' is-done' : ''}${locked ? ' is-locked' : ''}`
+                    return `<li class="wiz-step-item${cls}">
+                      <button type="button" data-wiz-goto="${n}" ${locked || busy || prepBusy ? 'disabled' : ''} style="all:unset;cursor:${locked || busy || prepBusy ? 'not-allowed' : 'pointer'};display:flex;align-items:center;gap:10px;width:100%;color:inherit;" aria-current="${n === step ? 'step' : 'false'}">
+                        <span class="wiz-step-dot">${isDone ? '✓' : n}</span>
+                        <span>${esc(label)}</span>
+                      </button>
+                    </li>`
+                  })
+                  .join('')}
+              </ol>
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizRailWaBtn" style="margin-top:auto;">${isAr ? 'دعم واتساب المباشر' : 'WhatsApp Support'}</button>
+            </div>
+          </aside>
+
+          <main class="wiz-stage">${renderStepContent(isAr)}</main>
+        </div>
+      </div>
+    `
+
+    container.querySelector('#wizMinBtn')?.addEventListener('click', () => void getWin()?.minimize())
+    container.querySelector('#wizCloseBtn')?.addEventListener('click', () => void getWin()?.close())
+    container.querySelector('#wizSkipBtn')?.addEventListener('click', () => void finishOnboarding(false))
+    container.querySelector('#wizRailWaBtn')?.addEventListener('click', () => void invoke('open_whatsapp_reset', { codePrefix: null }).catch(() => undefined))
+    container.querySelectorAll<HTMLButtonElement>('[data-wiz-goto]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const n = Number(btn.dataset.wizGoto)
+        if (Number.isFinite(n)) goToStep(n)
+      })
+    })
+    container.querySelector('#wizLangBtn')?.addEventListener('click', async () => {
+      const next = isAr ? 'en' : 'ar'
+      savedWizardStep = step
+      try {
+        await invoke('set_language', { language: next })
+        setLang(next)
+        ctx.refreshLang()
+      } catch (err) {
+        savedWizardStep = null
+        statusKind = 'err'
+        statusMsg = isAr ? `تعذر تغيير اللغة: ${String(err)}` : `Could not change language: ${String(err)}`
+        if (!disposed) render()
+      }
+    })
+
+    // Step 1 handlers
+    const submitActivation = async () => {
+      const code = codeDraft.trim()
+      if (!code) {
+        statusKind = 'err'
+        statusMsg = isAr ? 'أدخل رمز التفعيل أولاً.' : 'Please enter your activation code.'
+        render()
+        return
+      }
+      busy = true
+      statusMsg = ''
+      render()
+      try {
+        const res = await invoke<PortActivationResult>('activate_code', { code })
+        if (res?.ok) {
+          activationValid = true
+          showAltCodeInput = false
+          statusKind = 'ok'
+          statusMsg = isAr ? res.messageAr || 'تم التفعيل بنجاح!' : res.messageEn || 'Activated!'
+          step = 2
+          void refreshPreflight(targetGameDir)
+        } else {
+          statusKind = 'err'
+          statusMsg = isAr ? res.messageAr || 'تعذر تفعيل الرمز.' : res.messageEn || 'Activation failed.'
+        }
+      } catch (err) {
+        statusKind = 'err'
+        statusMsg = String(err)
+      } finally {
+        busy = false
+        if (!disposed) render()
+      }
+    }
+
+    const codeInput = container.querySelector<HTMLInputElement>('#wizCodeInput')
+    codeInput?.addEventListener('input', () => {
+      codeDraft = codeInput.value
+    })
+    codeInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !busy) {
+        e.preventDefault()
+        void submitActivation()
+      }
+    })
+    container.querySelector('#wizToggleAltCode')?.addEventListener('click', () => {
+      showAltCodeInput = !showAltCodeInput
+      render()
+    })
+    container.querySelector('#wizPasteBtn')?.addEventListener('click', async () => {
+      if (busy) return
+      try {
+        const res = await invoke<{ ok: boolean; text?: string | null }>('read_clipboard_text')
+        if (res?.text) {
+          codeDraft = res.text.trim()
+          render()
+        }
+      } catch {
+        // Ignore clipboard errors
+      }
+    })
+    container.querySelector('#wizBuyBtn')?.addEventListener('click', () => void invoke('open_external_url', { url: BUY_CODE_URL }).catch(() => undefined))
+    container.querySelector('#wizWaBtn')?.addEventListener('click', () => void invoke('open_whatsapp_reset', { codePrefix: codeDraft.slice(0, 8) || null }).catch(() => undefined))
+    container.querySelector('#wizNext1')?.addEventListener('click', () => goToStep(2))
+    container.querySelector('#wizActivateBtn')?.addEventListener('click', () => void submitActivation())
+
+    // Step 2 handlers
+    container.querySelector('#wizInstallVcBtn')?.addEventListener('click', async () => {
+      try {
+        const vcRes = await invoke<VcppInstallResult>('install_vcpp_runtime')
+        if (vcRes.cancelled) {
+          statusKind = 'err'
+          statusMsg = isAr ? vcRes.messageAr : vcRes.messageEn
+        } else if (!vcRes.ok) {
+          statusKind = 'err'
+          statusMsg = isAr ? vcRes.messageAr : vcRes.messageEn
+        } else {
+          statusKind = 'ok'
+          statusMsg = isAr ? vcRes.messageAr : vcRes.messageEn
+        }
+        void refreshPreflight(targetGameDir)
+      } catch (err) {
+        statusKind = 'err'
+        statusMsg = String(err)
+      }
+      if (!disposed) render()
+    })
+    container.querySelector('#wizVerifyExistingBtn')?.addEventListener('click', () => void verifyExistingFolderAtTarget())
+    container.querySelectorAll<HTMLButtonElement>('[data-wiz-drive]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const root = btn.dataset.wizDrive
+        if (root) void selectDriveRoot(root)
+      })
+    })
+    container.querySelector('#wizBrowseBtn')?.addEventListener('click', async () => {
+      try {
+        const picked = await open({ directory: true, multiple: false })
+        if (typeof picked === 'string' && picked) {
+          void selectDriveRoot(picked)
+        }
+      } catch {
+        // Cancelled
+      }
+    })
+    container.querySelector('#wizBack2')?.addEventListener('click', () => goToStep(1))
+    container.querySelector('#wizNext2')?.addEventListener('click', () => goToStep(3))
+
+    // Step 3 handlers
+    const startGameDownload = async () => {
+      if (dlRunning || !targetGameDir) return
+      redlConfirmStep = 0
+      showPauseBackConfirm = false
+      pendingNavStep = null
+      dlRunning = true
+      dlPausePending = false
+      statusMsg = ''
+      runtimeStatusMsg = ''
+      render()
+      try {
+        const outcome = await invoke<DownloadOutcome>('start_game_download', {
+          manifestUrl: MANIFEST_URL,
+          targetDir: targetGameDir,
+          mode: 'full',
+        })
+        if (outcome.status === 'completed' || outcome.status === 'selective_completed') {
+          dlDone = true
+          statusKind = 'ok'
+          statusMsg = isAr ? outcome.messageAr || 'اكتمل تحميل ملفات اللعبة!' : outcome.messageEn || 'Game files downloaded and verified!'
+          runtimeStatusMsg = isAr ? 'جارٍ تثبيت حزم DLSS وXeSS وStreamline تلقائياً…' : 'Installing DLSS, XeSS & Streamline runtimes…'
+          render()
+          try {
+            const installed = await invoke<Package[]>('install_runtimes', { larpExe: ctx.config.paths.larpExe, id: null })
+            runtimes = installed
+            const missing = installed.filter((r) => !r.optional && r.status !== 'Verified')
+            if (missing.length > 0) {
+              runtimeStatusMsg = isAr
+                ? `تنبيه: لم يكتمل التحقق من ${missing.length} حزم — يمكنك إكمالها في الخطوة التالية.`
+                : `${missing.length} runtime pack(s) still need verification — Step 4 will finish them.`
+            } else {
+              runtimeStatusMsg = isAr ? 'حزم الرسوميات وتوليد الإطارات جاهزة!' : 'DLSS, XeSS & Streamline runtimes ready!'
+            }
+          } catch {
+            runtimeStatusMsg = isAr ? 'يمكنك تثبيت حزم الرسوميات في الخطوة التالية.' : 'Runtimes will be installed in the next step.'
+          }
+        } else {
+          dlDone = false
+          statusKind = dlPausePending ? 'info' : 'err'
+          statusMsg = isAr
+            ? outcome.messageAr || (dlPausePending ? 'تم إيقاف التحميل مؤقتاً.' : 'لم يكتمل التحميل.')
+            : outcome.messageEn || (dlPausePending ? 'Download paused.' : 'Download did not complete.')
+        }
+      } catch (err) {
+        statusKind = 'err'
+        statusMsg = String(err)
+      } finally {
+        dlRunning = false
+        dlPausePending = false
+        const navTarget = pendingNavStep
+        pendingNavStep = null
+        showPauseBackConfirm = false
+        if (navTarget !== null && !disposed && canVisitStep(navTarget)) {
+          step = navTarget
+        }
+        if (!disposed) render()
+      }
+    }
+
+    const runVerifyFiles = async () => {
+      if (dlRunning || busy || !targetGameDir) return
+      busy = true
+      redlConfirmStep = 0
+      statusMsg = ''
+      render()
+      try {
+        const rep = await invoke<VerifyRepairReport>('verify_or_repair_data', {
+          manifestUrl: MANIFEST_URL,
+          targetDir: targetGameDir,
+          refetchMissing: true,
+        })
+        if (rep.cancelled) {
+          statusKind = 'info'
+          statusMsg = isAr ? rep.messageAr || 'تم إلغاء الفحص.' : rep.messageEn || 'Verification cancelled.'
+        } else if (rep.ok) {
+          dlDone = true
+          statusKind = 'ok'
+          statusMsg = isAr ? rep.messageAr || 'جميع الملفات سليمة!' : rep.messageEn || 'All game files verified!'
+        } else {
+          statusKind = 'err'
+          statusMsg = isAr ? rep.messageAr || 'توجد ملفات ناقصة أو تالفة.' : rep.messageEn || 'Some files need repair.'
+        }
+      } catch (err) {
+        statusKind = 'err'
+        statusMsg = String(err)
+      } finally {
+        busy = false
+        if (!disposed) render()
+      }
+    }
+
+    container.querySelector('#wizStartDl')?.addEventListener('click', () => void startGameDownload())
+    container.querySelector('#wizVerifyFilesBtn')?.addEventListener('click', () => void runVerifyFiles())
+    container.querySelector('#wizRedlBtn')?.addEventListener('click', () => {
+      if (dlRunning) return
+      redlConfirmStep = 1
+      render()
+    })
+    container.querySelector('#wizRedlConfirm1')?.addEventListener('click', () => {
+      redlConfirmStep = 2
+      render()
+    })
+    container.querySelector('#wizRedlConfirm2')?.addEventListener('click', () => void startGameDownload())
+    container.querySelector('#wizRedlCancel')?.addEventListener('click', () => {
+      redlConfirmStep = 0
+      render()
+    })
+    container.querySelector('#wizPauseDl')?.addEventListener('click', () => {
+      if (dlPausePending) return
+      dlPausePending = true
+      render()
+      void invoke('cancel_game_download').catch(() => undefined)
+    })
+    container.querySelector('#wizConfirmPauseBack')?.addEventListener('click', () => {
+      showPauseBackConfirm = false
+      dlPausePending = true
+      render()
+      void invoke('cancel_game_download').catch(() => undefined)
+    })
+    container.querySelector('#wizCancelPauseBack')?.addEventListener('click', () => {
+      showPauseBackConfirm = false
+      pendingNavStep = null
+      render()
+    })
+    container.querySelector('#wizBack3')?.addEventListener('click', () => goToStep(2))
+    container.querySelector('#wizNext3')?.addEventListener('click', () => goToStep(4))
+
+    // Step 4 handlers
+    container.querySelectorAll<HTMLButtonElement>('[data-wiz-tier]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.wizTier as Exclude<LmbPresetId, 'custom'> | undefined
+        if (id && id !== selectedTier) {
+          selectedTier = id
+          patchStep4Presets()
+        }
+      })
+    })
+    container.querySelector<HTMLInputElement>('#wizOptOptimize')?.addEventListener('change', (e) => {
+      optOptimize = (e.currentTarget as HTMLInputElement).checked
+    })
+    container.querySelector<HTMLInputElement>('#wizOptSteam')?.addEventListener('change', (e) => {
+      optSteam = (e.currentTarget as HTMLInputElement).checked
+    })
+    container.querySelector('#wizPrepAllBtn')?.addEventListener('click', () => void prepareEverything())
+    container.querySelector('#wizBack4')?.addEventListener('click', () => goToStep(3))
+    container.querySelector('#wizLaunchNowBtn')?.addEventListener('click', () => void finishOnboarding(true))
+  }
+
+  render()
+
+  void (async () => {
+    try {
+      const fn = await listen<DownloadProgress>('game-download-progress', (ev) => {
+        if (disposed) return
+        dlProgress = ev.payload
+        patchDlProgressInPlace()
+      })
+      if (disposed) fn()
+      else unlistenProgress = fn
+    } catch {
+      // Browser preview fallback
+    }
+
+    try {
+      const fn = await listen<RuntimeProgress>('runtime-progress', (ev) => {
+        if (disposed || !ev.payload) return
+        prepMsg = ev.payload.message || ev.payload.id
+        prepPct =
+          ev.payload.total && ev.payload.total > 0
+            ? Math.min(100, Math.round((ev.payload.bytes / ev.payload.total) * 100))
+            : null
+        if (prepBusy) patchPrepInPlace()
+      })
+      if (disposed) fn()
+      else unlistenRt = fn
+    } catch {
+      // Browser preview fallback
+    }
+
+    try {
+      const fn = await listen<{ stage?: string; done?: number; total?: number; message?: string }>('engine-install-progress', (ev) => {
+        if (disposed || !ev.payload) return
+        prepMsg = ev.payload.message || ev.payload.stage || ''
+        if (ev.payload.total && ev.payload.total > 0 && typeof ev.payload.done === 'number') {
+          prepPct = Math.min(100, Math.round((ev.payload.done / ev.payload.total) * 100))
+        }
+        if (prepBusy) patchPrepInPlace()
+      })
+      if (disposed) fn()
+      else unlistenEngine = fn
+    } catch {
+      // Browser preview fallback
+    }
+
+    if (!existingGameDetected) {
+      const foundGame = await invoke<string | null>('auto_find_game_dir').catch(() => null)
+      if (disposed) return
+      if (foundGame) {
+        existingGameDetected = true
+        dlDone = true
+        targetGameDir = foundGame
+        ctx.setConfig({ ...ctx.config, paths: { ...ctx.config.paths, gameDir: foundGame } })
+        await ctx.saveConfig().catch(() => undefined)
+      }
+    }
+
+    try {
+      const act = await invoke<ActivationStatus>('activation_status')
+      activationValid = Boolean(act?.valid)
+      showAltCodeInput = !activationValid
+    } catch {
+      // Optional
+    }
+
+    if (savedWizardStep !== null) {
+      step = canVisitStep(savedWizardStep) ? savedWizardStep : 1
+      savedWizardStep = null
+    } else if (activationValid && existingGameDetected) {
+      dlDone = true
+      step = 4
+    } else if (activationValid) {
+      step = 2
+    } else {
+      step = 1
+    }
+
+    try {
+      const preview = await invoke<ManifestPreview>('fetch_manifest_info', { manifestUrl: MANIFEST_URL })
+      if (preview?.totalBytes && preview.totalBytes > 0) {
+        manifestTotalBytes = preview.totalBytes
+      }
+    } catch {
+      manifestTotalBytes = FALLBACK_REQUIRED_BYTES
+    }
+
+    try {
+      drives = await invoke<DriveInfo[]>('list_drives', { requiredBytes: manifestTotalBytes })
+      if (targetGameDir) {
+        matchSelectedRootFromDir(targetGameDir)
+      }
+      if (!targetGameDir) {
+        const preferred =
+          drives.find((d) => d.recommended) ??
+          drives.find((d) => deriveDriveKind(d) === 'ssd' && d.enoughSpace) ??
+          drives.find((d) => deriveDriveKind(d) === 'ssd') ??
+          drives[0]
+        if (preferred) {
+          const root = preferred.rootPath || preferred.letter
+          selectedRoot = root
+          const layout = await invoke<{ gameDir?: string }>('derive_target_layout', { selectedPath: root }).catch(() => null)
+          targetGameDir = layout?.gameDir ?? root
+        }
+      }
+      if (step === 2 && targetGameDir) void refreshPreflight(targetGameDir)
+    } catch {
+      // Optional
+    }
+
+    try {
+      hw = await invoke<Hardware>('hardware_info')
+    } catch {
+      // Optional
+    }
+
+    try {
+      const lmb = await invoke<LmbStateDto>('lmb_get_state')
+      existingLmb = Boolean(lmb?.exists)
+      if (existingLmb) optOptimize = false
+      const recId = normalizeTierId(lmb?.recommendedPreset)
+      if (recId) recommendedTier = recId
+      const activeId = existingLmb ? normalizeTierId(lmb?.activePreset) : null
+      selectedTier = activeId ?? recommendedTier
+      if (step === 4 && !disposed) {
+        patchStep4Presets()
+        patchStepStatus()
+      }
+    } catch {
+      // Optional fallback to low_spec_8gb
+    }
+
+    try {
+      steam = await invoke<SteamStatus>('steam_status')
+    } catch {
+      // Optional
+    }
+
+    try {
+      runtimes = await invoke<Package[]>('runtime_status', { larpExe: ctx.config.paths.larpExe })
+    } catch {
+      // Optional
+    }
+
+    if (!disposed) render()
+  })()
+
+  return () => {
+    disposed = true
+    if (unlistenProgress) {
+      unlistenProgress()
+      unlistenProgress = null
+    }
+    if (unlistenRt) {
+      unlistenRt()
+      unlistenRt = null
+    }
+    if (unlistenEngine) {
+      unlistenEngine()
+      unlistenEngine = null
+    }
+  }
+}

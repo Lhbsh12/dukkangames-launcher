@@ -2008,9 +2008,9 @@ async fn telemetry_sends_signed_receipt_header_and_repair_enforces_min_client_ve
         version: Some(1),
         code_prefix: "DKN-ABCD".to_owned(),
         machine_hash: "a".repeat(64),
-        activated_at: "2026-12-13T10:00:00.000Z".to_owned(),
-        issued_at: Some("2026-12-13T10:00:00.000Z".to_owned()),
-        signature: "c".repeat(64),
+        activated_at: serde_json::Value::String("2026-12-13T10:00:00.000Z".to_owned()),
+        issued_at: Some(serde_json::Value::String("2026-12-13T10:00:00.000Z".to_owned())),
+        signature: Some("c".repeat(64)),
         ed25519_sig: None,
     };
     let ok = send_telemetry_with_receipt(
@@ -2042,7 +2042,7 @@ async fn telemetry_sends_signed_receipt_header_and_repair_enforces_min_client_ve
     let encoded_hdr = header_line.split_once(':').unwrap().1.trim();
     assert_eq!(
         encoded_hdr,
-        dukkan_setup::telemetry::encode_receipt_header(&receipt).unwrap()
+        dukkan_setup::activation::encode_receipt_header(&receipt).unwrap()
     );
 
     // 2. Verify verify_and_repair(..., refetch_missing=true) reports update_required when minClientVersion is higher

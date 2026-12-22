@@ -1,18 +1,164 @@
 pub mod activation;
+pub mod arabic_mod;
+pub mod bindings;
+pub mod budget;
+pub mod config;
+pub mod cpu;
+pub mod diagnostics;
+pub mod dukkan_config;
+pub mod engine_mgr;
 pub mod fingerprint;
 pub mod gamedownloader;
+pub mod hardware;
 pub mod installer;
+pub mod lmb_settings;
+pub mod mod_catalog;
+pub mod mod_health;
+pub mod mods;
+pub mod ops_lock;
+pub mod pcsetup;
+pub mod port_commands;
 pub mod preflight;
+pub mod process;
+pub mod profiles;
+pub mod receipt_gate;
+pub mod runtimes;
+pub mod settings;
+pub mod shader_prep;
+pub mod steam;
+pub mod storage;
 pub mod telemetry;
+pub mod updater;
+
+pub use config::Config;
 
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+
+pub type Reply<T> = std::result::Result<T, String>;
+
+pub fn reply<T>(res: anyhow::Result<T>) -> Reply<T> {
+    res.map_err(|e| format!("{e:#}"))
+}
+
+#[derive(Clone)]
+pub struct Launcher {
+    pub base: PathBuf,
+    pub runner: process::Runner,
+    pub operations: Arc<Mutex<()>>,
+    pub settings_io: Arc<Mutex<()>>,
+    pub op_lock: Arc<ops_lock::OpLock>,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub client: Client,
+}
+
+impl Launcher {
+    pub fn new(base: PathBuf) -> Self {
+        let client = Client::builder()
+            .user_agent(format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+            .http1_only()
+            .pool_max_idle_per_host(24)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self {
+            base,
+            runner: process::Runner::default(),
+            operations: Arc::new(Mutex::new(())),
+            settings_io: Arc::new(Mutex::new(())),
+            op_lock: Arc::new(ops_lock::OpLock::new()),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            client,
+        }
+    }
+}
+
+/// Opens an external `http://` or `https://` URL using `ShellExecuteW` on Windows.
+/// Strictly blocks all other schemes (`file://`, `javascript:`, `cmd:`, etc.).
+pub fn open_external_url_safe(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid URL".to_owned())?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err("Only HTTP/HTTPS external URLs are permitted".to_owned());
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return Err("External URL must have a valid host".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = parsed
+            .as_str()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("Could not open browser (ShellExecute code {rc})"));
+        }
+    }
+    Ok(())
+}
+
+/// Loads a user-selected custom wallpaper image as a base64 data URI.
+/// Only permits `.png`, `.jpg`, `.jpeg`, `.webp` files up to 16 MiB.
+/// Does NOT require `assetProtocol`.
+pub fn load_custom_wallpaper_data_uri(path: &Path) -> Result<String, String> {
+    if storage::has_reparse_component(path) {
+        return Err("Wallpaper path cannot traverse symlinks or junctions".to_owned());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => return Err("Unsupported wallpaper format. Allowed: PNG, JPG, JPEG, WEBP.".to_owned()),
+    };
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read wallpaper file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Wallpaper path must be a regular file".to_owned());
+    }
+    const MAX_WALLPAPER_BYTES: u64 = 16 * 1024 * 1024;
+    if meta.len() > MAX_WALLPAPER_BYTES {
+        return Err("Wallpaper image exceeds 16 MB limit".to_owned());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed reading wallpaper: {e}"))?;
+    let encoded = activation::encode_base64(&bytes);
+    Ok(format!("data:{mime};base64,{encoded}"))
+}
 
 use reqwest::Client;
 use serde::Serialize;
@@ -20,7 +166,6 @@ use serde::Serialize;
 use crate::{
     activation::{
         DEFAULT_API_BASE, default_activation_cache_path, default_port_receipt_path,
-        resolve_verified_activation,
     },
     fingerprint::collect_fingerprint,
     gamedownloader::{
@@ -162,6 +307,27 @@ pub struct ExistingFolderResult {
     pub verified: Option<VerifyRepairReport>,
     pub message_en: String,
     pub message_ar: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_en: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_ar: Option<String>,
+    #[serde(default)]
+    pub drive_kind: String,
+}
+
+fn drive_hdd_warning(path: &Path) -> (String, Option<String>, Option<String>) {
+    use crate::preflight::{DriveMediaKind, DriveMediaProvider, OsSystemProvider};
+    let kind = OsSystemProvider.drive_media_kind(path);
+    let kind_str = kind.as_str().to_owned();
+    if kind == DriveMediaKind::Hdd {
+        (
+            kind_str,
+            Some("This existing game folder is on a mechanical HDD. The game will still open, but moving it to an SSD is strongly recommended for smooth loading and streaming.".to_owned()),
+            Some("مجلد اللعبة الحالي يقع على قرص HDD عادي. ستعمل اللعبة، لكن ننصح بشدة بنقلها إلى قرص SSD للحصول على تحميل وأداء أفضل بكثير.".to_owned()),
+        )
+    } else {
+        (kind_str, None, None)
+    }
 }
 
 fn paused_existing_folder_result(path: &str) -> ExistingFolderResult {
@@ -174,6 +340,9 @@ fn paused_existing_folder_result(path: &str) -> ExistingFolderResult {
             .to_owned(),
         message_ar: "تم إيقاف فحص المجلد مؤقتاً. اضغط «اعتماد هذا المجلد» مجدداً عندما تكون جاهزاً."
             .to_owned(),
+        warning_en: None,
+        warning_ar: None,
+        drive_kind: String::new(),
     }
 }
 
@@ -189,6 +358,9 @@ fn config_save_error_result(path: &str, err: &anyhow::Error) -> ExistingFolderRe
         message_ar:
             "تعذر حفظ إعدادات مجلد اللعبة. تأكد من إغلاق مشغّل دكّان الألعاب بورت ثم حاول مجدداً."
                 .to_owned(),
+        warning_en: None,
+        warning_ar: None,
+        drive_kind: String::new(),
     }
 }
 
@@ -231,6 +403,9 @@ where
             verified: None,
             message_en: "That folder does not exist. Click 'Browse' and pick the folder with your game files.".to_owned(),
             message_ar: "المجلد غير موجود. اضغط «اختيار» وحدد المجلد الذي يحتوي على ملفات اللعبة.".to_owned(),
+            warning_en: None,
+            warning_ar: None,
+            drive_kind: String::new(),
         };
     }
 
@@ -246,6 +421,9 @@ where
                     "Could not read that folder ({err}). Pick a normal folder you have permission to open."
                 ),
                 message_ar: "تعذر قراءة هذا المجلد. اختر مجلداً عادياً لديك صلاحية فتحه.".to_owned(),
+                warning_en: None,
+                warning_ar: None,
+                drive_kind: String::new(),
             };
         }
     };
@@ -257,6 +435,9 @@ where
             verified: None,
             message_en: "This folder is empty! Please pick the folder that already has your game files inside it.".to_owned(),
             message_ar: "هذا المجلد فارغ! يرجى اختيار المجلد الذي يحتوي بالفعل على ملفات اللعبة.".to_owned(),
+            warning_en: None,
+            warning_ar: None,
+            drive_kind: String::new(),
         };
     }
 
@@ -270,8 +451,13 @@ where
             verified: None,
             message_en: "This folder is on a FAT32 drive (4 GB file limit). Move your game folder to a normal NTFS drive (like C: or D:).".to_owned(),
             message_ar: "هذا المجلد على قرص FAT32 ولا يدعم الملفات الكبيرة. انقل المجلد إلى قرص NTFS عادي (مثل C أو D).".to_owned(),
+            warning_en: None,
+            warning_ar: None,
+            drive_kind: String::new(),
         };
     }
+
+    let (drive_kind, warning_en, warning_ar) = drive_hdd_warning(&path);
 
     if let Some(url) = manifest_url.map(str::trim).filter(|s| !s.is_empty()) {
         let fetched = tokio::select! {
@@ -305,6 +491,9 @@ where
                         message_en: rep.message_en.clone(),
                         message_ar: rep.message_ar.clone(),
                         verified: Some(rep),
+                        warning_en: None,
+                        warning_ar: None,
+                        drive_kind: drive_kind.clone(),
                     },
                     Ok(rep) if rep.update_required => ExistingFolderResult {
                         ok: false,
@@ -313,6 +502,9 @@ where
                         message_en: rep.message_en.clone(),
                         message_ar: rep.message_ar.clone(),
                         verified: Some(rep),
+                        warning_en: warning_en.clone(),
+                        warning_ar: warning_ar.clone(),
+                        drive_kind: drive_kind.clone(),
                     },
                     Ok(rep) if rep.ok => {
                         if let Err(err) = save_port_config(config_path, None, Some(trimmed)) {
@@ -325,6 +517,9 @@ where
                             message_en: rep.message_en.clone(),
                             message_ar: rep.message_ar.clone(),
                             verified: Some(rep),
+                            warning_en: warning_en.clone(),
+                            warning_ar: warning_ar.clone(),
+                            drive_kind: drive_kind.clone(),
                         }
                     }
                     Ok(rep) => ExistingFolderResult {
@@ -351,6 +546,9 @@ where
                             "هذا المجلد لا يحتوي على ملفات اللعبة المطابقة. اختر المجلد الصحيح الذي يحتوي على ملفات اللعبة، أو ارجع للتحميل الكامل.".to_owned()
                         },
                         verified: Some(rep),
+                        warning_en: warning_en.clone(),
+                        warning_ar: warning_ar.clone(),
+                        drive_kind: drive_kind.clone(),
                     },
                     Err(err) => ExistingFolderResult {
                         ok: false,
@@ -361,6 +559,9 @@ where
                             "Could not verify the files in that folder ({err}). Make sure the drive is connected and no other program is locking the files, then try again."
                         ),
                         message_ar: "تعذر فحص الملفات داخل هذا المجلد. تأكد أن القرص متصل ولا يوجد برنامج آخر يستخدم الملفات، ثم حاول مجدداً.".to_owned(),
+                        warning_en: warning_en.clone(),
+                        warning_ar: warning_ar.clone(),
+                        drive_kind: drive_kind.clone(),
                     },
                 };
             }
@@ -379,6 +580,9 @@ where
                         verified: None,
                         message_en: "Could not validate the official file manifest signature or URL. Please try again later or contact support.".to_owned(),
                         message_ar: "تعذر التحقق من توقيع قائمة الملفات الرسمية أو صحتها. يرجى المحاولة لاحقاً أو التواصل مع الدعم.".to_owned(),
+                        warning_en: None,
+                        warning_ar: None,
+                        drive_kind: drive_kind.clone(),
                     };
                 }
             }
@@ -401,6 +605,9 @@ where
         message_en: "Game folder saved! Offline mode — files were not verified online because the update server could not be reached."
             .to_owned(),
         message_ar: "تم حفظ مجلد اللعبة! (لم يتم الفحص عبر الإنترنت لتعذر الوصول للخادم حالياً) — يمكنك المتابعة وتشغيل دكّان الألعاب بورت.".to_owned(),
+        warning_en,
+        warning_ar,
+        drive_kind,
     }
 }
 
@@ -521,9 +728,11 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
     let (cached, legacy_prefix) = collect_fingerprint()
         .ok()
         .map(|fp| {
-            resolve_verified_activation(
+            let extras = crate::activation::legacy_receipt_candidates();
+            crate::activation::resolve_verified_activation_with_extras(
                 &default_activation_cache_path(),
                 &default_port_receipt_path(),
+                &extras,
                 &fp.machine_hash,
                 DEFAULT_PORT_REPO,
             )

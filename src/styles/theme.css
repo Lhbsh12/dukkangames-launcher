@@ -64,7 +64,7 @@ body {
   padding-inline: 12px 0;
   background: rgba(8, 14, 28, 0.94);
   border-bottom: 1px solid var(--border);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(8px);
 }
 
 .titlebar-left {
@@ -210,7 +210,7 @@ body {
   padding: 16px;
   background: rgba(7, 13, 27, 0.78);
   border-inline-end: 1px solid var(--border);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(8px);
 }
 
 .art-card {
@@ -391,7 +391,7 @@ body {
   border-radius: 14px;
   background: var(--glass);
   border: 1px solid var(--border);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(8px);
 }
 
 /* Step 1 Language Cards */

@@ -1,13 +1,28 @@
 {
   "name": "dukkangames-launcher",
-  "version": "2.4.3",
+  "version": "3.0.0",
+  "license": "GPL-3.0-or-later",
   "private": true,
   "type": "module",
   "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "tauri": "tauri",
     "test:manifest": "node --test tools/manifest/manifest.test.mjs",
     "test:e2e": "node tools/e2e/run-e2e.mjs",
     "manifest:generate": "node tools/manifest/generate-manifest.mjs",
     "manifest:sync-r2": "node tools/manifest/sync-r2.mjs",
     "manifest:upload-archive": "node tools/manifest/upload-archive.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0"
   }
 }
+
