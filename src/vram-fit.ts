@@ -148,7 +148,7 @@ function renderPressureLegend(fit: ConfigFit): string {
   const pressure = fit.dxgi_pressure_gb ?? 0
   if (pressure <= 0) return ''
   const label = getLang() === 'ar' ? 'تخفيض ميزانية النظام/التعريف' : 'OS/driver budget reduction'
-  return `<span class="fit-pressure-key">${esc(label)} <bdi dir="ltr">-${esc(formatNum(pressure))}</bdi></span>`
+  return `<span class="fit-pressure-key">${esc(label)} <bdi dir="ltr" class="ltr-isolate">-${esc(formatNum(pressure))}</bdi></span>`
 }
 
 export function renderFitBar(fit: ConfigFit): string {
@@ -161,7 +161,7 @@ export function renderFitBar(fit: ConfigFit): string {
     .map((part, index) => `<i data-seg="${esc(part.id)}" style="width:${percent(Math.max(0, part.gb))}%;${shade(index)}"></i>`)
     .join('')
   const legend = fit.segments
-    .map((part, index) => `<span data-seg="${esc(part.id)}" style="${shade(index)}">${esc(tText(part.labelKey))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
+    .map((part, index) => `<span data-seg="${esc(part.id)}" style="${shade(index)}">${esc(tText(part.labelKey))} <bdi dir="ltr" class="ltr-isolate">${esc(formatNum(part.gb))}</bdi></span>`)
     .join('')
   return `<div class="fit-meter ${fit.verdict}">
     <div class="fit-summary"><strong>${esc(tText('vramFit.title'))}</strong>
@@ -201,7 +201,7 @@ export function renderCompactFitMeter(fit: ConfigFit): string {
     .map((part, index) => `<i data-seg="${esc(part.id)}" style="width:${percent(Math.max(0, part.gb))}%;${shade(index)}" title="${esc(compactSegmentLabel(part))}: ${esc(formatNum(part.gb))} GB"></i>`)
     .join('')
   const legend = fit.segments
-    .map((part, index) => `<span data-seg="${esc(part.id)}" style="${shade(index)}">${esc(compactSegmentLabel(part))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
+    .map((part, index) => `<span data-seg="${esc(part.id)}" style="${shade(index)}">${esc(compactSegmentLabel(part))} <bdi dir="ltr" class="ltr-isolate">${esc(formatNum(part.gb))}</bdi></span>`)
     .join('')
   const dotCls = fit.verdict === 'over' ? 'bad' : fit.verdict === 'tight' ? 'warn' : 'ok'
   const statusKey =
@@ -232,7 +232,7 @@ export function renderCompactFitMeter(fit: ConfigFit): string {
       <div class="fit-legend is-compact">${legend}${renderPressureLegend(fit)}</div>
       ${reason}
     </div>
-    ${fit.nonlocalSpillGb > 0 ? `<div class="fit-spill-warn" role="status">${esc(tText('budget.nonlocalSpill'))}: <bdi dir="ltr">${esc(fit.nonlocalSpillGb.toFixed(2))} GB</bdi></div>` : ''}
+    ${fit.nonlocalSpillGb > 0 ? `<div class="fit-spill-warn" role="status">${esc(tText('budget.nonlocalSpill'))}: <bdi dir="ltr" class="ltr-isolate">${esc(fit.nonlocalSpillGb.toFixed(2))} GB</bdi></div>` : ''}
   </div>`
 }
 

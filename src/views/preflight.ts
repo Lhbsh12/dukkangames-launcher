@@ -124,26 +124,26 @@ export function mountPreflightView(container: HTMLElement, _ctx?: { config?: unk
           </div>
         </div>
 
-        ${errorMsg ? `<p class="card-desc" style="color:var(--danger);"><bdi dir="ltr">${esc(errorMsg)}</bdi></p>` : ''}
+        ${errorMsg ? `<p class="card-desc" style="color:var(--danger);"><bdi dir="ltr" class="ltr-isolate">${esc(errorMsg)}</bdi></p>` : ''}
 
         ${
           report
             ? `<div class="diag-kv-list">
                 <div class="diag-kv">
                   <span class="diag-k">${isAr ? 'النظام' : 'OS'}</span>
-                  <span class="diag-v"><bdi dir="ltr">${esc(report.osSummary)}</bdi></span>
+                  <span class="diag-v"><bdi dir="ltr" class="ltr-isolate">${esc(report.osSummary)}</bdi></span>
                 </div>
                 <div class="diag-kv">
                   <span class="diag-k">${isAr ? 'كرت الشاشة' : 'GPU'}</span>
-                  <span class="diag-v"><bdi dir="ltr">${esc(report.gpuSummary)}</bdi></span>
+                  <span class="diag-v"><bdi dir="ltr" class="ltr-isolate">${esc(report.gpuSummary)}</bdi></span>
                 </div>
                 <div class="diag-kv">
                   <span class="diag-k">${isAr ? 'نظام الملفات' : 'Filesystem'}</span>
-                  <span class="diag-v"><bdi dir="ltr">${esc(report.filesystem)}</bdi></span>
+                  <span class="diag-v"><bdi dir="ltr" class="ltr-isolate">${esc(report.filesystem)}</bdi></span>
                 </div>
                 <div class="diag-kv">
-                  <span class="diag-k">${esc(tText('preflight.availableSpace', { free: fmtSize(report.availableBytes) }))}</span>
-                  <span class="diag-v"><bdi dir="ltr">${esc(fmtSize(report.requiredBytes))}</bdi></span>
+                  <span class="diag-k">${esc(tText('preflight.availableSpace', { free: '__DKN_FREE_TOKEN__' })).replace('__DKN_FREE_TOKEN__', `<bdi dir="ltr" class="ltr-isolate">${esc(fmtSize(report.availableBytes))}</bdi>`)}</span>
+                  <span class="diag-v"><bdi dir="ltr" class="ltr-isolate">${esc(fmtSize(report.requiredBytes))}</bdi></span>
                 </div>
               </div>
 
@@ -171,7 +171,7 @@ export function mountPreflightView(container: HTMLElement, _ctx?: { config?: unk
                 </button>
               </div>
               ${largePagesMsg ? `<p class="card-desc" style="color:var(--ok);">${esc(largePagesMsg)}</p>` : ''}
-              ${largePagesErr ? `<p class="card-desc" style="color:var(--danger);"><bdi dir="ltr">${esc(largePagesErr)}</bdi></p>` : ''}
+              ${largePagesErr ? `<p class="card-desc" style="color:var(--danger);"><bdi dir="ltr" class="ltr-isolate">${esc(largePagesErr)}</bdi></p>` : ''}
 
               ${
                 checks.length > 0

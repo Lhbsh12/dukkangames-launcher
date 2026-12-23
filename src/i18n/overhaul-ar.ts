@@ -26,7 +26,7 @@ export const overhaulAr = {
       customLabel: 'مخصص',
       ultra_low_6gb: {
         name: 'منخفض جداً · 6 GB',
-        desc: '6 GB · 40 FPS · FG 2x · 1080p — ضبط آمن لذاكرة بطاقات 6 GB.',
+        desc: '6 GB · 30 FPS · Frame Gen 2x · 1080p — ضبط آمن لذاكرة بطاقات 6 GB.',
       },
       low_spec_8gb: {
         name: 'مواصفات اقتصادية · 8 GB',
@@ -67,7 +67,7 @@ export const overhaulAr = {
       frameGeneration: 'توليد الإطارات',
       windowMode: 'وضع النافذة',
       fpsCap: 'حد الإطارات (FPS)',
-      effectivePipeline: 'حالة مسار المعالجة الفعلي',
+      effectivePipeline: 'إعداد الرسوميات الفعلي',
     },
     advanced: {
       sections: {
@@ -83,9 +83,9 @@ export const overhaulAr = {
       lockWarning: 'أغلق GTA VI لتغيير الإعدادات التي تتطلب إعادة تشغيل',
     },
     modIsolation: {
-      cleanPerf: 'وضع الأداء النظيف — 0 ملفات DLL للمودات',
-      arabicOnlyClean: 'الوضع العربي النظيف — ملف DLL عربي واحد، 0 ملفات DLL للمودات',
-      modsActive: 'المودات مفعّلة — مجهّزة من الخزنة',
+      cleanPerf: 'وضع الأداء النظيف — بدون مودات',
+      arabicOnlyClean: 'الوضع العربي النظيف — ملف التعريب فقط، بدون مودات',
+      modsActive: 'المودات مفعّلة — محمّلة من الخزنة',
       vaultFolder: 'مجلد الخزنة',
     },
     play: {
@@ -114,7 +114,7 @@ export const overhaulAr = {
       inputMnk: 'كيبورد وماوس',
       inputPs: 'بلايستيشن',
       inputXbox: 'إكس بوكس',
-      fullLauncher: 'فتح مشغّل DukkanGames',
+      fullLauncher: 'فتح مشغّل دكّان الألعاب',
     },
     wizard: {
       welcomeTitle: 'أهلاً بك في دكّان الألعاب',
@@ -125,11 +125,11 @@ export const overhaulAr = {
       selectDrive: 'اختر قرصاً أو مجلداً',
       checksTitle: 'فحص سريع للجهاز',
       allGood: 'كل شيء ممتاز وجاهز للانطلاق.',
-      stepFallbackWarn: 'تعذر استئناف خطوة الإعداد السابقة مع حالة المجلد أو التفعيل الحالية — تمت العودة إلى الخطوة 1.',
+      stepFallbackWarn: 'تعذّر استئناف الإعداد من حيث توقفت — سنبدأ من الخطوة 1.',
     },
     system: {
       cleanPerfTitle: 'وضع الأداء النظيف',
-      cleanPerfDesc: 'يخفف من المهام الخلفية غير الضرورية لمنح اللعبة أفضل سلاسة ممكنة.',
+      cleanPerfDesc: 'يعطّل المودات والإضافات الثقيلة مؤقتاً للحصول على أداء أكثر سلاسة.',
       steamTitle: 'التكامل مع Steam',
       steamDesc: 'شغّل دكّان الألعاب مباشرة من مكتبة Steam بضغطة واحدة.',
       steamAdd: 'إضافة إلى Steam',
@@ -158,10 +158,10 @@ export const overhaulAr = {
       prefsVramWarningBody: 'يتطلب الإعداد المختار حوالي <bdi dir="ltr" class="ltr-isolate">{presetVram}</bdi> بينما تبلغ ذاكرة بطاقتك <bdi dir="ltr" class="ltr-isolate">{gpuVram}</bdi>. قد تلاحظ تقطيعاً أو انخفاضاً في الثبات.',
       prefsPickRecommended: 'استخدام الإعداد الموصى به',
       prefsSafeTitle: 'بياناتك في أمان',
-      prefsSavesKept: 'تم اكتشاف <bdi dir="ltr" class="ltr-isolate">{count}</bdi> من ملفات التقدم والحفاظ عليها دون تعديل.',
+      prefsSavesKept: 'ملفات الحفظ المحفوظة دون تعديل: <bdi dir="ltr" class="ltr-isolate">{count}</bdi>.',
       prefsBindingsKept: 'تم الحفاظ على تخصيصات لوحة المفاتيح الخاصة بك.',
       prefsBindingsNone: 'لم يتم العثور على تخصيصات لوحة مفاتيح مسبقة — سيتم استخدام الإعدادات الافتراضية.',
-      prefsRollbackNotice: 'يمكنك الرجوع للإصدار السابق في أي وقت من تبويب النظام والحفظ.',
+      prefsRollbackNotice: 'يمكنك تغيير تفضيلاتك أو الرجوع إلى النسخة السابقة في أي وقت من النظام والحفظ.',
       prefsApplyContinue: 'تطبيق ومتابعة',
       prefsGameLang: 'لغة اللعبة',
       prefsFont: 'الخط العربي',
@@ -170,9 +170,9 @@ export const overhaulAr = {
     },
     compat: {
       compatSummary: 'متقدم: إصدار التوافق <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi>',
-      compatDesc: 'محرك توافق اختياري للإصدار الأقدم <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi> يعمل بشكل منفصل تماماً عن تثبيت <bdi dir="ltr" class="ltr-isolate">v1.0.3</bdi> الأساسي.',
-      compatSpaceWarn: 'يتطلب مساحة قرص إضافية للملفات المنفصلة وذاكرة المظللات المؤقتة.',
-      compatSettingsWarn: 'يستخدم إعدادات توافق مستقلة وقد يختلف بصرياً عن <bdi dir="ltr" class="ltr-isolate">v1.0.3</bdi>.',
+      compatDesc: 'محرك <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi> القديم (اختياري)، منفصل تماماً عن محرك اللعبة الأساسي <bdi dir="ltr" class="ltr-isolate">v1.0.3</bdi>.',
+      compatSpaceWarn: 'يتطلب مساحة قرص إضافية للملفات المنفصلة وذاكرة المظللات (Shaders).',
+      compatSettingsWarn: 'يستخدم إعدادات توافق مستقلة وقد يختلف بصرياً عن المحرك <bdi dir="ltr" class="ltr-isolate">v1.0.3</bdi>.',
       compatDownloadBtn: 'تنزيل <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi>',
       compatDownloading: 'جارٍ تنزيل <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi>…',
       compatLaunchBtn: 'تشغيل <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi>',

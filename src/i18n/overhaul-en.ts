@@ -26,7 +26,7 @@ export const overhaulEn = {
       customLabel: 'Custom',
       ultra_low_6gb: {
         name: 'Ultra-Low · 6 GB',
-        desc: '6 GB · 40 FPS · FG 2x · 1080p — Extra-safe VRAM tuning for 6 GB GPUs.',
+        desc: '6 GB · 30 FPS · Frame Gen 2x · 1080p — Extra-safe VRAM tuning for 6 GB GPUs.',
       },
       low_spec_8gb: {
         name: 'Low-Spec · 8 GB',
@@ -46,7 +46,7 @@ export const overhaulEn = {
       },
       high_end_pc: {
         name: 'High-End PC',
-        desc: 'Maximum visual fidelity (requires >= 16 GB VRAM — manual opt-in).',
+        desc: 'Maximum visual fidelity (requires 16 GB+ VRAM — manual opt-in).',
       },
       custom: {
         name: 'Custom (Manual)',
@@ -67,7 +67,7 @@ export const overhaulEn = {
       frameGeneration: 'Frame Generation',
       windowMode: 'Window Mode',
       fpsCap: 'FPS Cap',
-      effectivePipeline: 'Effective Pipeline Status',
+      effectivePipeline: 'Active Graphics Setup',
     },
     advanced: {
       sections: {
@@ -83,9 +83,9 @@ export const overhaulEn = {
       lockWarning: 'Close GTA VI to change restart-only settings',
     },
     modIsolation: {
-      cleanPerf: 'Clean Performance Mode — 0 mod DLLs',
-      arabicOnlyClean: 'Arabic-Only Clean — 1 Arabic DLL, 0 mod DLLs',
-      modsActive: 'Mods Active — Staged from Vault',
+      cleanPerf: 'Clean Performance Mode — No mods loaded',
+      arabicOnlyClean: 'Arabic-Only Clean — Arabic patch only, no mods',
+      modsActive: 'Mods Active — Loaded from Vault',
       vaultFolder: 'Vault Folder',
     },
     play: {
@@ -125,11 +125,11 @@ export const overhaulEn = {
       selectDrive: 'Choose a drive or folder',
       checksTitle: 'Quick PC Check',
       allGood: 'Everything looks great and ready to go.',
-      stepFallbackWarn: 'Could not resume the previous setup step with the current folder or activation state — returned to Step 1.',
+      stepFallbackWarn: "Setup couldn't resume where you left off — starting fresh from Step 1.",
     },
     system: {
       cleanPerfTitle: 'Clean Performance Mode',
-      cleanPerfDesc: 'Temporarily pauses heavy background extras so the game gets maximum smoothness.',
+      cleanPerfDesc: 'Temporarily turns off mods and heavy extras for smoother gameplay.',
       steamTitle: 'Steam Integration',
       steamDesc: 'Launch DukkanGames directly from your Steam Library with one click.',
       steamAdd: 'Add to Steam',
@@ -158,10 +158,10 @@ export const overhaulEn = {
       prefsVramWarningBody: 'The selected preset expects about <bdi dir="ltr" class="ltr-isolate">{presetVram}</bdi>, while your GPU reports <bdi dir="ltr" class="ltr-isolate">{gpuVram}</bdi>. You may experience stutter or lower stability.',
       prefsPickRecommended: 'Use Recommended Preset',
       prefsSafeTitle: 'Your Data Is Safe',
-      prefsSavesKept: '<bdi dir="ltr" class="ltr-isolate">{count}</bdi> save file(s) detected and kept untouched.',
+      prefsSavesKept: 'Saved progress files kept untouched: <bdi dir="ltr" class="ltr-isolate">{count}</bdi>.',
       prefsBindingsKept: 'Your keyboard bindings were preserved.',
       prefsBindingsNone: 'No custom keyboard bindings found yet — defaults will be used.',
-      prefsRollbackNotice: 'You can switch back anytime from System & Saves.',
+      prefsRollbackNotice: 'You can adjust your choices or switch to the previous port anytime in System & Saves.',
       prefsApplyContinue: 'Apply & Continue',
       prefsGameLang: 'Game Language',
       prefsFont: 'Arabic Font',
@@ -170,9 +170,9 @@ export const overhaulEn = {
     },
     compat: {
       compatSummary: 'Advanced: <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi> Compatibility Build',
-      compatDesc: 'Optional legacy <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi> compatibility engine kept separate from your main <bdi dir="ltr" class="ltr-isolate">v1.0.3</bdi> install.',
-      compatSpaceWarn: 'Requires extra disk space for the separate compatibility files and shader cache.',
-      compatSettingsWarn: 'Uses independent compatibility settings and may differ visually from <bdi dir="ltr" class="ltr-isolate">v1.0.3</bdi>.',
+      compatDesc: 'Optional legacy <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi> game engine, kept separate from your main <bdi dir="ltr" class="ltr-isolate">v1.0.3</bdi> engine.',
+      compatSpaceWarn: 'Requires extra disk space for the separate files and shader cache.',
+      compatSettingsWarn: 'Uses independent compatibility settings and may differ visually from engine <bdi dir="ltr" class="ltr-isolate">v1.0.3</bdi>.',
       compatDownloadBtn: 'Download <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi>',
       compatDownloading: 'Downloading <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi>…',
       compatLaunchBtn: 'Launch <bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi>',

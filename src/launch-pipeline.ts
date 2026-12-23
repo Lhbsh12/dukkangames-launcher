@@ -649,6 +649,15 @@ export function createLaunchPipeline(
     }
   }
 
+  const notifyProcessExit = () => {
+    // Only reset if no in-flight pipeline run is active; `start()` owns its own
+    // `process-status` listener and transition to idle/error so transient
+    // `syncProcessState()` polls (e.g., EN↔AR remounts or window focus) cannot
+    // abort active checking/runtimes/arabic/shaders/launching progress.
+    if (active || current.phase === 'error' || current.phase === 'idle') return
+    reset()
+  }
+
   const dismissError = () => {
     if (active) return
     stopElapsed()
@@ -694,7 +703,7 @@ export function createLaunchPipeline(
     start,
     cancel,
     reset,
-    notifyProcessExit: reset,
+    notifyProcessExit,
     dismissError,
     dispose,
     getState: getSnapshot,

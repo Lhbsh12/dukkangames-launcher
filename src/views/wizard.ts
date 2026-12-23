@@ -1295,6 +1295,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
 
     // Step 3 handlers (Activation Code)
     const submitActivation = async () => {
+      if (busy) return
       const code = codeDraft.trim()
       if (!code) {
         statusKind = 'err'
@@ -1390,7 +1391,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
             if (missing.length > 0) {
               runtimeStatusMsg = isAr
                 ? `تنبيه: لم يكتمل التحقق من ${missing.length} حزم — يمكنك إكمالها في الخطوة التالية.`
-                : `${missing.length} runtime pack(s) still need verification — Step 4 will finish them.`
+                : `${missing.length} runtime pack(s) still need verification — Step 5 will finish them.`
             } else {
               runtimeStatusMsg = isAr ? 'حزم الرسوميات وتوليد الإطارات جاهزة!' : 'DLSS, XeSS & Streamline runtimes ready!'
             }

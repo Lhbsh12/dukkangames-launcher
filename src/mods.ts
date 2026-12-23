@@ -245,7 +245,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const items = issues
       .map(
         issue =>
-          `<li class="mods-health-issue is-${esc(issue.severity || 'degraded')}"><span class="mods-health-source"><bdi dir="ltr">${esc(issue.source)}</bdi></span><code class="mods-health-line" dir="ltr">${esc(issue.line)}</code></li>`,
+          `<li class="mods-health-issue is-${esc(issue.severity || 'degraded')}"><span class="mods-health-source"><bdi dir="ltr" class="ltr-isolate">${esc(issue.source)}</bdi></span><code class="mods-health-line ltr-isolate" dir="ltr">${esc(issue.line)}</code></li>`,
       )
       .join('')
     return `
@@ -310,7 +310,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const pausedByClean = menu.enabled && (allOff || envOff)
     const dotClass = !menu.enabled ? 'hollow' : pausedByClean ? 'warn' : 'ok'
     const hotkeyBadge = menu.hotkey
-      ? `<span class="mods-hotkey-badge">${esc(isAr ? 'الاختصار:' : 'Hotkey:')} <bdi dir="ltr">${esc(menu.hotkey)}</bdi></span>`
+      ? `<span class="mods-hotkey-badge">${esc(isAr ? 'الاختصار:' : 'Hotkey:')} <bdi dir="ltr" class="ltr-isolate">${esc(menu.hotkey)}</bdi></span>`
       : ''
     const oneActiveBadge = menu.conflictGroup
       ? `<span class="mods-excl-badge${menu.enabled && !pausedByClean ? ' is-active' : ' is-peer'}">${esc(tText('mods.oneMenuActiveBadge'))}</span>`
@@ -428,7 +428,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
               <span class="card-title">${esc(isAr ? 'المودات' : 'Mods')}</span>
               <span class="readiness-pill"><span class="dot ${list && !off ? 'ok' : 'warn'}"></span><span>${esc(summary)}</span></span>
             </div>
-            ${list ? `<div class="mods-dir"><span class="mods-dir-text" title="${esc(list.dir)}"><bdi dir="ltr">${esc(list.dir)}</bdi></span></div>` : ''}
+            ${list ? `<div class="mods-dir"><span class="mods-dir-text" title="${esc(list.dir)}"><bdi dir="ltr" class="ltr-isolate">${esc(list.dir)}</bdi></span></div>` : ''}
           </div>
           <div class="mods-top-actions">
             <label class="mods-clean-toggle-wrap" title="${esc(isAr ? 'عند التفعيل تتوقف جميع القوائم لتبقى اللعبة بأقصى سلاسة.' : 'When ON, no menus run — best baseline performance.')}">

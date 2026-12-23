@@ -130,8 +130,8 @@ export function mountStorageView(container: HTMLElement, _ctx?: { config?: unkno
                 <span class="diag-k" style="color:var(--warn);">${isAr ? 'تنظيف بعد الترقية' : 'Post-Upgrade Cleanup Available'}</span>
                 <span class="card-desc">${
                   isAr
-                    ? `تم العثور على <bdi dir="ltr">${esc(fmtSize(totalReclaimable))}</bdi> من الملفات المؤقتة والذاكرات القديمة القابلة للاسترداد بأمان.`
-                    : `Found <bdi dir="ltr">${esc(fmtSize(totalReclaimable))}</bdi> in superseded caches and temporary files safe to reclaim.`
+                    ? `تم العثور على <bdi dir="ltr" class="ltr-isolate">${esc(fmtSize(totalReclaimable))}</bdi> من الملفات المؤقتة والذاكرات القديمة القابلة للاسترداد بأمان.`
+                    : `Found <bdi dir="ltr" class="ltr-isolate">${esc(fmtSize(totalReclaimable))}</bdi> in superseded caches and temporary files safe to reclaim.`
                 }</span>
               </div>`
             : ''
@@ -141,8 +141,8 @@ export function mountStorageView(container: HTMLElement, _ctx?: { config?: unkno
           <span class="diag-k" style="color:var(--ok);">${isAr ? 'ملفات محمية لا تُمس أبداً' : 'Protected — NEVER Touched'}</span>
           <span class="card-desc">${
             isAr
-              ? 'ملفات الحفظ و<bdi dir="ltr">SavesVault</bdi> و<bdi dir="ltr">bindings.ini</bdi> / <bdi dir="ltr">controls.ini</bdi> و<bdi dir="ltr">activation-receipt.json</bdi> والذاكرة النشطة <bdi dir="ltr">cache-v08</bdi> لا يتم تعديلها أو حذفها أبداً.'
-              : 'Saves, <bdi dir="ltr">SavesVault</bdi>, <bdi dir="ltr">bindings.ini</bdi>/<bdi dir="ltr">controls.ini</bdi>, <bdi dir="ltr">activation-receipt.json</bdi>, and active <bdi dir="ltr">cache-v08</bdi> are NEVER touched.'
+              ? 'ملفات الحفظ و<bdi dir="ltr" class="ltr-isolate">SavesVault</bdi> و<bdi dir="ltr" class="ltr-isolate">bindings.ini</bdi> / <bdi dir="ltr" class="ltr-isolate">controls.ini</bdi> و<bdi dir="ltr" class="ltr-isolate">activation-receipt.json</bdi> والذاكرة النشطة <bdi dir="ltr" class="ltr-isolate">cache-v08</bdi> لا يتم تعديلها أو حذفها أبداً.'
+              : 'Saves, <bdi dir="ltr" class="ltr-isolate">SavesVault</bdi>, <bdi dir="ltr" class="ltr-isolate">bindings.ini</bdi>/<bdi dir="ltr" class="ltr-isolate">controls.ini</bdi>, <bdi dir="ltr" class="ltr-isolate">activation-receipt.json</bdi>, and active <bdi dir="ltr" class="ltr-isolate">cache-v08</bdi> are NEVER touched.'
           }</span>
         </div>
 
@@ -151,7 +151,7 @@ export function mountStorageView(container: HTMLElement, _ctx?: { config?: unkno
           <span>${isAr ? 'تضمين ذاكرات التراجع المحمية (غير محدد افتراضياً)' : 'Include rollback-protected caches (unchecked by default)'}</span>
         </label>
 
-        ${errorMsg ? `<p class="card-desc" style="color:var(--danger);"><bdi dir="ltr">${esc(errorMsg)}</bdi></p>` : ''}
+        ${errorMsg ? `<p class="card-desc" style="color:var(--danger);"><bdi dir="ltr" class="ltr-isolate">${esc(errorMsg)}</bdi></p>` : ''}
         ${statusMsg ? `<p class="card-desc" style="color:var(--ok);">${esc(statusMsg)}</p>` : ''}
 
         ${
@@ -167,7 +167,7 @@ export function mountStorageView(container: HTMLElement, _ctx?: { config?: unkno
                         <div style="display:flex;align-items:center;gap:10px;min-width:0;">
                           <input type="checkbox" data-item-id="${esc(item.id)}" ${checked ? 'checked' : ''} ${locked || busy ? 'disabled' : ''} />
                           <div style="display:flex;flex-direction:column;gap:2px;min-width:0;">
-                            <span class="diag-v"><bdi dir="ltr">${esc(item.path)}</bdi></span>
+                            <span class="diag-v"><bdi dir="ltr" class="ltr-isolate">${esc(item.path)}</bdi></span>
                             <span class="card-desc">${esc(item.label)}</span>
                           </div>
                         </div>
@@ -177,7 +177,7 @@ export function mountStorageView(container: HTMLElement, _ctx?: { config?: unkno
                               ? `<span class="status-pill is-warn">${isAr ? 'محمي للتراجع' : 'Rollback Protected'}</span>`
                               : `<span class="status-pill is-ok">${esc(tText('storage.removable'))}</span>`
                           }
-                          <span class="diag-v"><bdi dir="ltr">${esc(fmtSize(item.bytes))}</bdi></span>
+                          <span class="diag-v"><bdi dir="ltr" class="ltr-isolate">${esc(fmtSize(item.bytes))}</bdi></span>
                         </div>
                       </label>`
                   })
