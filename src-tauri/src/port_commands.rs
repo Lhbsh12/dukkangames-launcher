@@ -3,7 +3,7 @@
 use crate::{
     Launcher, Reply, arabic_mod, bindings, budget, config, dukkan_config,
     hardware, installer, lmb_settings, mods, ops_lock, pcsetup, process, profiles,
-    receipt_gate, reply, rollback, runtimes, settings, shader_prep, steam, updater,
+    receipt_gate, reply, rollback, runtimes, settings, shader_prep, steam, storage, updater,
 };
 
 use std::{
@@ -951,6 +951,180 @@ pub async fn rollback_to_previous_port(
         });
     }
     Ok(result)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgraderPrefsSummary {
+    pub save_file_count: usize,
+    pub has_bindings_ini: bool,
+    pub bindings_path: Option<String>,
+    pub rollback: rollback::PreviousPortRollbackStatus,
+    pub gpu_vram_gib: Option<f64>,
+    pub recommended_preset_id: String,
+    pub prefs_wizard_version: u32,
+    pub current_prefs_wizard_version: u32,
+    pub needs_prefs_sheet: bool,
+}
+
+fn count_save_files_in_dir(dir: &Path, max_depth: usize) -> usize {
+    if max_depth == 0 || !dir.is_dir() || storage::has_reparse_component(dir) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if storage::is_reparse_point(&path) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            count += 1;
+        } else if meta.is_dir() {
+            count += count_save_files_in_dir(&path, max_depth - 1);
+        }
+    }
+    count
+}
+
+#[tauri::command]
+pub fn get_upgrader_prefs_summary(state: State<'_, Launcher>) -> UpgraderPrefsSummary {
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    let mut save_file_count = 0usize;
+    if !cfg.paths.data_dir.as_os_str().is_empty() {
+        save_file_count += count_save_files_in_dir(&cfg.paths.data_dir, 6);
+    }
+    let vault_dir = state.base.join("SavesVault");
+    if vault_dir.is_dir()
+        && config::norm_path_key(&vault_dir) != config::norm_path_key(&cfg.paths.data_dir)
+    {
+        save_file_count += count_save_files_in_dir(&vault_dir, 6);
+    }
+
+    let bindings_candidates = [
+        cfg.paths.game_dir.join("bindings.ini"),
+        cfg.paths.data_dir.join("bindings.ini"),
+    ];
+    let found_bindings = bindings_candidates
+        .into_iter()
+        .find(|p| p.is_file() && !storage::is_reparse_point(p));
+    let has_bindings_ini = found_bindings.is_some();
+    let bindings_path = found_bindings.map(|p| p.to_string_lossy().into_owned());
+
+    let rollback = rollback::inspect_previous_port_rollback(&state.base, &cfg);
+    let hw = hardware::detect();
+    let gpu_vram_gib = hw
+        .vram_bytes
+        .map(|b| ((b as f64) / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0);
+    let recommended_preset_id = lmb_settings::recommend_preset(&hw).to_owned();
+    let prefs_wizard_version = cfg.prefs_wizard_version;
+    let current_prefs_wizard_version = config::CURRENT_PREFS_WIZARD_VERSION;
+    let needs_prefs_sheet =
+        cfg.onboarding_completed && prefs_wizard_version < current_prefs_wizard_version;
+
+    UpgraderPrefsSummary {
+        save_file_count,
+        has_bindings_ini,
+        bindings_path,
+        rollback,
+        gpu_vram_gib,
+        recommended_preset_id,
+        prefs_wizard_version,
+        current_prefs_wizard_version,
+        needs_prefs_sheet,
+    }
+}
+
+#[tauri::command]
+pub fn mark_prefs_wizard_seen(state: State<'_, Launcher>) -> Reply<Config> {
+    let _io = lock_unpoisoned(&state.settings_io);
+    reply((|| {
+        let mut cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+        cfg.prefs_wizard_version = config::CURRENT_PREFS_WIZARD_VERSION;
+        save_config_in_base(&state.base, cfg, false)
+    })())
+}
+
+#[tauri::command]
+pub fn legacy_compat_v080_status(state: State<'_, Launcher>) -> rollback::LegacyCompatStatus {
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    rollback::inspect_legacy_compat_v080(&state.base, &cfg)
+}
+
+#[tauri::command]
+pub async fn download_legacy_compat_v080(
+    state: State<'_, Launcher>,
+) -> Reply<rollback::LegacyCompatResult> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            ensure!(
+                !state.runner.busy(),
+                "Close GTA VI before downloading Legacy Compatibility v0.8.0."
+            );
+            let _op_guard = state
+                .op_lock
+                .try_acquire(ops_lock::OpKind::BackupRestore)
+                .map_err(|c| {
+                    anyhow::anyhow!(
+                        "Cannot download compatibility build while {} is active",
+                        c.blocked_by.label()
+                    )
+                })?;
+            let _ops = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Wait for the current operation to finish."))?;
+            let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            rollback::download_and_install_legacy_compat_v080(&state.base, &cfg)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn launch_legacy_compat_v080(state: State<'_, Launcher>) -> Reply<bool> {
+    reply((|| {
+        ensure!(
+            !state.runner.busy(),
+            "Close GTA VI before launching Legacy Compatibility v0.8.0."
+        );
+        let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+        let status = rollback::inspect_legacy_compat_v080(&state.base, &cfg);
+        ensure!(
+            status.installed,
+            "Legacy Compatibility v0.8.0 is not installed yet."
+        );
+        let install_dir = PathBuf::from(
+            status
+                .install_dir
+                .as_deref()
+                .context("Missing Legacy Compatibility v0.8.0 install directory")?,
+        );
+        let exe_path = PathBuf::from(
+            status
+                .exe_path
+                .as_deref()
+                .context("Missing Legacy Compatibility v0.8.0 executable")?,
+        );
+        ensure!(
+            !storage::has_reparse_component(&install_dir) && !storage::is_reparse_point(&exe_path),
+            "Refusing to launch Legacy Compatibility v0.8.0 through a reparse point or symlink"
+        );
+        ensure!(
+            exe_path.is_file(),
+            "Legacy Compatibility v0.8.0 executable is missing: {}",
+            exe_path.display()
+        );
+        rollback::spawn_previous_port_clean(&exe_path, &install_dir)?;
+        Ok(true)
+    })())
 }
 
 #[tauri::command]

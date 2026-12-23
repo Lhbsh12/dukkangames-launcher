@@ -46,7 +46,7 @@ fn main() {
         .map(|v| v.trim().trim_end_matches('/').to_owned())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "https://dukkangames.com".to_owned());
-    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "3.0.3".to_owned());
+    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "3.1.0".to_owned());
     println!("cargo:rustc-env=DUKKAN_SETUP_API_BASE={api_base}");
     println!("cargo:rustc-env=DUKKAN_PORT_APP_VERSION={pkg_version}");
     println!("cargo:rustc-env=DUKKAN_PORT_UPDATE_REPO=Lhbsh12/dukkangames-launcher");

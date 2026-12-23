@@ -653,9 +653,552 @@ pub fn spawn_previous_port_clean(port_exe: &Path, port_dir: &Path) -> Result<()>
     Ok(())
 }
 
+pub const LEGACY_COMPAT_REPO: &str = "Lhbsh12/dukkangames-port";
+pub const LEGACY_COMPAT_TAG: &str = "v0.8.0-dukkangames.7";
+pub const LEGACY_COMPAT_ASSET: &str = "dukkangames-port-win64.zip";
+pub const LEGACY_COMPAT_DIR_NAME: &str = "DukkanGames Port v0.8";
+pub const LEGACY_COMPAT_PUBKEY: &[u8; 32] = include_bytes!("../keys/dukkan-port-release.pub");
+pub const LEGACY_COMPAT_BASE_URL: &str =
+    "https://github.com/Lhbsh12/dukkangames-port/releases/download/v0.8.0-dukkangames.7/";
+pub const LEGACY_COMPAT_APPROX_CACHE_GB: &str = "3.5-4 GB";
+
+const MAX_LEGACY_COMPAT_ZIP_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+const FORBIDDEN_LEGACY_COMPAT_NAMES: &[&str] = &[
+    "DukkanGames Engine",
+    "cache-v08",
+    "data",
+    "SavesVault",
+    "pre-v3-backup",
+    "classic-backup",
+];
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyCompatStatus {
+    pub installed: bool,
+    pub install_dir: Option<String>,
+    pub exe_path: Option<String>,
+    pub tag: String,
+    pub repo: String,
+    pub approx_cache_gb: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyCompatResult {
+    pub ok: bool,
+    pub install_dir: String,
+    pub exe_path: String,
+    pub tag: String,
+    pub repo: String,
+    pub cache_dir: String,
+    pub saves_backup_zip: Option<String>,
+    pub bindings_preserved: bool,
+}
+
+pub fn default_legacy_compat_dir(base: &Path, config: &Config) -> PathBuf {
+    if let Some(gta_root) = config
+        .paths
+        .game_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return gta_root.join(LEGACY_COMPAT_DIR_NAME);
+    }
+    base.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(base)
+        .join(LEGACY_COMPAT_DIR_NAME)
+}
+
+fn find_legacy_compat_exe(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() || storage::has_reparse_component(dir) {
+        return None;
+    }
+    for name in [PORT_EXE_NAME, ENGINE_EXE_NAME] {
+        let candidate = dir.join(name);
+        if candidate.is_file() && !storage::is_reparse_point(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Inspects the side-by-side `DukkanGames Port v0.8` compatibility folder (read-only).
+pub fn inspect_legacy_compat_v080(base: &Path, config: &Config) -> LegacyCompatStatus {
+    let dest = default_legacy_compat_dir(base, config);
+    if let Some(exe) = find_legacy_compat_exe(&dest) {
+        return LegacyCompatStatus {
+            installed: true,
+            install_dir: Some(clean_display_path(&dest)),
+            exe_path: Some(clean_display_path(&exe)),
+            tag: LEGACY_COMPAT_TAG.to_owned(),
+            repo: LEGACY_COMPAT_REPO.to_owned(),
+            approx_cache_gb: LEGACY_COMPAT_APPROX_CACHE_GB.to_owned(),
+        };
+    }
+    LegacyCompatStatus {
+        installed: false,
+        install_dir: None,
+        exe_path: None,
+        tag: LEGACY_COMPAT_TAG.to_owned(),
+        repo: LEGACY_COMPAT_REPO.to_owned(),
+        approx_cache_gb: LEGACY_COMPAT_APPROX_CACHE_GB.to_owned(),
+    }
+}
+
+fn validate_legacy_compat_base_url(base_url: &str) -> Result<String> {
+    let trimmed = base_url.trim();
+    let normalized = if trimmed.ends_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/")
+    };
+    if normalized == LEGACY_COMPAT_BASE_URL {
+        return Ok(normalized);
+    }
+    #[cfg(test)]
+    if normalized.starts_with("http://127.0.0.1:") {
+        return Ok(normalized);
+    }
+    bail!(
+        "Refusing Legacy Compatibility download from non-allowlisted URL: {normalized}"
+    );
+}
+
+fn validate_legacy_compat_dest(dest: &Path, base: &Path, config: &Config) -> Result<()> {
+    ensure!(
+        !dest.as_os_str().is_empty(),
+        "Legacy Compatibility destination directory is empty"
+    );
+    ensure!(
+        !storage::has_reparse_component(dest),
+        "Refusing Legacy Compatibility install into reparse point or symlink path: {}",
+        dest.display()
+    );
+    if let Some(name) = dest.file_name().and_then(|n| n.to_str()) {
+        for forbidden in FORBIDDEN_LEGACY_COMPAT_NAMES {
+            ensure!(
+                !name.eq_ignore_ascii_case(forbidden),
+                "Refusing Legacy Compatibility install into protected folder '{forbidden}'"
+            );
+        }
+    }
+    let dest_key = norm_key(dest);
+    let mut protected_paths = vec![
+        base.join(crate::config::ENGINE_SUBDIR_NAME),
+        base.join("cache-v08"),
+        base.join("data"),
+        base.join("SavesVault"),
+        base.join("pre-v3-backup"),
+        base.join("classic-backup"),
+    ];
+    if !config.paths.cache_dir.as_os_str().is_empty() {
+        protected_paths.push(config.paths.cache_dir.clone());
+    }
+    if !config.paths.data_dir.as_os_str().is_empty() {
+        protected_paths.push(config.paths.data_dir.clone());
+    }
+    if !config.paths.game_dir.as_os_str().is_empty() {
+        protected_paths.push(config.paths.game_dir.clone());
+        if let Some(parent) = config.paths.game_dir.parent() {
+            protected_paths.push(parent.join(crate::config::ENGINE_SUBDIR_NAME));
+            protected_paths.push(parent.join("cache-v08"));
+        }
+    }
+    for protected in protected_paths {
+        let p_key = norm_key(&protected);
+        let overlaps = !p_key.is_empty()
+            && (dest_key == p_key
+                || dest_key.starts_with(&format!("{p_key}\\"))
+                || p_key.starts_with(&format!("{dest_key}\\")));
+        if overlaps {
+            bail!(
+                "Refusing Legacy Compatibility install into protected path: {}",
+                dest.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn download_legacy_asset(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<()> {
+    use std::io::Read as _;
+    use std::io::Write as _;
+
+    let resp = client
+        .get(url)
+        .send()
+        .with_context(|| format!("Requesting {url}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        bail!("asset_not_published: {url} returned HTTP 404");
+    }
+    ensure!(
+        status.is_success(),
+        "Download failed for {url}: HTTP {status}"
+    );
+    let mut out = fs::File::create(dest)
+        .with_context(|| format!("Creating temp file {}", dest.display()))?;
+    let mut reader = resp.take(max_bytes.saturating_add(1));
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        ensure!(
+            total <= max_bytes,
+            "Downloaded asset exceeded maximum allowed size ({max_bytes} bytes): {url}"
+        );
+        out.write_all(&buf[..n])?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+pub fn download_and_install_legacy_compat_from_base_url(
+    base_url: &str,
+    base: &Path,
+    config: &Config,
+    pubkey: &[u8; 32],
+    dest_override: Option<&Path>,
+) -> Result<LegacyCompatResult> {
+    let url_base = validate_legacy_compat_base_url(base_url)?;
+    ensure!(
+        !storage::has_reparse_component(base),
+        "Refusing Legacy Compatibility install with reparse point in base directory"
+    );
+    let dest_dir = dest_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_legacy_compat_dir(base, config));
+    validate_legacy_compat_dest(&dest_dir, base, config)?;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("dukkan-legacy-v080-")
+        .tempdir()
+        .context("Creating temporary directory for Legacy Compatibility download")?;
+    let sums_path = tmp.path().join(crate::installer::CHECKSUMS_NAME);
+    let sig_path = tmp.path().join(crate::installer::CHECKSUMS_SIG_NAME);
+    let zip_path = tmp.path().join(LEGACY_COMPAT_ASSET);
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .context("Building HTTP client")?;
+
+    download_legacy_asset(
+        &client,
+        &format!("{url_base}{}", crate::installer::CHECKSUMS_NAME),
+        &sums_path,
+        crate::installer::MAX_CHECKSUMS_BYTES as u64,
+    )?;
+    download_legacy_asset(
+        &client,
+        &format!("{url_base}{}", crate::installer::CHECKSUMS_SIG_NAME),
+        &sig_path,
+        crate::installer::MAX_SIGNATURE_BYTES as u64,
+    )?;
+    download_legacy_asset(
+        &client,
+        &format!("{url_base}{LEGACY_COMPAT_ASSET}"),
+        &zip_path,
+        MAX_LEGACY_COMPAT_ZIP_BYTES,
+    )?;
+
+    let sums_bytes = fs::read(&sums_path).context("Reading downloaded SHA256SUMS.txt")?;
+    let sig_bytes = fs::read(&sig_path).context("Reading downloaded SHA256SUMS.txt.sig")?;
+    crate::installer::verify_checksums_ed25519(&sums_bytes, &sig_bytes, pubkey)?;
+    let sums_text =
+        std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+    crate::installer::verify_checksums_header(sums_text, LEGACY_COMPAT_REPO, LEGACY_COMPAT_TAG)?;
+    let expected_sha =
+        crate::installer::extract_checksum_for_asset(sums_text, LEGACY_COMPAT_ASSET)?;
+    let actual_sha = crate::installer::sha256_file_hex(&zip_path)?;
+    ensure!(
+        actual_sha.eq_ignore_ascii_case(&expected_sha),
+        "SHA-256 mismatch for {LEGACY_COMPAT_ASSET}: expected {expected_sha}, got {actual_sha}"
+    );
+
+    // Back up active saves before writing launcher-config.json side-by-side.
+    let active_data_dir = if !config.paths.data_dir.as_os_str().is_empty() {
+        config.paths.data_dir.clone()
+    } else {
+        base.join("data")
+    };
+    let saves_backup_zip = if pcsetup::has_saved_game_data(&active_data_dir) {
+        let backup_root = base.join("pre-v3-backup");
+        fs::create_dir_all(&backup_root)?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let zip_dest = backup_root.join(format!("saves-before-legacy-v080-{ts}.zip"));
+        match pcsetup::backup_saves_zip(&active_data_dir, &zip_dest) {
+            Ok(_) => Some(clean_display_path(&zip_dest)),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let bindings_preserved = !config.paths.game_dir.as_os_str().is_empty()
+        && config.paths.game_dir.join("bindings.ini").is_file();
+
+    crate::installer::safe_extract_zip(&zip_path, &dest_dir)?;
+
+    let cache_dir = dest_dir.join("cache-v06");
+    let mut paths_obj = serde_json::Map::new();
+    if !config.paths.game_dir.as_os_str().is_empty() {
+        paths_obj.insert(
+            "gameDir".to_owned(),
+            serde_json::Value::String(clean_display_path(&config.paths.game_dir)),
+        );
+    }
+    paths_obj.insert(
+        "dataDir".to_owned(),
+        serde_json::Value::String(clean_display_path(&active_data_dir)),
+    );
+    paths_obj.insert(
+        "cacheDir".to_owned(),
+        serde_json::Value::String(clean_display_path(&cache_dir)),
+    );
+    let launcher_cfg = serde_json::json!({ "paths": paths_obj });
+    let mut encoded = serde_json::to_vec_pretty(&launcher_cfg)?;
+    encoded.push(b'\n');
+    atomic_write_bytes(&dest_dir.join("launcher-config.json"), &encoded)?;
+
+    let exe_path = find_legacy_compat_exe(&dest_dir)
+        .ok_or_else(|| anyhow::anyhow!("Extracted archive did not contain {PORT_EXE_NAME} or {ENGINE_EXE_NAME}"))?;
+
+    Ok(LegacyCompatResult {
+        ok: true,
+        install_dir: clean_display_path(&dest_dir),
+        exe_path: clean_display_path(&exe_path),
+        tag: LEGACY_COMPAT_TAG.to_owned(),
+        repo: LEGACY_COMPAT_REPO.to_owned(),
+        cache_dir: clean_display_path(&cache_dir),
+        saves_backup_zip,
+        bindings_preserved,
+    })
+}
+
+pub fn download_and_install_legacy_compat_v080(
+    base: &Path,
+    config: &Config,
+) -> Result<LegacyCompatResult> {
+    download_and_install_legacy_compat_from_base_url(
+        LEGACY_COMPAT_BASE_URL,
+        base,
+        config,
+        LEGACY_COMPAT_PUBKEY,
+        None,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_signed_fixture(entry_name: &str, entry_bytes: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]) {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+
+        let mut zip_buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file(entry_name, opts).unwrap();
+            zw.write_all(entry_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let hash_hex = hex::encode(Sha256::digest(&zip_buf));
+        let sums = format!(
+            "# DukkanGames Port {LEGACY_COMPAT_REPO} {LEGACY_COMPAT_TAG}\n{hash_hex}  {LEGACY_COMPAT_ASSET}\n"
+        )
+        .into_bytes();
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pubkey: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        let sig = kp.sign(&sums).as_ref().to_vec();
+        (sums, sig, zip_buf, pubkey)
+    }
+
+    fn spawn_mock_release_server(
+        routes: Vec<(String, u16, Vec<u8>)>,
+        expected_hits: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected_hits {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let line = std::str::from_utf8(&req[..n])
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                if let Some((_, status, body)) = routes.iter().find(|(p, _, _)| p == path) {
+                    let reason = if *status == 200 { "OK" } else { "Not Found" };
+                    let hdr = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/"), handle)
+    }
+
+    #[test]
+    fn legacy_compat_valid_signed_zip_installs_side_by_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let game = seed_game_dir(tmp.path());
+        fs::create_dir_all(base.join("cache-v08")).unwrap();
+        fs::write(base.join("cache-v08/keep.bin"), b"warm-v08").unwrap();
+        let data_dir = base.join("data");
+        fs::create_dir_all(data_dir.join("7952987A/saves")).unwrap();
+        fs::write(data_dir.join("7952987A/saves/slot1.sav"), b"save-v3").unwrap();
+        fs::write(game.join("bindings.ini"), b"[keys]\njump = Space\n").unwrap();
+
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game.clone();
+        cfg.paths.data_dir = data_dir.clone();
+        cfg.paths.cache_dir = base.join("cache-v08");
+
+        let (sums, sig, zip_buf, pubkey) = make_signed_fixture(PORT_EXE_NAME, b"MZ-legacy");
+        let (url, server) = spawn_mock_release_server(
+            vec![
+                (format!("/{}", crate::installer::CHECKSUMS_NAME), 200, sums),
+                (format!("/{}", crate::installer::CHECKSUMS_SIG_NAME), 200, sig),
+                (format!("/{LEGACY_COMPAT_ASSET}"), 200, zip_buf),
+            ],
+            3,
+        );
+
+        let res = download_and_install_legacy_compat_from_base_url(&url, &base, &cfg, &pubkey, None)
+            .expect("valid signed zip should install side-by-side");
+        server.join().unwrap();
+
+        assert!(res.ok);
+        assert!(res.bindings_preserved);
+        assert!(PathBuf::from(&res.exe_path).is_file());
+        assert!(res.cache_dir.ends_with("cache-v06"));
+        // Protected dirs untouched.
+        assert_eq!(fs::read(base.join("cache-v08/keep.bin")).unwrap(), b"warm-v08");
+        assert_eq!(fs::read(data_dir.join("7952987A/saves/slot1.sav")).unwrap(), b"save-v3");
+        assert_eq!(fs::read(game.join("bindings.ini")).unwrap(), b"[keys]\njump = Space\n");
+    }
+
+    #[test]
+    fn legacy_compat_rejects_tampered_signature() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let game = seed_game_dir(tmp.path());
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+
+        let (sums, mut sig, zip_buf, pubkey) = make_signed_fixture(PORT_EXE_NAME, b"MZ-legacy");
+        sig[0] ^= 0xFF;
+        let (url, server) = spawn_mock_release_server(
+            vec![
+                (format!("/{}", crate::installer::CHECKSUMS_NAME), 200, sums),
+                (format!("/{}", crate::installer::CHECKSUMS_SIG_NAME), 200, sig),
+                (format!("/{LEGACY_COMPAT_ASSET}"), 200, zip_buf),
+            ],
+            3,
+        );
+
+        let err = download_and_install_legacy_compat_from_base_url(&url, &base, &cfg, &pubkey, None)
+            .expect_err("tampered signature must be rejected");
+        server.join().unwrap();
+        assert!(err.to_string().to_lowercase().contains("signature"));
+    }
+
+    #[test]
+    fn legacy_compat_404_returns_asset_not_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let game = seed_game_dir(tmp.path());
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+
+        let (_, _, _, pubkey) = make_signed_fixture(PORT_EXE_NAME, b"MZ");
+        let (url, server) = spawn_mock_release_server(vec![], 1);
+
+        let err = download_and_install_legacy_compat_from_base_url(&url, &base, &cfg, &pubkey, None)
+            .expect_err("HTTP 404 must return asset_not_published");
+        server.join().unwrap();
+        assert!(err.to_string().contains("asset_not_published"));
+    }
+
+    #[test]
+    fn legacy_compat_rejects_colliding_dest_and_path_traversal_zip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let game = seed_game_dir(tmp.path());
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+
+        let (_, _, _, pubkey) = make_signed_fixture(PORT_EXE_NAME, b"MZ");
+        let colliding = base.join("cache-v08");
+        let err = download_and_install_legacy_compat_from_base_url(
+            "http://127.0.0.1:9/",
+            &base,
+            &cfg,
+            &pubkey,
+            Some(&colliding),
+        )
+        .expect_err("colliding dest must be rejected");
+        assert!(err.to_string().to_lowercase().contains("protected"));
+
+        // Path traversal zip entry must be rejected by safe_extract_zip.
+        let (sums, sig, zip_buf, pubkey2) = make_signed_fixture("../escape.txt", b"bad");
+        let (url, server) = spawn_mock_release_server(
+            vec![
+                (format!("/{}", crate::installer::CHECKSUMS_NAME), 200, sums),
+                (format!("/{}", crate::installer::CHECKSUMS_SIG_NAME), 200, sig),
+                (format!("/{LEGACY_COMPAT_ASSET}"), 200, zip_buf),
+            ],
+            3,
+        );
+        let err2 = download_and_install_legacy_compat_from_base_url(&url, &base, &cfg, &pubkey2, None)
+            .expect_err("path traversal zip must be rejected");
+        server.join().unwrap();
+        assert!(!tmp.path().join("escape.txt").exists());
+        assert!(!err2.to_string().is_empty());
+    }
 
     fn seed_game_dir(root: &Path) -> PathBuf {
         let game = root.join("GTA 6").join("Game Files");

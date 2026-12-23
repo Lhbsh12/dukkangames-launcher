@@ -15,8 +15,9 @@ import { mountGraphicsView } from './views/graphics'
 import { mountPlayView } from './views/play'
 import { mountQuickPlayView } from './views/quickplay'
 import { mountSystemView } from './views/system'
-import { mountWizardView } from './views/wizard'
+import { mountFirstUpdatePrefsSheet, mountWizardView, type UpgraderPrefsSummaryLike } from './views/wizard'
 import { bindUpdateButtons, renderUpdateButtonHtml } from './update-ui'
+import { disposeSharedLaunchPipeline, getSharedLaunchPipeline } from './launch-pipeline'
 import type {
   AppMode,
   Config,
@@ -30,7 +31,7 @@ import type {
   ShellViewId,
 } from './types'
 
-const APP_VERSION = '3.0.3'
+const APP_VERSION = '3.1.0'
 const LANG_STORAGE_KEY = 'dukkan.lang'
 
 interface NavEntry {
@@ -164,6 +165,8 @@ const state: {
 
 let activeViewCleanup: (() => void) | null = null
 let activeModsController: ModsViewController | null = null
+let prefsSheetCleanup: (() => void) | null = null
+let prefsSheetChecked = false
 let unlistenModeSwitch: UnlistenFn | null = null
 let unlistenProcessStatus: UnlistenFn | null = null
 let shaderPrepRunning = false
@@ -945,6 +948,8 @@ function renderApp(): void {
 }
 
 async function init(): Promise<void> {
+  // Initialize app-level launch pipeline singleton so EN↔AR remounts never kill active shader prep.
+  getSharedLaunchPipeline(buildContext())
   // Apply direction early without premature render before launch mode resolves.
   applyDir(getLang())
   void syncViewportScale()
@@ -1046,6 +1051,29 @@ async function init(): Promise<void> {
   updateAudioButtonUi()
 
   renderApp()
+  if (state.appMode === 'full' && !prefsSheetChecked) {
+    prefsSheetChecked = true
+    void (async () => {
+      try {
+        const summary = await invoke<UpgraderPrefsSummaryLike>('get_upgrader_prefs_summary')
+        if (summary?.needsPrefsSheet === true && state.appMode === 'full' && !prefsSheetCleanup) {
+          prefsSheetCleanup = mountFirstUpdatePrefsSheet(
+            document.body,
+            buildContext(),
+            summary,
+            () => {
+              const cleanup = prefsSheetCleanup
+              prefsSheetCleanup = null
+              cleanup?.()
+              renderApp()
+            },
+          )
+        }
+      } catch (err) {
+        console.warn('[prefs-sheet] get_upgrader_prefs_summary failed:', err)
+      }
+    })()
+  }
   if (!audioMuted && !(state.running && activeProcessKind === 'play')) {
     startHypeAudioLoop()
   }
@@ -1105,6 +1133,7 @@ window.addEventListener('beforeunload', () => {
     focusSyncTimer = null
   }
   cleanupMounted()
+  disposeSharedLaunchPipeline()
   if (unlistenModeSwitch) {
     unlistenModeSwitch()
     unlistenModeSwitch = null

@@ -1472,6 +1472,18 @@ fn resolve_launch_mode(quick_play: bool, wizard: bool, onboarding_completed: boo
     }
 }
 
+pub fn should_show_prefs_sheet(
+    quick_play: bool,
+    wizard: bool,
+    onboarding_completed: bool,
+    prefs_wizard_version: u32,
+) -> bool {
+    onboarding_completed
+        && !wizard
+        && !quick_play
+        && prefs_wizard_version < dukkan_setup::config::CURRENT_PREFS_WIZARD_VERSION
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match dukkan_setup::installer::parse_cli_args(&raw_args) {
@@ -1736,6 +1748,11 @@ fn main() {
             dukkan_setup::port_commands::restore_saves,
             dukkan_setup::port_commands::previous_port_rollback_status,
             dukkan_setup::port_commands::rollback_to_previous_port,
+            dukkan_setup::port_commands::get_upgrader_prefs_summary,
+            dukkan_setup::port_commands::mark_prefs_wizard_seen,
+            dukkan_setup::port_commands::legacy_compat_v080_status,
+            dukkan_setup::port_commands::download_legacy_compat_v080,
+            dukkan_setup::port_commands::launch_legacy_compat_v080,
             dukkan_setup::mods::mods_list,
             dukkan_setup::mods::mods_set_all_off,
             dukkan_setup::mods::mods_open_folder,
@@ -1762,6 +1779,22 @@ mod tests {
         assert_eq!(resolve_launch_mode(true, false, true), "quick-play");
         assert_eq!(resolve_launch_mode(false, true, true), "wizard");
         assert_eq!(resolve_launch_mode(false, true, false), "wizard");
+    }
+
+    #[test]
+    fn should_show_prefs_sheet_handles_all_launch_paths() {
+        let cur = dukkan_setup::config::CURRENT_PREFS_WIZARD_VERSION;
+        // Fresh install: onboarding wizard handles it, not the upgrader sheet.
+        assert!(!super::should_show_prefs_sheet(false, false, false, 0));
+        // Upgraded normal open: completed onboarding + stale prefs_wizard_version -> show sheet.
+        assert!(super::should_show_prefs_sheet(false, false, true, 0));
+        // --quick-play must stay non-blocking.
+        assert!(!super::should_show_prefs_sheet(true, false, true, 0));
+        // --wizard opens full onboarding instead.
+        assert!(!super::should_show_prefs_sheet(false, true, true, 0));
+        // Already reviewed user must not be prompted again.
+        assert!(!super::should_show_prefs_sheet(false, false, true, cur));
+        assert!(!super::should_show_prefs_sheet(false, false, true, cur + 1));
     }
 
     #[test]

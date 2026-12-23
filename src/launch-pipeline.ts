@@ -45,6 +45,10 @@ export interface LaunchPipelineController {
   dismissError(): void
   dispose(): void
   getState(): LaunchPipelineState
+  getSnapshot(): LaunchPipelineState
+  setContext(nextCtx: ShellViewContext): void
+  setCallbacks(onState: ((state: LaunchPipelineState) => void) | null): void
+  subscribe(listener: (state: LaunchPipelineState) => void): () => void
 }
 
 export const IDLE_PIPELINE_STATE: LaunchPipelineState = {
@@ -82,10 +86,47 @@ function formatPipelineError(raw: string, isAr: boolean): string {
   return raw
 }
 
+function phaseTitle(phase: LaunchPhase, isAr: boolean): string | null {
+  switch (phase) {
+    case 'checking':
+      return isAr ? 'جارٍ فحص ملفات اللعبة والتفعيل…' : 'Checking game files & activation…'
+    case 'runtimes':
+      return isAr ? 'جارٍ تجهيز حزم الرسوميات والتشغيل الأساسية…' : 'Installing essential runtimes & drivers…'
+    case 'arabic':
+      return isAr ? 'جارٍ تجهيز ملفات التعريب العربي…' : 'Preparing Arabic language pack…'
+    case 'shaders':
+      return isAr ? 'جارٍ تجهيز المظللات لأول تشغيل…' : 'Preparing shaders for first launch…'
+    case 'launching':
+      return isAr ? 'جارٍ تشغيل Grand Theft Auto VI…' : 'Launching Grand Theft Auto VI…'
+    default:
+      return null
+  }
+}
+
+function phaseDefaultDetail(phase: LaunchPhase, isAr: boolean): string | null {
+  switch (phase) {
+    case 'checking':
+      return isAr ? 'فحص تلقائي سريع قبل التشغيل.' : 'Quick automatic check before launch.'
+    case 'arabic':
+      return isAr ? 'تحميل ملفات التعريب الموثوقة تلقائياً…' : 'Downloading verified Arabic localization files…'
+    case 'shaders':
+      return isAr
+        ? 'مرة واحدة فقط (~2–6 دقائق) للعب بدون أي تقطيع — ستعمل اللعبة تلقائياً فور الانتهاء.'
+        : 'One-time setup (~2–6 min) for stutter-free play — GTA VI launches automatically when done.'
+    case 'launching':
+      return isAr ? 'كل شيء جاهز — استمتع باللعب!' : 'Everything is ready — enjoy Vice City!'
+    default:
+      return null
+  }
+}
+
 export function createLaunchPipeline(
-  ctx: ShellViewContext,
-  onState: (state: LaunchPipelineState) => void,
+  initialCtx: ShellViewContext,
+  initialOnState?: (state: LaunchPipelineState) => void,
 ): LaunchPipelineController {
+  let ctx = initialCtx
+  let callbackListener: ((state: LaunchPipelineState) => void) | null = initialOnState ?? null
+  const subscribers = new Set<(state: LaunchPipelineState) => void>()
   let disposed = false
   let cancelledByUser = false
   let cancelling = false
@@ -97,11 +138,37 @@ export function createLaunchPipeline(
   let unlistenProcess: UnlistenFn | null = null
   let cancelShaderWait: (() => void) | null = null
   let current: LaunchPipelineState = { ...IDLE_PIPELINE_STATE }
+  let currentLang: 'en' | 'ar' = getLang()
+  let customDetail = false
+
+  const relocalizeSnapshot = () => {
+    const lang = getLang()
+    if (lang === currentLang) return
+    currentLang = lang
+    const isAr = lang === 'ar'
+    const nextTitle = phaseTitle(current.phase, isAr)
+    const nextDetail = !customDetail ? phaseDefaultDetail(current.phase, isAr) : null
+    if (nextTitle !== null || nextDetail !== null) {
+      current = {
+        ...current,
+        title: nextTitle ?? current.title,
+        detail: nextDetail ?? current.detail,
+      }
+    }
+  }
+
+  const notifyAll = () => {
+    callbackListener?.(current)
+    for (const listener of subscribers) {
+      listener(current)
+    }
+  }
 
   const emit = (patch: Partial<LaunchPipelineState>) => {
     if (disposed) return
+    currentLang = getLang()
     current = { ...current, ...patch }
-    onState(current)
+    notifyAll()
   }
 
   const stopElapsed = () => {
@@ -161,15 +228,12 @@ export function createLaunchPipeline(
         const pct = done !== null && total !== null ? Math.min(100, Math.round((done / total) * 100)) : null
         if (st.active) {
           const isAr = getLang() === 'ar'
+          customDetail = Boolean(st.message)
           emit({
             phase: 'shaders',
             stageIndex: 2,
-            title: isAr ? 'جارٍ تجهيز المظللات لأول تشغيل…' : 'Preparing shaders for first launch…',
-            detail:
-              st.message ||
-              (isAr
-                ? 'مرة واحدة فقط (~2–6 دقائق) للعب بدون أي تقطيع — ستعمل اللعبة تلقائياً فور الانتهاء.'
-                : 'One-time setup (~2–6 min) for stutter-free play — GTA VI launches automatically when done.'),
+            title: phaseTitle('shaders', isAr) ?? '',
+            detail: st.message || (phaseDefaultDetail('shaders', isAr) ?? ''),
             done,
             total,
             percent: pct,
@@ -208,12 +272,13 @@ export function createLaunchPipeline(
     const isAr = getLang() === 'ar'
 
     try {
+      customDetail = false
       emit({
         ...IDLE_PIPELINE_STATE,
         phase: 'checking',
         stageIndex: 1,
-        title: isAr ? 'جارٍ فحص ملفات اللعبة والتفعيل…' : 'Checking game files & activation…',
-        detail: isAr ? 'فحص تلقائي سريع قبل التشغيل.' : 'Quick automatic check before launch.',
+        title: phaseTitle('checking', isAr) ?? '',
+        detail: phaseDefaultDetail('checking', isAr) ?? '',
         canCancel: false,
       })
 
@@ -318,10 +383,11 @@ export function createLaunchPipeline(
       const missingRequired = runtimes.filter((pkg) => !pkg.optional && pkg.status !== 'Verified')
       if (missingRequired.length > 0) {
         startElapsed()
+        customDetail = true
         emit({
           phase: 'runtimes',
           stageIndex: 1,
-          title: isAr ? 'جارٍ تجهيز حزم الرسوميات والتشغيل الأساسية…' : 'Installing essential runtimes & drivers…',
+          title: phaseTitle('runtimes', isAr) ?? '',
           detail: isAr
             ? `جارٍ تحميل والتحقق من ${missingRequired.length} حزم مطلوبة (DLSS / XeSS / Streamline / D3D12)…`
             : `Downloading & verifying ${missingRequired.length} required runtime pack(s)…`,
@@ -332,6 +398,7 @@ export function createLaunchPipeline(
           const p = ev.payload
           if (!p || disposed) return
           const pct = p.total && p.total > 0 ? Math.min(100, Math.round((p.bytes / p.total) * 100)) : null
+          customDetail = Boolean(p.message || p.id)
           emit({
             phase: 'runtimes',
             stageIndex: 1,
@@ -377,11 +444,12 @@ export function createLaunchPipeline(
           arStatus.activeFont !== cfg.arabicFont
         ) {
           startElapsed()
+          customDetail = false
           emit({
             phase: 'arabic',
             stageIndex: 1,
-            title: isAr ? 'جارٍ تجهيز ملفات التعريب العربي…' : 'Preparing Arabic language pack…',
-            detail: isAr ? 'تحميل ملفات التعريب الموثوقة تلقائياً…' : 'Downloading verified Arabic localization files…',
+            title: phaseTitle('arabic', isAr) ?? '',
+            detail: phaseDefaultDetail('arabic', isAr) ?? '',
             percent: null,
             canCancel: false,
           })
@@ -389,6 +457,7 @@ export function createLaunchPipeline(
             const p = ev.payload
             if (!p || disposed) return
             const pct = p.total && p.total > 0 ? Math.min(100, Math.round((p.bytes / p.total) * 100)) : null
+            customDetail = Boolean(p.message || p.stage)
             emit({
               phase: 'arabic',
               stageIndex: 1,
@@ -449,13 +518,12 @@ export function createLaunchPipeline(
         }
 
         startElapsed()
+        customDetail = false
         emit({
           phase: 'shaders',
           stageIndex: 2,
-          title: isAr ? 'جارٍ تجهيز المظللات لأول تشغيل…' : 'Preparing shaders for first launch…',
-          detail: isAr
-            ? 'مرة واحدة فقط (~2–6 دقائق) للعب بدون أي تقطيع — ستعمل اللعبة تلقائياً فور الانتهاء.'
-            : 'One-time setup (~2–6 min) for stutter-free play — GTA VI launches automatically when done.',
+          title: phaseTitle('shaders', isAr) ?? '',
+          detail: phaseDefaultDetail('shaders', isAr) ?? '',
           done: 0,
           total: null,
           percent: null,
@@ -490,11 +558,12 @@ export function createLaunchPipeline(
       if (isStale()) return
 
       // 6. Auto-launch Grand Theft Auto VI!
+      customDetail = false
       emit({
         phase: 'launching',
         stageIndex: 3,
-        title: isAr ? 'جارٍ تشغيل Grand Theft Auto VI…' : 'Launching Grand Theft Auto VI…',
-        detail: isAr ? 'كل شيء جاهز — استمتع باللعب!' : 'Everything is ready — enjoy Vice City!',
+        title: phaseTitle('launching', isAr) ?? '',
+        detail: phaseDefaultDetail('launching', isAr) ?? '',
         percent: 100,
         canCancel: false,
       })
@@ -570,6 +639,30 @@ export function createLaunchPipeline(
     }
     stopElapsed()
     clearListeners()
+    subscribers.clear()
+    callbackListener = null
+  }
+
+  const getSnapshot = (): LaunchPipelineState => {
+    relocalizeSnapshot()
+    return current
+  }
+
+  const setContext = (nextCtx: ShellViewContext) => {
+    ctx = nextCtx
+  }
+
+  const setCallbacks = (onState: ((state: LaunchPipelineState) => void) | null) => {
+    callbackListener = onState
+  }
+
+  const subscribe = (listener: (state: LaunchPipelineState) => void): (() => void) => {
+    subscribers.add(listener)
+    relocalizeSnapshot()
+    listener(current)
+    return () => {
+      subscribers.delete(listener)
+    }
   }
 
   return {
@@ -579,6 +672,28 @@ export function createLaunchPipeline(
     notifyProcessExit: reset,
     dismissError,
     dispose,
-    getState: () => current,
+    getState: getSnapshot,
+    getSnapshot,
+    setContext,
+    setCallbacks,
+    subscribe,
+  }
+}
+
+let sharedPipeline: LaunchPipelineController | null = null
+
+export function getSharedLaunchPipeline(ctx: ShellViewContext): LaunchPipelineController {
+  if (!sharedPipeline) {
+    sharedPipeline = createLaunchPipeline(ctx)
+  } else {
+    sharedPipeline.setContext(ctx)
+  }
+  return sharedPipeline
+}
+
+export function disposeSharedLaunchPipeline(): void {
+  if (sharedPipeline) {
+    sharedPipeline.dispose()
+    sharedPipeline = null
   }
 }

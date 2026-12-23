@@ -4,10 +4,12 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import heroUrl from '../assets/gta-vi-hero.webp'
 import logoUrl from '../assets/logo.png'
-import { getLang, setLang } from '../i18n/index'
+import { getLang, setLang, t } from '../i18n/index'
 import type {
   ActivationStatus,
+  ArabicFont,
   ArabicModStatus,
+  ArabicMode,
   BatchFixReport,
   DownloadOutcome,
   DownloadProgress,
@@ -15,6 +17,8 @@ import type {
   EngineEnsureResult,
   ExistingFolderResult,
   Hardware,
+  InputMode,
+  LmbPresetDto,
   LmbPresetId,
   LmbStateDto,
   ManifestPreview,
@@ -89,6 +93,45 @@ const normalizeTierId = (raw?: string | null): Exclude<LmbPresetId, 'custom'> | 
   return null
 }
 
+export interface UpgraderPrefsSummaryLike {
+  saveFileCount: number
+  hasBindingsIni: boolean
+  bindingsPath?: string | null
+  rollback?: { available?: boolean; version?: string | null; [k: string]: unknown }
+  gpuVramGib: number | null
+  recommendedPresetId: string
+  prefsWizardVersion: number
+  currentPrefsWizardVersion: number
+  needsPrefsSheet: boolean
+}
+
+type LmbPresetWithVram = LmbPresetDto & {
+  minVramGb?: number
+  recommendedVramGb?: number
+  tierId?: string
+}
+
+const FALLBACK_RECOMMENDED_VRAM_GB: Record<Exclude<LmbPresetId, 'custom'>, number> = {
+  ultra_low_6gb: 6,
+  low_spec_8gb: 8,
+  series_s: 8,
+  series_x: 12,
+  ps5_pro: 12,
+  high_end_pc: 16,
+}
+
+const resolvePresetRecommendedVram = (
+  tierId: string,
+  presets: LmbPresetWithVram[],
+): number | null => {
+  const dto = presets.find((p) => p.id === tierId || p.tierId === tierId)
+  if (dto && typeof dto.recommendedVramGb === 'number' && Number.isFinite(dto.recommendedVramGb) && dto.recommendedVramGb > 0) {
+    return dto.recommendedVramGb
+  }
+  const norm = normalizeTierId(tierId)
+  return norm ? FALLBACK_RECOMMENDED_VRAM_GB[norm] : null
+}
+
 let savedWizardStep: number | null = null
 
 export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): () => void {
@@ -123,12 +166,14 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
   let runtimeStatusMsg = ''
 
   let hw: Hardware | null = null
+  let lmbPresets: LmbPresetWithVram[] = []
   let existingLmb = false
   let lmbMismatchHint = false
   let lmbHighStreamBudget = false
   let optOptimize = true
   let recommendedTier: Exclude<LmbPresetId, 'custom'> = 'low_spec_8gb'
   let selectedTier: Exclude<LmbPresetId, 'custom'> = 'low_spec_8gb'
+  let hasBindingsIni = false
   let optSteam = false
   let steam: SteamStatus = { installed: false, running: false, added: false, steamPath: null, userCount: 0 }
   let runtimes: Package[] = []
@@ -792,7 +837,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           </div>
         </div>
         <div class="wiz-banner" style="padding:6px 10px;font-size:11.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="vc-badge vc-badge-accent" style="font-size:10px;">${isAr ? formatBidiTokens('الجديد في v3.0.3') : "What's New in v3.0.3"}</span>
+          <span class="vc-badge vc-badge-accent" style="font-size:10px;">${isAr ? formatBidiTokens('الجديد في v3.1.0') : "What's New in v3.1.0"}</span>
           <span>${isAr ? formatBidiTokens('ملفات الحفظ والأزرار محفوظة 100% — كاش المظللات في مجلد DukkanGames Engine، وتجميع المظللات إلزامي عند أول تشغيل.') : 'Saves & keybinds stay 100% safe — shader cache lives in DukkanGames Engine and compiles automatically on first launch.'}</span>
         </div>
         ${
@@ -818,7 +863,26 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
             }).join('')}
           </div>
         </div>
-        <div id="wizHighEndWarn" class="wiz-banner is-warn" role="alert" style="padding:6px 10px;font-size:11.5px;"${selectedTier === 'high_end_pc' && hw?.vramBytes && hw.vramBytes < 15.5 * 1024 ** 3 ? '' : ' hidden'}>${isAr ? formatBidiTokens('تحذير: وضع High-End PC يتطلب >= 16 GB VRAM وقد يسبب تقطيعاً شديداً على بطاقتك.') : 'Warning: High-End PC requires >= 16 GB VRAM and may severely stutter on your current GPU.'}</div>
+        ${(() => {
+          const detectedVramGib = hw?.vramBytes ? hw.vramBytes / 1024 ** 3 : null
+          const reqVram = resolvePresetRecommendedVram(selectedTier, lmbPresets)
+          const showWarn =
+            detectedVramGib !== null &&
+            reqVram !== null &&
+            reqVram > detectedVramGib + 0.5
+          return `<div id="wizHighEndWarn" class="v31-vram-warn wiz-banner is-warn" role="alert" style="padding:7px 10px;font-size:11.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"${showWarn ? '' : ' hidden'}>
+            <div>
+              <strong>${esc(t('ovh.prefs.prefsVramWarningTitle'))}</strong>
+              <span id="wizHighEndWarnBody" style="margin-inline-start:6px;">${t('ovh.prefs.prefsVramWarningBody', { presetVram: `${reqVram ?? 0} GB`, gpuVram: detectedVramGib !== null ? `${detectedVramGib.toFixed(1)} GB` : '—' })}</span>
+            </div>
+            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizUseRecPresetBtn"${selectedTier === recommendedTier ? ' hidden' : ''}>${esc(t('ovh.prefs.prefsPickRecommended'))}</button>
+          </div>`
+        })()}
+        ${
+          hasBindingsIni
+            ? `<div class="wiz-banner is-ok" style="padding:5px 10px;font-size:11px;">${t('ovh.prefs.prefsBindingsKept')}</div>`
+            : ''
+        }
         <div style="display:flex;flex-direction:column;gap:5px;">
           <label class="wiz-check-option" style="padding:6px 10px;gap:8px;">
             <input type="checkbox" id="wizOptOptimize"${optOptimize ? ' checked' : ''} />
@@ -892,7 +956,19 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     })
     const warnEl = container.querySelector<HTMLElement>('#wizHighEndWarn')
     if (warnEl) {
-      warnEl.hidden = !(selectedTier === 'high_end_pc' && hw?.vramBytes && hw.vramBytes < 15.5 * 1024 ** 3)
+      const detectedVramGib = hw?.vramBytes ? hw.vramBytes / 1024 ** 3 : null
+      const reqVram = resolvePresetRecommendedVram(selectedTier, lmbPresets)
+      const showWarn = detectedVramGib !== null && reqVram !== null && reqVram > detectedVramGib + 0.5
+      warnEl.hidden = !showWarn
+      const bodyEl = container.querySelector<HTMLElement>('#wizHighEndWarnBody')
+      if (bodyEl && showWarn && detectedVramGib !== null && reqVram !== null) {
+        bodyEl.innerHTML = t('ovh.prefs.prefsVramWarningBody', {
+          presetVram: `${reqVram} GB`,
+          gpuVram: `${detectedVramGib.toFixed(1)} GB`,
+        })
+      }
+      const useRecBtn = container.querySelector<HTMLButtonElement>('#wizUseRecPresetBtn')
+      if (useRecBtn) useRecBtn.hidden = selectedTier === recommendedTier
     }
   }
 
@@ -910,6 +986,12 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       const btn = li.querySelector<HTMLButtonElement>('[data-wiz-goto]')
       if (btn) btn.disabled = locked || busy || prepBusy
     })
+    const langBtn = container.querySelector<HTMLButtonElement>('#wizLangBtn')
+    if (langBtn) {
+      const langLocked = dlRunning || prepBusy
+      langBtn.disabled = langLocked
+      langBtn.setAttribute('aria-disabled', langLocked ? 'true' : 'false')
+    }
   }
 
   const render = () => {
@@ -926,7 +1008,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           <div style="display:flex;align-items:center;gap:9px;" data-tauri-drag-region>
             <img src="${logoUrl}" alt="" style="width:20px;height:20px;border-radius:5px;" aria-hidden="true" />
             <strong style="font-size:13px;" data-tauri-drag-region>${isAr ? 'معالج إعداد دكّان الألعاب' : 'DukkanGames First-Time Setup'}</strong>
-            <span class="vc-badge vc-badge-muted">${bdi('v3.0.3')}</span>
+            <span class="vc-badge vc-badge-muted">${bdi('v3.1.0')}</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             ${existingGameDetected && activationValid ? `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizSkipBtn" ${busy || prepBusy ? 'disabled' : ''}>${isAr ? 'تخطي للمشغّل' : 'Skip to Launcher'}</button>` : ''}
@@ -934,7 +1016,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
               <span data-audio-on${isMuted ? ' hidden' : ''}>${ICON_AUDIO_ON}</span>
               <span data-audio-off${isMuted ? '' : ' hidden'}>${ICON_AUDIO_OFF}</span>
             </button>
-            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizLangBtn">${isAr ? 'English' : 'العربية'}</button>
+            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizLangBtn" ${dlRunning || prepBusy ? 'disabled aria-disabled="true"' : 'aria-disabled="false"'}>${isAr ? 'English' : 'العربية'}</button>
             <div class="win-controls">
               <button type="button" class="win-btn" id="wizMinBtn" aria-label="${isAr ? 'تصغير' : 'Minimize'}">${ICON_MIN}</button>
               <button type="button" class="win-btn close" id="wizCloseBtn" aria-label="${isAr ? 'إغلاق' : 'Close'}">${ICON_CLOSE}</button>
@@ -1000,6 +1082,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       })
     })
     container.querySelector('#wizLangBtn')?.addEventListener('click', async () => {
+      if (dlRunning || prepBusy) return
       const next = isAr ? 'en' : 'ar'
       savedWizardStep = step
       try {
@@ -1260,6 +1343,12 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
         }
       })
     })
+    container.querySelector('#wizUseRecPresetBtn')?.addEventListener('click', () => {
+      if (selectedTier !== recommendedTier) {
+        selectedTier = recommendedTier
+        patchStep4Presets()
+      }
+    })
     container.querySelector<HTMLInputElement>('#wizOptOptimize')?.addEventListener('change', (e) => {
       optOptimize = (e.currentTarget as HTMLInputElement).checked
     })
@@ -1407,8 +1496,16 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     }
 
     try {
+      const summary = await invoke<UpgraderPrefsSummaryLike>('get_upgrader_prefs_summary').catch(() => null)
+      if (summary) hasBindingsIni = Boolean(summary.hasBindingsIni)
+    } catch {
+      // Optional
+    }
+
+    try {
       const lmb = await invoke<LmbStateDto>('lmb_get_state')
       existingLmb = Boolean(lmb?.exists)
+      if (Array.isArray(lmb?.presets)) lmbPresets = lmb.presets as LmbPresetWithVram[]
       const recId = normalizeTierId(lmb?.recommendedPreset)
       if (recId) recommendedTier = recId
       const activeRaw = (lmb?.activePreset ?? '').trim().toLowerCase()
@@ -1467,5 +1564,303 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       unlistenEngine()
       unlistenEngine = null
     }
+  }
+}
+
+const PREFS_FONTS: Array<{ id: ArabicFont; en: string; ar: string }> = [
+  { id: 'ibm_plex', en: 'IBM Plex Sans Arabic', ar: 'IBM Plex Sans Arabic' },
+  { id: 'thmanyah_sans', en: 'Thmanyah Sans', ar: 'ثمانية سانس' },
+  { id: 'thmanyah_serif', en: 'Thmanyah Serif', ar: 'ثمانية سيريف' },
+  { id: 'tahoma', en: 'Tahoma', ar: 'Tahoma' },
+]
+
+export function mountFirstUpdatePrefsSheet(
+  container: HTMLElement,
+  ctx: ShellViewContext,
+  summary: UpgraderPrefsSummaryLike,
+  onDone: () => void,
+): () => void {
+  let disposed = false
+  let saving = false
+  let errorMsg = ''
+
+  const recId = normalizeTierId(summary.recommendedPresetId) ?? 'low_spec_8gb'
+  let recommendedPreset: Exclude<LmbPresetId, 'custom'> = recId
+  let selectedPreset: Exclude<LmbPresetId, 'custom'> = recId
+  let initialActivePreset: string = ''
+  let presets: LmbPresetWithVram[] = []
+
+  let gameLangMode: ArabicMode = ctx.config.arabicMode ?? 'off'
+  let arabicFont: ArabicFont = ctx.config.arabicFont ?? 'ibm_plex'
+  const rawInput = ctx.config.launch.inputMode
+  let inputMode: InputMode =
+    rawInput === 'playstation' || rawInput === 'xbox' || rawInput === 'mnk' ? rawInput : 'mnk'
+
+  const overlay = document.createElement('div')
+  overlay.className = 'v31-prefs-backdrop'
+  overlay.setAttribute('role', 'dialog')
+  overlay.setAttribute('aria-modal', 'true')
+  overlay.setAttribute('aria-labelledby', 'v31PrefsTitle')
+  container.appendChild(overlay)
+
+  const getVramWarningHtml = (): string => {
+    const gpuVram =
+      typeof summary.gpuVramGib === 'number' && Number.isFinite(summary.gpuVramGib)
+        ? summary.gpuVramGib
+        : null
+    const reqVram = resolvePresetRecommendedVram(selectedPreset, presets)
+    if (gpuVram === null || reqVram === null || reqVram <= gpuVram + 0.5) return ''
+    return `
+      <div class="v31-vram-warn wiz-banner is-warn" role="alert">
+        <div class="v31-vram-warn-text">
+          <strong>${esc(t('ovh.prefs.prefsVramWarningTitle'))}</strong>
+          <span>${t('ovh.prefs.prefsVramWarningBody', {
+            presetVram: `${reqVram} GB`,
+            gpuVram: `${gpuVram.toFixed(1)} GB`,
+          })}</span>
+        </div>
+        ${
+          selectedPreset !== recommendedPreset
+            ? `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="v31PrefsUseRec">${esc(t('ovh.prefs.prefsPickRecommended'))}</button>`
+            : ''
+        }
+      </div>
+    `
+  }
+
+  const render = () => {
+    if (disposed) return
+    const isAr = getLang() === 'ar'
+    overlay.dir = isAr ? 'rtl' : 'ltr'
+    const rollbackAvail = Boolean(summary.rollback?.available)
+    const rollbackVer =
+      typeof summary.rollback?.version === 'string' && summary.rollback.version
+        ? summary.rollback.version
+        : null
+    const safeCount = Math.max(0, Math.floor(Number(summary.saveFileCount) || 0))
+
+    overlay.innerHTML = `
+      <div class="v31-prefs-sheet" dir="${isAr ? 'rtl' : 'ltr'}">
+        <header class="v31-prefs-header">
+          <div>
+            <span class="vc-badge vc-badge-accent">${bdi('v3.1.0')}</span>
+            <h2 id="v31PrefsTitle" class="v31-prefs-title">${esc(t('ovh.prefs.prefsSheetTitle'))}</h2>
+            <p class="v31-prefs-subtitle">${t('ovh.prefs.prefsSheetSubtitle')}</p>
+          </div>
+        </header>
+
+        <section class="v31-prefs-safe-card" aria-label="${esc(t('ovh.prefs.prefsSafeTitle'))}">
+          <strong class="v31-prefs-safe-title">${esc(t('ovh.prefs.prefsSafeTitle'))}</strong>
+          <ul class="v31-prefs-safe-list">
+            <li>
+              <span class="vc-badge vc-badge-ok" aria-hidden="true">✓</span>
+              <span>${t('ovh.prefs.prefsSavesKept', { count: esc(String(safeCount)) })}</span>
+            </li>
+            <li>
+              <span class="vc-badge ${summary.hasBindingsIni ? 'vc-badge-ok' : 'vc-badge-muted'}" aria-hidden="true">${summary.hasBindingsIni ? '✓' : '•'}</span>
+              <span>${summary.hasBindingsIni ? esc(t('ovh.prefs.prefsBindingsKept')) : esc(t('ovh.prefs.prefsBindingsNone'))}</span>
+            </li>
+            ${
+              rollbackAvail
+                ? `<li>
+                    <span class="vc-badge vc-badge-accent" aria-hidden="true">↺</span>
+                    <span>${esc(t('ovh.prefs.prefsRollbackNotice'))}${rollbackVer ? ` (${bdi(rollbackVer)})` : ''}</span>
+                  </li>`
+                : ''
+            }
+          </ul>
+        </section>
+
+        <section class="v31-prefs-section">
+          <div class="v31-prefs-section-head">
+            <strong>${esc(t('ovh.prefs.prefsPreset'))}</strong>
+            ${
+              typeof summary.gpuVramGib === 'number' && Number.isFinite(summary.gpuVramGib)
+                ? `<span class="v31-prefs-meta">${bdi(`VRAM ${summary.gpuVramGib.toFixed(1)} GB`)}</span>`
+                : ''
+            }
+          </div>
+          <div class="v31-prefs-preset-grid wiz-tier-grid">
+            ${TIERS.map((tier) => {
+              const isRec = recommendedPreset === tier.id
+              const active = selectedPreset === tier.id
+              const titleHtml = tier.memTag
+                ? `${esc(isAr ? tier.ar : tier.en)} ${bdi(tier.memTag)}`
+                : esc(isAr ? tier.ar : tier.en)
+              return `<button type="button" class="wiz-tier-card${active ? ' is-active' : ''}" data-v31-preset="${tier.id}" aria-pressed="${active ? 'true' : 'false'}" ${saving ? 'disabled' : ''}>
+                ${isRec ? `<span class="vc-badge vc-badge-ok v31-prefs-rec-badge">★ ${isAr ? 'الأنسب' : 'Best Fit'}</span>` : ''}
+                <strong>${titleHtml}</strong>
+                <small>${isAr ? formatBidiTokens(tier.descAr) : esc(tier.descEn)}</small>
+              </button>`
+            }).join('')}
+          </div>
+          <div id="v31PrefsVramWarn">${getVramWarningHtml()}</div>
+        </section>
+
+        <div class="v31-prefs-row">
+          <section class="v31-prefs-section">
+            <strong class="v31-prefs-label">${esc(t('ovh.prefs.prefsGameLang'))}</strong>
+            <div class="v31-prefs-pills" role="group" aria-label="${esc(t('ovh.prefs.prefsGameLang'))}">
+              ${(
+                [
+                  { id: 'off', en: 'English', ar: 'English' },
+                  { id: 'subtitles', en: 'AR Subtitles', ar: 'ترجمة عربية' },
+                  { id: 'full', en: 'AR Full', ar: 'تعريب كامل' },
+                ] as Array<{ id: ArabicMode; en: string; ar: string }>
+              )
+                .map(
+                  (opt) =>
+                    `<button type="button" class="v31-prefs-pill${gameLangMode === opt.id ? ' is-active' : ''}" data-v31-lang="${opt.id}" aria-pressed="${gameLangMode === opt.id ? 'true' : 'false'}" ${saving ? 'disabled' : ''}>${esc(isAr ? opt.ar : opt.en)}</button>`,
+                )
+                .join('')}
+            </div>
+            ${
+              gameLangMode !== 'off'
+                ? `<div class="v31-prefs-font-row">
+                    <label for="v31PrefsFont" class="v31-prefs-label">${esc(t('ovh.prefs.prefsFont'))}</label>
+                    <select id="v31PrefsFont" class="v31-prefs-select" ${saving ? 'disabled' : ''}>
+                      ${PREFS_FONTS.map(
+                        (f) =>
+                          `<option value="${f.id}"${arabicFont === f.id ? ' selected' : ''}>${esc(isAr ? f.ar : f.en)}</option>`,
+                      ).join('')}
+                    </select>
+                  </div>`
+                : ''
+            }
+          </section>
+
+          <section class="v31-prefs-section">
+            <strong class="v31-prefs-label">${esc(t('ovh.prefs.prefsInput'))}</strong>
+            <div class="v31-prefs-pills" role="group" aria-label="${esc(t('ovh.prefs.prefsInput'))}">
+              ${(
+                [
+                  { id: 'mnk', en: 'Keyboard & Mouse', ar: 'كيبورد وماوس' },
+                  { id: 'playstation', en: 'PlayStation', ar: 'PlayStation' },
+                  { id: 'xbox', en: 'Xbox', ar: 'Xbox' },
+                ] as Array<{ id: InputMode; en: string; ar: string }>
+              )
+                .map(
+                  (opt) =>
+                    `<button type="button" class="v31-prefs-pill${inputMode === opt.id ? ' is-active' : ''}" data-v31-input="${opt.id}" aria-pressed="${inputMode === opt.id ? 'true' : 'false'}" ${saving ? 'disabled' : ''}>${esc(isAr ? opt.ar : opt.en)}</button>`,
+                )
+                .join('')}
+            </div>
+          </section>
+        </div>
+
+        ${errorMsg ? `<div class="wiz-banner is-err" role="alert">${esc(errorMsg)}</div>` : ''}
+
+        <footer class="v31-prefs-footer">
+          <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="v31PrefsApplyBtn" ${saving ? 'disabled' : ''}>
+            ${saving ? esc(isAr ? 'جارٍ التطبيق…' : 'Applying…') : esc(t('ovh.prefs.prefsApplyContinue'))}
+          </button>
+        </footer>
+      </div>
+    `
+
+    overlay.querySelectorAll<HTMLButtonElement>('[data-v31-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = normalizeTierId(btn.dataset.v31Preset)
+        if (!id || id === selectedPreset || saving) return
+        selectedPreset = id
+        render()
+      })
+    })
+    overlay.querySelector('#v31PrefsUseRec')?.addEventListener('click', () => {
+      if (selectedPreset === recommendedPreset || saving) return
+      selectedPreset = recommendedPreset
+      render()
+    })
+    overlay.querySelectorAll<HTMLButtonElement>('[data-v31-lang]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.v31Lang as ArabicMode | undefined
+        if (!mode || mode === gameLangMode || saving) return
+        gameLangMode = mode
+        render()
+      })
+    })
+    overlay.querySelector<HTMLSelectElement>('#v31PrefsFont')?.addEventListener('change', (ev) => {
+      const val = (ev.currentTarget as HTMLSelectElement).value as ArabicFont
+      if (val) arabicFont = val
+    })
+    overlay.querySelectorAll<HTMLButtonElement>('[data-v31-input]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.v31Input as InputMode | undefined
+        if (!mode || mode === inputMode || saving) return
+        inputMode = mode
+        render()
+      })
+    })
+    overlay.querySelector('#v31PrefsApplyBtn')?.addEventListener('click', () => void applyAndContinue())
+  }
+
+  const applyAndContinue = async () => {
+    if (saving || disposed) return
+    saving = true
+    errorMsg = ''
+    render()
+    try {
+      // Only overwrite preset if user changed it from current active preset (never touches bindings.ini or saves).
+      if (initialActivePreset && selectedPreset !== initialActivePreset) {
+        await invoke('lmb_apply_preset', { presetId: selectedPreset })
+      }
+      const prevMode = ctx.config.arabicMode ?? 'off'
+      const prevFont = ctx.config.arabicFont ?? 'ibm_plex'
+      let nextMode = prevMode
+      let nextFont = prevFont
+      if (gameLangMode !== prevMode || (gameLangMode !== 'off' && arabicFont !== prevFont)) {
+        const arStatus = await invoke<ArabicModStatus>('set_arabic_mod', {
+          larpExe: ctx.config.paths.larpExe,
+          mode: gameLangMode,
+          font: arabicFont,
+          downloadIfMissing: true,
+        })
+        nextMode = arStatus?.activeMode ?? gameLangMode
+        nextFont = arStatus?.activeFont ?? arabicFont
+      }
+      const nextConfig = {
+        ...ctx.config,
+        arabicMode: nextMode,
+        arabicFont: nextFont,
+        hardwareTier: selectedPreset,
+        autoTuneMode: selectedPreset as typeof ctx.config.autoTuneMode,
+        launch: { ...ctx.config.launch, inputMode },
+      }
+      ctx.setConfig(nextConfig)
+      await ctx.saveConfig().catch(() => undefined)
+      const updatedCfg = await invoke<typeof nextConfig>('mark_prefs_wizard_seen').catch(() => null)
+      if (updatedCfg && typeof updatedCfg === 'object' && 'paths' in updatedCfg) {
+        ctx.setConfig(updatedCfg)
+      }
+      if (!disposed) onDone()
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : String(err)
+      saving = false
+      if (!disposed) render()
+    }
+  }
+
+  render()
+
+  void (async () => {
+    try {
+      const lmb = await invoke<LmbStateDto>('lmb_get_state')
+      if (disposed || !lmb) return
+      if (Array.isArray(lmb.presets)) presets = lmb.presets as LmbPresetWithVram[]
+      const rec = normalizeTierId(lmb.recommendedPreset)
+      if (rec) {
+        recommendedPreset = rec
+        if (!initialActivePreset) selectedPreset = rec
+      }
+      initialActivePreset = (lmb.activePreset ?? '').trim().toLowerCase()
+      render()
+    } catch {
+      // Non-fatal: fallback VRAM thresholds remain active.
+    }
+  })()
+
+  return () => {
+    disposed = true
+    overlay.remove()
   }
 }

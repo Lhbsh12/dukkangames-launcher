@@ -11,6 +11,7 @@ use crate::settings::{self, DEFAULT, SETTINGS};
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 pub const ENGINE_SUBDIR_NAME: &str = "DukkanGames Engine";
 pub const WEBVIEW_USER_DATA_DIR: &str = "webview-v3";
+pub const CURRENT_PREFS_WIZARD_VERSION: u32 = 1;
 pub const SUPPORTED_THEME_PRESETS: &[&str] = &["dukkan", "vice-dusk", "leonida-keys", "jason-lucia"];
 
 /// Returns the isolated WebView2 user data directory (`<base>\webview-v3`),
@@ -315,6 +316,8 @@ pub struct Config {
     pub onboarding_completed: bool,
     #[serde(default)]
     pub hardware_tier: String,
+    #[serde(default)]
+    pub prefs_wizard_version: u32,
     #[serde(flatten)]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
@@ -334,6 +337,7 @@ impl Default for Config {
             active_profile: None,
             onboarding_completed: false,
             hardware_tier: String::new(),
+            prefs_wizard_version: 0,
             extra: std::collections::BTreeMap::new(),
         }
     }

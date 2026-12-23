@@ -14,9 +14,8 @@ import {
 import { getLang, setLang } from '../i18n/index'
 import { bindUpdateButtons, renderUpdateButtonHtml } from '../update-ui'
 import {
-  createLaunchPipeline,
   formatElapsed,
-  IDLE_PIPELINE_STATE,
+  getSharedLaunchPipeline,
   type LaunchPipelineState,
 } from '../launch-pipeline'
 import type {
@@ -107,7 +106,8 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
   let arabicMode: ArabicMode = normalizeArabicMode(ctx.config.arabicMode)
   let arabicBusy = false
   let unlistenArabic: UnlistenFn | null = null
-  let pipelineState: LaunchPipelineState = { ...IDLE_PIPELINE_STATE }
+  const pipeline = getSharedLaunchPipeline(ctx)
+  let pipelineState: LaunchPipelineState = pipeline.getSnapshot()
   let lastRenderedPrepMode: 'dock' | 'active' | 'error' | null = null
   let mountedLang: 'en' | 'ar' | null = null
 
@@ -289,7 +289,7 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
     rebuildSelectOptions()
   }
 
-  const pipeline = createLaunchPipeline(ctx, (next) => {
+  const unsubPipeline = pipeline.subscribe((next) => {
     const prevMode = lastRenderedPrepMode
     pipelineState = next
     if (disposed) return
@@ -948,7 +948,7 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
       unlistenArabic = null
     }
     unsubProcess()
-    pipeline.dispose()
+    unsubPipeline()
     window.removeEventListener('keydown', onKeyDown)
     window.removeEventListener('focus', onWindowFocus)
     window.removeEventListener('blur', onWindowBlur)

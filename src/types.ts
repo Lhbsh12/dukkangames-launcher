@@ -734,6 +734,45 @@ export interface LmbPresetDto {
   description: string
   recommended: boolean
   manualOptIn: boolean
+  minVramGb: number
+  recommendedVramGb: number
+  tierId: string
+}
+
+export interface UpgraderPrefsSummary {
+  saveFileCount: number
+  hasBindingsIni: boolean
+  bindingsPath: string | null
+  rollback: {
+    available?: boolean
+    version?: string | null
+    previousExePath?: string | null
+  }
+  gpuVramGib: number | null
+  recommendedPresetId: string
+  prefsWizardVersion: number
+  currentPrefsWizardVersion: number
+  needsPrefsSheet: boolean
+}
+
+export interface LegacyCompatStatus {
+  installed: boolean
+  installDir: string | null
+  exePath: string | null
+  tag: string
+  repo: string
+  approxCacheGb: string
+}
+
+export interface LegacyCompatResult {
+  ok: boolean
+  installDir: string
+  exePath: string
+  tag: string
+  repo: string
+  cacheDir: string
+  savesBackupZip: string | null
+  bindingsPreserved: boolean
 }
 
 export interface LmbChoiceDto {

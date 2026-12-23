@@ -843,7 +843,7 @@ fn should_allow_mimalloc_large_pages(ram_mib: u64) -> bool {
 }
 
 fn should_default_subrender_workers_8(logical_cores: usize) -> bool {
-    logical_cores >= 12
+    logical_cores >= 20
 }
 
 #[cfg(test)]
@@ -3658,7 +3658,10 @@ mod tests {
         assert_eq!(envs.get("LARP_MFG_UNLOCKER").map(String::as_str), Some("0"));
         assert_eq!(envs.get("LARP_DEFER_LISTS").map(String::as_str), Some("0"));
         assert!(is_managed_larp_env("LARP_DEFER_LISTS"));
-        assert_eq!(envs.get("LARP_SUBRENDER_WORKERS").map(String::as_str), Some("8"));
+        assert!(
+            !envs.contains_key("LARP_SUBRENDER_WORKERS"),
+            "16-thread CPU must keep engine topology-aware default subrender workers"
+        );
         assert!(!envs.contains_key("LARP_ULTRAWIDE"), "dead LARP_ULTRAWIDE must not be emitted");
 
         let hw_8_core = crate::hardware::Hardware {
@@ -3819,20 +3822,20 @@ mod tests {
         };
         config.launch.prepare_mode = "full".into();
 
-        TEST_HW_OVERRIDE.with(|cell| cell.set(Some((12, 32_768))));
-        let cmd_12 = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        TEST_HW_OVERRIDE.with(|cell| cell.set(Some((20, 32_768))));
+        let cmd_20 = prepare_command(&config, &root, Kind::Shaders).unwrap();
         TEST_HW_OVERRIDE.with(|cell| cell.set(None));
-        let envs_12: std::collections::HashMap<_, _> = cmd_12
+        let envs_20: std::collections::HashMap<_, _> = cmd_20
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
             .collect();
-        assert_eq!(envs_12.get("LARP_LOW_MEMORY").map(String::as_str), Some("1"));
+        assert_eq!(envs_20.get("LARP_LOW_MEMORY").map(String::as_str), Some("1"));
         assert_eq!(
-            envs_12.get("LARP_HOST_RAM_FLOOR_MB").map(String::as_str),
+            envs_20.get("LARP_HOST_RAM_FLOOR_MB").map(String::as_str),
             Some("512")
         );
         assert_eq!(
-            envs_12.get("LARP_SUBRENDER_WORKERS").map(String::as_str),
+            envs_20.get("LARP_SUBRENDER_WORKERS").map(String::as_str),
             Some("8")
         );
 

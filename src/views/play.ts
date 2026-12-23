@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import heroUrl from '../assets/gta-vi-hero.webp'
 import { arabicFontOptions } from '../controls'
 import { getLang } from '../i18n/index'
-import { createLaunchPipeline, formatElapsed, IDLE_PIPELINE_STATE, type LaunchPipelineState } from '../launch-pipeline'
+import { formatElapsed, getSharedLaunchPipeline, type LaunchPipelineState } from '../launch-pipeline'
 import { mountMigrationView } from './migration'
 import type {
   ActivationStatus,
@@ -95,7 +95,8 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
   let lmbState: LmbStateDto | null = null
   let migrationStatus: MigrationStatus | null = null
   let cleanupMigration: (() => void) | null = null
-  let pipelineState: LaunchPipelineState = { ...IDLE_PIPELINE_STATE }
+  const pipeline = getSharedLaunchPipeline(ctx)
+  let pipelineState: LaunchPipelineState = pipeline.getSnapshot()
   let mountedLang: 'en' | 'ar' | null = null
   let wasRunning = ctx.isRunning()
   let lastExitAt = 0
@@ -150,7 +151,7 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
     }
   }
 
-  const pipeline = createLaunchPipeline(ctx, (next) => {
+  const unsubPipeline = pipeline.subscribe((next) => {
     pipelineState = next
     if (!disposed) patchUI()
   })
@@ -615,16 +616,16 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
           >
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <h2 id="playWhatsNewTitle" style="margin:0;font-size:1.15rem;font-weight:800;">
-                ${isAr ? `ما الجديد في ${bdi('v3.0.3')}` : "What's New in v3.0.3"}
+                ${isAr ? `ما الجديد في ${bdi('v3.1.0')}` : "What's New in v3.1.0"}
               </h2>
-              <span class="vc-badge vc-badge-accent">${bdi('v3.0.3')}</span>
+              <span class="vc-badge vc-badge-accent">${bdi('v3.1.0')}</span>
             </div>
             <ul style="margin:0;padding-inline-start:18px;display:flex;flex-direction:column;gap:6px;font-size:0.86rem;line-height:1.45;color:var(--fg-muted,#dbe4f3);">
-              <li>${isAr ? `محرك ${bdi('v1.0.2')} النظيف المبني على ${bdi('lmb v0.8.1')} مع حماية التقطيع وتوزيع إضاءة رباعي تلقائي وتطابق أداء كامل في وضع الأداء النظيف.` : 'Clean Engine v1.0.2 on lmb v0.8.1 with stutter guard, automatic 4-way lighting split, and full Clean Mode performance parity.'}</li>
-              <li>${isAr ? `ضبط محسن لبطاقات ${bdi('6 GB')} (${bdi('Ultra-Low · 6 GB')} مع ${bdi('XeSS FG 2x')} لـ ${bdi('RTX 20/30')} وخيارات ${bdi('Off/2x/3x/4x')} لـ ${bdi('RTX 40/50')}).` : 'Tuned 6 GB Ultra-Low preset (2304 MiB FG stream cap, XeSS FG 2x on RTX 20/30, hardware FG Off/2x/3x/4x on RTX 40/50).'}</li>
-              <li>${isAr ? `تثبيت المشغّل في أي مكان تختاره بينما تُحفظ ملفات المحرك وكاش المظللات (${bdi('~6–8 GB')}) في مجلد ${bdi('DukkanGames Engine')} داخل مجلد ${bdi('GTA 6')} وخارج ${bdi('Game Files')}.` : 'Install the launcher anywhere while the engine & ~6–8 GB shader cache live cleanly in GTA 6\\DukkanGames Engine (outside Game Files).'}</li>
-              <li>${isAr ? `رجوع فوري وآمن بضغطة واحدة إلى الإصدار السابق (${bdi('v0.8.x / v0.9.x')}) من تبويب النظام والحفظ مع حفظ تلقائي لتقدمك.` : 'Safe 1-click Rollback to your previous port (v0.8.x / v0.9.x) in System & Saves with automatic save backup.'}</li>
-              <li>${isAr ? `قائمتا ${bdi('MangoMenu')} و ${bdi('VISE Menu')} مدمجتان دون إنترنت + تعريب مدمج وآمن (ترجمة فقط أو تعريب كامل).` : 'Offline built-in MangoMenu + VISE Menu (zero overhead when off) plus always-ready built-in Arabic (Subtitles / Full).'}</li>
+              <li>${isAr ? `تحسينات وضوح الصورة في ${bdi('v1.0.3')} مع ضبط أدق للحدة وتقليل الضبابية.` : 'v1.0.3 image crispness improvements for cleaner, sharper visuals.'}</li>
+              <li>${isAr ? `تنعيم إدارة ذاكرة البطاقة (${bdi('VRAM')}) لثبات أفضل وتقليل التقطيع على بطاقات ${bdi('6 GB / 8 GB')}.` : 'VRAM smoothing for steadier frame pacing on 6 GB / 8 GB GPUs.'}</li>
+              <li>${isAr ? `معالج إعداد هادئ من 5 خطوات واضحة بدون خطوات مربكة.` : 'Calm 5-step setup flow with clearer guidance.'}</li>
+              <li>${isAr ? `نافذة تفضيلات ما بعد التحديث لاختيار اللغة والخط والتحكم وإعداد الرسوميات مع حفظ تقدمك وتخصيصاتك.` : 'First-Update Preferences sheet to confirm language, font, input, and preset while keeping saves & bindings safe.'}</li>
+              <li>${isAr ? `خيار التوافق المتقدم ${bdi('v0.8.0')} متاح بشكل اختياري ومنفصل داخل تبويب النظام والحفظ.` : 'Optional Advanced v0.8.0 compatibility build kept separate in System & Saves.'}</li>
               <li><strong>${esc(isAr ? 'تجميع المظللات (Shaders) إلزامي عند أول تشغيل ولا يمكن تخطيه.' : 'MANDATORY shader compilation on first launch (cannot be skipped).')}</strong></li>
             </ul>
             <div class="vc-banner is-ok" style="font-size:0.83rem;line-height:1.4;padding:8px 11px;">
@@ -868,7 +869,7 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
     arabicUnlisten?.()
     arabicUnlisten = null
     unsubProcess()
-    pipeline.dispose()
+    unsubPipeline()
     if (cleanupMigration) {
       cleanupMigration()
       cleanupMigration = null

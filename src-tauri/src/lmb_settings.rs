@@ -39,7 +39,9 @@ const ULTRA_LOW_6GB_ID: &str = "ultra_low_6gb";
 const ULTRA_LOW_6GB_QUALITY_STR_KEYS: &[(&str, &str, &str)] = &[
     ("meta", "console", "series-s"),
     ("graphics", "upscaler_mode", "perf"),
-    ("graphics", "dlss_preset", "k"),
+    ("graphics", "dlss_preset", "default"),
+    ("graphics", "sharpening", "0.3"),
+    ("graphics", "sharpen_mode", "cas"),
     ("graphics", "fg_multiplier", "2x"),
     ("graphics", "texture_detail", "2 levels down"),
     ("graphics", "vram_limit", "90"),
@@ -54,7 +56,7 @@ const ULTRA_LOW_6GB_QUALITY_STR_KEYS: &[(&str, &str, &str)] = &[
     ("graphics", "rt_ultra", "off"),
 ];
 const ULTRA_LOW_6GB_QUALITY_BOOL_KEYS: &[(&str, &str, bool)] = &[
-    ("graphics", "aniso_16", false),
+    ("graphics", "aniso_16", true),
     ("graphics", "hair_tile_shadows", false),
     ("graphics", "tree_tessellation", false),
     ("graphics", "rt_gi_ultra", false),
@@ -63,10 +65,10 @@ const ULTRA_LOW_6GB_STREAM_BUDGET: i64 = 2304;
 const ULTRA_LOW_6GB_VIEW_DISTANCE: f64 = 0.75;
 const ULTRA_LOW_6GB_RAW_STR_KEYS: &[(&str, &str)] = &[
     ("bvh_quality", "low"),
-    ("small_cull_threshold", "4"),
+    ("small_cull_threshold", "2"),
     ("grass_lod", "0.5"),
     ("vehicle_hd_count", "1"),
-    ("decoration_resolution_shift", "2"),
+    ("decoration_resolution_shift", "1"),
     ("max_tex_upgrades_per_frame", "2"),
     ("hair_gpu_memory_budget", "low"),
     ("volumetrics_lighting_quality", "low"),
@@ -91,6 +93,21 @@ pub struct LmbPresetDto {
     pub description: String,
     pub recommended: bool,
     pub manual_opt_in: bool,
+    pub min_vram_gb: f32,
+    pub recommended_vram_gb: f32,
+    pub tier_id: &'static str,
+}
+
+fn preset_vram_tier(id: &str) -> (f32, f32, &'static str) {
+    match id {
+        ULTRA_LOW_6GB_ID => (4.0, 6.0, "ultra_low"),
+        "low_spec_8gb" => (6.0, 8.0, "low_spec"),
+        "series_s" => (8.0, 10.5, "console_s"),
+        "series_x" => (10.0, 12.0, "console_x"),
+        "ps5_pro" => (12.0, 16.0, "enthusiast"),
+        "high_end_pc" => (16.0, 24.0, "flagship"),
+        _ => (0.0, 0.0, "custom"),
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -942,6 +959,7 @@ fn build_state_dto(
     let active = detect_active_preset_with_overlay(doc, hw).to_owned();
 
     let mut presets = Vec::with_capacity(BUILTIN_PRESETS.len() + 1);
+    let (ultra_min_vram, ultra_rec_vram, ultra_tier_id) = preset_vram_tier(ULTRA_LOW_6GB_ID);
     presets.push(LmbPresetDto {
         id: ULTRA_LOW_6GB_ID.to_owned(),
         label: preset_label(ULTRA_LOW_6GB_ID),
@@ -949,19 +967,28 @@ fn build_state_dto(
         description: preset_description(ULTRA_LOW_6GB_ID),
         recommended: recommended == ULTRA_LOW_6GB_ID,
         manual_opt_in: false,
+        min_vram_gb: ultra_min_vram,
+        recommended_vram_gb: ultra_rec_vram,
+        tier_id: ultra_tier_id,
     });
-    presets.extend(BUILTIN_PRESETS.iter().map(|preset| LmbPresetDto {
-        id: preset.name.clone(),
-        label: preset_label(&preset.name),
-        console: preset
-            .settings
-            .get("meta", "console")
-            .and_then(LmbValue::as_str)
-            .unwrap_or("series-x")
-            .to_owned(),
-        description: preset_description(&preset.name),
-        recommended: preset.name == recommended,
-        manual_opt_in: preset.name == "high_end_pc",
+    presets.extend(BUILTIN_PRESETS.iter().map(|preset| {
+        let (min_vram_gb, recommended_vram_gb, tier_id) = preset_vram_tier(&preset.name);
+        LmbPresetDto {
+            id: preset.name.clone(),
+            label: preset_label(&preset.name),
+            console: preset
+                .settings
+                .get("meta", "console")
+                .and_then(LmbValue::as_str)
+                .unwrap_or("series-x")
+                .to_owned(),
+            description: preset_description(&preset.name),
+            recommended: preset.name == recommended,
+            manual_opt_in: preset.name == "high_end_pc",
+            min_vram_gb,
+            recommended_vram_gb,
+            tier_id,
+        }
     }));
 
     let settings = REGISTRY
@@ -1601,7 +1628,19 @@ mod tests {
             doc.get("graphics", "dlss_preset")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("k")
+            Some("default")
+        );
+        assert_eq!(
+            doc.get("graphics", "sharpening")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("0.3")
+        );
+        assert_eq!(
+            doc.get("graphics", "sharpen_mode")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("cas")
         );
         assert_eq!(
             doc.get("graphics", "upscaler")
@@ -1617,8 +1656,31 @@ mod tests {
         );
         assert_eq!(
             doc.get("graphics", "aniso_16").and_then(LmbValue::as_bool),
-            Some(false)
+            Some(true)
         );
+        assert_eq!(
+            doc.get("raw_block", "small_cull_threshold")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            doc.get("raw_block", "decoration_resolution_shift")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("1")
+        );
+        let tier_by_id: BTreeMap<&str, (f32, f32, &str)> = state
+            .presets
+            .iter()
+            .map(|p| (p.id.as_str(), (p.min_vram_gb, p.recommended_vram_gb, p.tier_id)))
+            .collect();
+        assert_eq!(tier_by_id.get("ultra_low_6gb"), Some(&(4.0, 6.0, "ultra_low")));
+        assert_eq!(tier_by_id.get("low_spec_8gb"), Some(&(6.0, 8.0, "low_spec")));
+        assert_eq!(tier_by_id.get("series_s"), Some(&(8.0, 10.5, "console_s")));
+        assert_eq!(tier_by_id.get("series_x"), Some(&(10.0, 12.0, "console_x")));
+        assert_eq!(tier_by_id.get("ps5_pro"), Some(&(12.0, 16.0, "enthusiast")));
+        assert_eq!(tier_by_id.get("high_end_pc"), Some(&(16.0, 24.0, "flagship")));
         assert_eq!(
             doc.get("graphics", "hair_tile_shadows")
                 .and_then(LmbValue::as_bool),
@@ -1744,7 +1806,7 @@ mod tests {
                 .get("raw_block", "small_cull_threshold")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("4")
+            Some("2")
         );
         assert_eq!(
             ada_doc

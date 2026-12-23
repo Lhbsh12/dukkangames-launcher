@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
-import { getLang } from '../i18n/index'
+import { getLang, t } from '../i18n/index'
 import { applyThemeToDocument, normalizeThemePreset, SUPPORTED_THEME_PRESETS, type ThemePresetId } from '../palette'
 import type { SetupSelfUpdateInfo } from '../update-ui'
 import type {
@@ -9,6 +9,8 @@ import type {
   BatchFixReport,
   EngineEnsureResult,
   GameUpdateStatus,
+  LegacyCompatResult,
+  LegacyCompatStatus,
   Package,
   PreviousPortRollbackStatus,
   RollbackResult,
@@ -96,6 +98,10 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
   let rollbackStatus: PreviousPortRollbackStatus | null = null
   let rollbackBusy = false
   let rollbackRestoreShortcuts = true
+  let compatStatus: LegacyCompatStatus | null = null
+  let compatBusy = false
+  let compatError: string | null = null
+  let compatNotice: string | null = null
   let launcherUpdate: SetupSelfUpdateInfo | null = null
   let launcherUpdateBusy = false
   let gameUpdate: GameUpdateStatus | null = null
@@ -356,7 +362,7 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCheckEngine" ${busy || engineBusy ? 'disabled' : ''}>${isAr ? 'فحص تحديث المحرك' : 'Check Engine Update'}</button>
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysEnsureEngine" ${busy || engineBusy ? 'disabled' : ''}>${engineBusy ? (isAr ? 'جارٍ تحديث المحرك…' : 'Updating Engine…') : (isAr ? 'تحديث / إصلاح المحرك' : 'Update / Repair Engine')}</button>
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenWizard">${isAr ? 'إعادة فتح المعالج' : 'Re-open Setup Wizard'}</button>
-              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysWhatsNew">${isAr ? `ما الجديد في ${bdi('v3.0.3')}` : "What's New in v3.0.3"}</button>
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysWhatsNew">${isAr ? `ما الجديد في ${bdi('v3.1.0')}` : "What's New in v3.1.0"}</button>
             </div>
             ${engineBusy ? `<div><div class="vc-progress-track"><div class="vc-progress-fill" style="width:${engineProgressPct ?? 38}%"></div></div><div style="font-size:11px;color:#cbd5e1;margin-top:3px;">${esc(engineProgressMsg || (isAr ? 'جارٍ تنزيل والتحقق من المحرك…' : 'Downloading & verifying engine…'))}</div></div>` : ''}
             <div class="vc-row" style="gap:6px;flex-wrap:wrap;">
@@ -446,6 +452,26 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
                   </div>
                 </div>`
           }
+          <details class="v31-compat-drawer">
+            <summary>${t('ovh.compat.compatSummary')}</summary>
+            <div class="v31-compat-body">
+              <p class="v31-compat-desc">${t('ovh.compat.compatDesc')}</p>
+              <div class="v31-compat-warns">
+                <div class="v31-compat-warn">${t('ovh.compat.compatSpaceWarn')} <span class="v31-compat-meta">${bdi(`~${(compatStatus?.approxCacheGb || '3.5–4 GB').replace(/\s*GB$/i, '')} GB cache-v06 + ~650 MB runtime`)}</span></div>
+                <div class="v31-compat-warn">${t('ovh.compat.compatSettingsWarn')} <span class="v31-compat-meta">${isAr ? `(${bdi('settings.ini')} مقابل ${bdi('lmb.toml')} · ملفات الحفظ و${bdi('bindings.ini')} تبقى مشتركة ومحمية)` : `(${bdi('settings.ini')} vs ${bdi('lmb.toml')} · saves & ${bdi('bindings.ini')} kept shared & protected)`}</span></div>
+              </div>
+              <div class="vc-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+                ${
+                  compatStatus?.installed
+                    ? `<span class="vc-badge vc-badge-ok">${t('ovh.compat.compatInstalled')}${compatStatus.tag ? ` · ${bdi(compatStatus.tag)}` : ''}</span>
+                       <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="sysCompatLaunchBtn" ${busy || compatBusy ? 'disabled' : ''}>${t('ovh.compat.compatLaunchBtn')}</button>`
+                    : `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCompatDownloadBtn" ${busy || compatBusy ? 'disabled' : ''}>${compatBusy ? t('ovh.compat.compatDownloading') : `${t('ovh.compat.compatDownloadBtn')} (${bdi('Ed25519')})`}</button>`
+                }
+              </div>
+              ${compatNotice ? `<div class="vc-banner is-ok v31-compat-msg">${compatNotice}</div>` : ''}
+              ${compatError ? `<div class="vc-banner is-warn v31-compat-msg">${compatError}</div>` : ''}
+            </div>
+          </details>
         </section>
 
         <!-- 7. Appearance Theme -->
@@ -1026,6 +1052,70 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
       }
     })
 
+    container.querySelector('#sysCompatDownloadBtn')?.addEventListener('click', async () => {
+      compatBusy = true
+      compatError = null
+      compatNotice = null
+      render()
+      try {
+        const res = await invoke<LegacyCompatResult>('download_legacy_compat_v080')
+        compatStatus = {
+          installed: Boolean(res?.ok),
+          installDir: res?.installDir ?? null,
+          exePath: res?.exePath ?? null,
+          tag: res?.tag ?? 'v0.8.0',
+          repo: res?.repo ?? '',
+          approxCacheGb: compatStatus?.approxCacheGb ?? '3.5–4 GB',
+        }
+        compatNotice = `${t('ovh.compat.compatInstalled')}${res?.tag ? ` (${bdi(res.tag)})` : ''}${res?.bindingsPreserved ? (isAr ? ` · تم الحفاظ على ${bdi('bindings.ini')}` : ` · ${bdi('bindings.ini')} preserved`) : ''}`
+      } catch (e) {
+        const raw = String(e)
+        const lower = raw.toLowerCase()
+        if (lower.includes('asset_not_published')) {
+          compatNotice = t('ovh.compat.compatNotPublished')
+        } else if (
+          lower.includes('verify') ||
+          lower.includes('signature') ||
+          lower.includes('ed25519') ||
+          lower.includes('hash') ||
+          lower.includes('checksum') ||
+          lower.includes('sha256')
+        ) {
+          compatError = `${t('ovh.compat.compatVerifyError')} ${bdi(raw)}`
+        } else {
+          compatError = esc(raw)
+        }
+      } finally {
+        compatBusy = false
+        if (!disposed) render()
+      }
+    })
+
+    container.querySelector('#sysCompatLaunchBtn')?.addEventListener('click', async () => {
+      compatBusy = true
+      compatError = null
+      compatNotice = null
+      render()
+      try {
+        await invoke<boolean>('launch_legacy_compat_v080')
+        const tag = compatStatus?.tag || 'v0.8.0-dukkangames.7'
+        compatNotice = isAr
+          ? `تم تشغيل إصدار التوافق ${bdi(tag)}.`
+          : `Launched compatibility build ${bdi(tag)}.`
+      } catch (e) {
+        const raw = String(e)
+        const lower = raw.toLowerCase()
+        if (lower.includes('asset_not_published')) {
+          compatNotice = t('ovh.compat.compatNotPublished')
+        } else {
+          compatError = esc(raw)
+        }
+      } finally {
+        compatBusy = false
+        if (!disposed) render()
+      }
+    })
+
     container.querySelector('#sysToggleLog')?.addEventListener('click', () => {
       logOpen = !logOpen
       if (logOpen) {
@@ -1071,17 +1161,19 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
       return
     }
     unlistenEngine = engListener
-    const [actRes, steamRes, rtRes, rbRes] = await Promise.allSettled([
+    const [actRes, steamRes, rtRes, rbRes, compatRes] = await Promise.allSettled([
       invoke<ActivationStatus>('activation_status'),
       invoke<SteamStatus>('steam_status'),
       invoke<Package[]>('runtime_status', { larpExe: ctx.config.paths.larpExe }),
       invoke<PreviousPortRollbackStatus>('previous_port_rollback_status'),
+      invoke<LegacyCompatStatus>('legacy_compat_v080_status'),
     ])
     if (disposed) return
     if (actRes.status === 'fulfilled') activation = actRes.value
     if (steamRes.status === 'fulfilled') steam = steamRes.value
     if (rtRes.status === 'fulfilled') runtimes = rtRes.value
     if (rbRes.status === 'fulfilled') rollbackStatus = rbRes.value
+    if (compatRes.status === 'fulfilled') compatStatus = compatRes.value
     render()
   })()
 

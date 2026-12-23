@@ -111,6 +111,8 @@ fn builtin(
         ("rr_rt_blend", "off"),
         ("rt_ultra", if beer_rr { "crisp" } else { "off" }),
         ("dlss_preset", "default"),
+        ("sharpening", "0.2"),
+        ("sharpen_mode", "cas"),
     ] {
         doc.set("graphics", key, value);
     }
