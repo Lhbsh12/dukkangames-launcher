@@ -151,11 +151,6 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
     }
   }
 
-  const unsubPipeline = pipeline.subscribe((next) => {
-    pipelineState = next
-    if (!disposed) patchUI()
-  })
-
   const loadLiveStatus = async () => {
     const [modsRes, steamRes, actRes, lmbRes, migRes] = await Promise.allSettled([
       invoke<ModListLite>('mods_list', { config: ctx.config }),
@@ -823,6 +818,10 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
   }
 
   renderShell()
+  const unsubPipeline = pipeline.subscribe((next) => {
+    pipelineState = next
+    if (!disposed) patchUI()
+  })
   const unsubProcess = ctx.onProcessChange((running) => {
     if (wasRunning && !running) {
       lastExitAt = performance.now()

@@ -289,19 +289,6 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
     rebuildSelectOptions()
   }
 
-  const unsubPipeline = pipeline.subscribe((next) => {
-    const prevMode = lastRenderedPrepMode
-    pipelineState = next
-    if (disposed) return
-    const nextMode: 'dock' | 'active' | 'error' =
-      next.phase === 'idle' ? 'dock' : next.phase === 'error' ? 'error' : 'active'
-    if (prevMode === 'active' && nextMode === 'active') {
-      patchPrepOverlay()
-      return
-    }
-    patchSlots()
-  })
-
   const applyProcessState = (running: boolean, _kind?: string | null) => {
     const wasRunning = isGameRunning
     isGameRunning = running
@@ -918,6 +905,18 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
   window.addEventListener('blur', onWindowBlur)
   startGamepadLoop()
   renderShell()
+  const unsubPipeline = pipeline.subscribe((next) => {
+    const prevMode = lastRenderedPrepMode
+    pipelineState = next
+    if (disposed) return
+    const nextMode: 'dock' | 'active' | 'error' =
+      next.phase === 'idle' ? 'dock' : next.phase === 'error' ? 'error' : 'active'
+    if (prevMode === 'active' && nextMode === 'active') {
+      patchPrepOverlay()
+      return
+    }
+    patchSlots()
+  })
 
   void (async () => {
     const [lmbRes, modsRes, procRes, hwRes] = await Promise.allSettled([
