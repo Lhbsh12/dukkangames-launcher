@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { getLang, t } from '../i18n/index'
+import { getLang, tText } from '../i18n/index'
 import type { ActivationStatus, PortActivationResult } from '../types'
 
 const bdi = (v: string) => `<bdi dir="ltr" class="ltr-isolate">${v}</bdi>`
@@ -26,7 +26,7 @@ async function safeActivationStatus(): Promise<ActivationStatus> {
 
 export function mountSetupView(container: HTMLElement, _ctx?: { config?: unknown }): void {
   const isAr = getLang() === 'ar'
-  const title = t('setup.title')
+  const title = tText('setup.title')
   let activation = FALLBACK_ACTIVATION
   let statusMsg = ''
 

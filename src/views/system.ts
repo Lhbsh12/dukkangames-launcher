@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
-import { getLang, t } from '../i18n/index'
+import { getLang, tHtml } from '../i18n/index'
 import { applyThemeToDocument, normalizeThemePreset, SUPPORTED_THEME_PRESETS, type ThemePresetId } from '../palette'
 import type { SetupSelfUpdateInfo } from '../update-ui'
 import type {
@@ -457,19 +457,19 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
                 </div>`
           }
           <details class="v31-compat-drawer" id="sysCompatDrawer" ${compatDrawerOpen ? 'open' : ''}>
-            <summary>${t('ovh.compat.compatSummary')}</summary>
+            <summary>${tHtml('ovh.compat.compatSummary')}</summary>
             <div class="v31-compat-body">
-              <p class="v31-compat-desc">${t('ovh.compat.compatDesc')}</p>
+              <p class="v31-compat-desc">${tHtml('ovh.compat.compatDesc')}</p>
               <div class="v31-compat-warns">
-                <div class="v31-compat-warn">${t('ovh.compat.compatSpaceWarn')} <span class="v31-compat-meta">${bdi(`~${(compatStatus?.approxCacheGb || '3.5–4 GB').replace(/\s*GB$/i, '')} GB cache-v06 + ~650 MB runtime`)}</span></div>
-                <div class="v31-compat-warn">${t('ovh.compat.compatSettingsWarn')} <span class="v31-compat-meta">${isAr ? `(${bdi('settings.ini')} مقابل ${bdi('lmb.toml')} · ملفات الحفظ و${bdi('bindings.ini')} تبقى مشتركة ومحمية)` : `(${bdi('settings.ini')} vs ${bdi('lmb.toml')} · saves & ${bdi('bindings.ini')} kept shared & protected)`}</span></div>
+                <div class="v31-compat-warn">${tHtml('ovh.compat.compatSpaceWarn')} <span class="v31-compat-meta">${bdi(`~${(compatStatus?.approxCacheGb || '3.5–4 GB').replace(/\s*GB$/i, '')} GB cache-v06 + ~650 MB runtime`)}</span></div>
+                <div class="v31-compat-warn">${tHtml('ovh.compat.compatSettingsWarn')} <span class="v31-compat-meta">${isAr ? `(${bdi('settings.ini')} مقابل ${bdi('lmb.toml')} · ملفات الحفظ و${bdi('bindings.ini')} تبقى مشتركة ومحمية)` : `(${bdi('settings.ini')} vs ${bdi('lmb.toml')} · saves & ${bdi('bindings.ini')} kept shared & protected)`}</span></div>
               </div>
               <div class="vc-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
                 ${
                   compatStatus?.installed
-                    ? `<span class="vc-badge vc-badge-ok">${t('ovh.compat.compatInstalled')}${compatStatus.tag ? ` · ${bdi(compatStatus.tag)}` : ''}</span>
-                       <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="sysCompatLaunchBtn" ${busy || compatBusy ? 'disabled' : ''}>${t('ovh.compat.compatLaunchBtn')}</button>`
-                    : `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCompatDownloadBtn" ${busy || compatBusy ? 'disabled' : ''}>${compatBusy ? t('ovh.compat.compatDownloading') : `${t('ovh.compat.compatDownloadBtn')} (${bdi('Ed25519')})`}</button>`
+                    ? `<span class="vc-badge vc-badge-ok">${tHtml('ovh.compat.compatInstalled')}${compatStatus.tag ? ` · ${bdi(compatStatus.tag)}` : ''}</span>
+                       <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="sysCompatLaunchBtn" ${busy || compatBusy ? 'disabled' : ''}>${tHtml('ovh.compat.compatLaunchBtn')}</button>`
+                    : `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCompatDownloadBtn" ${busy || compatBusy ? 'disabled' : ''}>${compatBusy ? tHtml('ovh.compat.compatDownloading') : `${tHtml('ovh.compat.compatDownloadBtn')} (${bdi('Ed25519')})`}</button>`
                 }
               </div>
               ${
@@ -1089,12 +1089,12 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
           repo: res?.repo ?? '',
           approxCacheGb: compatStatus?.approxCacheGb ?? '3.5–4 GB',
         }
-        compatNotice = `${t('ovh.compat.compatInstalled')}${res?.tag ? ` (${bdi(res.tag)})` : ''}${res?.bindingsPreserved ? (isAr ? ` · تم الحفاظ على ${bdi('bindings.ini')}` : ` · ${bdi('bindings.ini')} preserved`) : ''}`
+        compatNotice = `${tHtml('ovh.compat.compatInstalled')}${res?.tag ? ` (${bdi(res.tag)})` : ''}${res?.bindingsPreserved ? (isAr ? ` · تم الحفاظ على ${bdi('bindings.ini')}` : ` · ${bdi('bindings.ini')} preserved`) : ''}`
       } catch (e) {
         const raw = String(e)
         const lower = raw.toLowerCase()
         if (lower.includes('asset_not_published')) {
-          compatNotice = t('ovh.compat.compatNotPublished')
+          compatNotice = tHtml('ovh.compat.compatNotPublished')
         } else if (
           lower.includes('verify') ||
           lower.includes('signature') ||
@@ -1103,7 +1103,7 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
           lower.includes('checksum') ||
           lower.includes('sha256')
         ) {
-          compatError = `${t('ovh.compat.compatVerifyError')} ${bdi(raw)}`
+          compatError = `${tHtml('ovh.compat.compatVerifyError')} ${bdi(raw)}`
         } else {
           compatError = esc(raw)
         }
@@ -1130,7 +1130,7 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
         const raw = String(e)
         const lower = raw.toLowerCase()
         if (lower.includes('asset_not_published')) {
-          compatNotice = t('ovh.compat.compatNotPublished')
+          compatNotice = tHtml('ovh.compat.compatNotPublished')
         } else {
           compatError = esc(raw)
         }

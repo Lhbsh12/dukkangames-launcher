@@ -78,11 +78,39 @@ export function setLang(lang: Lang): void {
   applyDir(currentLang)
 }
 
-export function t(key: string, vars?: I18nVars): string {
-  const template = lookup(DICTS[currentLang], key) ?? lookup(DICTS.en, key) ?? key
+const HTML_ESCAPES: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+}
+
+export function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch)
+}
+
+function interpolate(template: string, vars?: I18nVars, escapeVars = false): string {
   if (!vars) return template
   return template.replace(/\{(\w+)\}/g, (match, name: string) => {
     const value = vars[name]
-    return value === undefined ? match : String(value)
+    if (value === undefined) return match
+    const str = String(value)
+    return escapeVars ? escapeHtml(str) : str
   })
+}
+
+export function tText(key: string, vars?: I18nVars): string {
+  const template = lookup(DICTS[currentLang], key) ?? lookup(DICTS.en, key) ?? key
+  return interpolate(template, vars, false)
+}
+
+export function t(key: string, vars?: I18nVars): string {
+  return escapeHtml(tText(key, vars))
+}
+
+export function tHtml(key: string, vars?: I18nVars): string {
+  const found = lookup(DICTS[currentLang], key) ?? lookup(DICTS.en, key)
+  if (found === undefined) return escapeHtml(key)
+  return interpolate(found, vars, true)
 }

@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { getLang, t } from '../i18n/index'
+import { getLang, tText } from '../i18n/index'
 import type { CleanupResult, StorageScanResult } from '../types'
 
 interface ScanItem {
@@ -115,12 +115,12 @@ export function mountStorageView(container: HTMLElement, _ctx?: { config?: unkno
       <section class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">${esc(t('storage.title'))}</h2>
-            <p class="card-desc">${esc(t('storage.subtitle'))}</p>
+            <h2 class="card-title">${esc(tText('storage.title'))}</h2>
+            <p class="card-desc">${esc(tText('storage.subtitle'))}</p>
           </div>
           <div style="display:flex;gap:8px;">
-            <button type="button" class="btn btn-sm" id="stScan" ${busy ? 'disabled' : ''}>${esc(t('storage.scan'))}</button>
-            <button type="button" class="btn btn-primary btn-sm" id="stClean" ${busy || eligibleCount === 0 ? 'disabled' : ''}>${esc(t('storage.cleanSelected'))}</button>
+            <button type="button" class="btn btn-sm" id="stScan" ${busy ? 'disabled' : ''}>${esc(tText('storage.scan'))}</button>
+            <button type="button" class="btn btn-primary btn-sm" id="stClean" ${busy || eligibleCount === 0 ? 'disabled' : ''}>${esc(tText('storage.cleanSelected'))}</button>
           </div>
         </div>
 
@@ -156,7 +156,7 @@ export function mountStorageView(container: HTMLElement, _ctx?: { config?: unkno
 
         ${
           items.length === 0
-            ? `<p class="card-desc">${busy ? (isAr ? 'جارٍ فحص التخزين…' : 'Scanning storage…') : esc(t('storage.noCategories'))}</p>`
+            ? `<p class="card-desc">${busy ? (isAr ? 'جارٍ فحص التخزين…' : 'Scanning storage…') : esc(tText('storage.noCategories'))}</p>`
             : `<div style="display:flex;flex-direction:column;gap:8px;">
                 ${items
                   .map((item) => {
@@ -175,7 +175,7 @@ export function mountStorageView(container: HTMLElement, _ctx?: { config?: unkno
                           ${
                             item.rollbackProtected
                               ? `<span class="status-pill is-warn">${isAr ? 'محمي للتراجع' : 'Rollback Protected'}</span>`
-                              : `<span class="status-pill is-ok">${esc(t('storage.removable'))}</span>`
+                              : `<span class="status-pill is-ok">${esc(tText('storage.removable'))}</span>`
                           }
                           <span class="diag-v"><bdi dir="ltr">${esc(fmtSize(item.bytes))}</bdi></span>
                         </div>
@@ -252,7 +252,7 @@ export function mountStorageView(container: HTMLElement, _ctx?: { config?: unkno
       })
       const freed = res.reclaimedBytes ?? res.freedBytes ?? 0
       const count = res.deletedIds?.length ?? res.removedCount ?? ids.length
-      statusMsg = t('storage.cleaned', { size: fmtSize(freed), count })
+      statusMsg = tText('storage.cleaned', { size: fmtSize(freed), count })
       if (Array.isArray(res.errors) && res.errors.length > 0) {
         errorMsg = res.errors.join(' | ')
       }

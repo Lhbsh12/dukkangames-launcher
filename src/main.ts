@@ -7,7 +7,7 @@ import './dukkan.css'
 import './styles/vice-overhaul.css'
 import logoUrl from './assets/logo.png'
 import themeHypeUrl from './assets/theme-hype.mp3'
-import { applyDir, getLang, setLang, t } from './i18n'
+import { applyDir, getLang, setLang, tText } from './i18n'
 import { applyThemeToDocument } from './palette'
 import { mountModsView, type ModsViewController } from './mods'
 import { mountControlsView } from './views/controls'
@@ -804,7 +804,7 @@ function renderFullShell(root: HTMLElement): void {
             <span data-audio-off${audioMuted ? '' : ' hidden'}>${ICON_AUDIO_OFF}</span>
           </button>
           ${renderUpdateButtonHtml('btnTitleUpdate')}
-          <button type="button" class="vc-pill-btn" id="btnLangToggle" title="${esc(t('brand.langSwitchTooltip'))}">
+          <button type="button" class="vc-pill-btn" id="btnLangToggle" title="${esc(tText('brand.langSwitchTooltip'))}">
             ${isAr ? 'English' : 'العربية'}
           </button>
           <div class="win-controls" aria-label="${esc(isAr ? 'أزرار النافذة' : 'Window controls')}">

@@ -4,7 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import heroUrl from '../assets/gta-vi-hero.webp'
 import logoUrl from '../assets/logo.png'
-import { getLang, setLang, t } from '../i18n/index'
+import { getLang, setLang, tHtml, tText } from '../i18n/index'
 import type {
   ActivationStatus,
   ArabicFont,
@@ -133,6 +133,7 @@ const resolvePresetRecommendedVram = (
 }
 
 let savedWizardStep: number | null = null
+let savedStepFallbackWarn = false
 
 export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): () => void {
   let disposed = false
@@ -536,6 +537,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     showPauseBackConfirm = false
     pendingNavStep = null
     step = n
+    if (n > 1) savedStepFallbackWarn = false
     statusMsg = ''
     if (step === 2 && targetGameDir && !preflight) {
       void refreshPreflight(targetGameDir)
@@ -545,6 +547,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
 
   const finishOnboarding = async (launchNow: boolean) => {
     if (busy || prepBusy) return
+    savedStepFallbackWarn = false
     const isAr = getLang() === 'ar'
     if (targetGameDir && ctx.config.paths.gameDir !== targetGameDir) {
       await commitTargetGameDir(targetGameDir)
@@ -669,7 +672,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
                 <small dir="rtl">واجهة من اليمين إلى اليسار</small>
               </button>
             </div>
-            ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : ' is-ok'}" style="margin-top:6px;">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
+            ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : ' is-ok'}" role="${statusKind === 'err' ? 'alert' : 'status'}" style="margin-top:6px;">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
           </div>
         </div>
         <div class="wiz-footer" style="justify-content:flex-end;">
@@ -944,21 +947,21 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
             reqVram > detectedVramGib + 0.5
           return `<div id="wizHighEndWarn" class="v31-vram-warn wiz-banner is-warn" role="alert" style="padding:7px 10px;font-size:11.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"${showWarn ? '' : ' hidden'}>
             <div>
-              <strong>${esc(t('ovh.prefs.prefsVramWarningTitle'))}</strong>
-              <span id="wizHighEndWarnBody" style="margin-inline-start:6px;">${t('ovh.prefs.prefsVramWarningBody', { presetVram: `${reqVram ?? 0} GB`, gpuVram: detectedVramGib !== null ? `${detectedVramGib.toFixed(1)} GB` : '—' })}</span>
+              <strong>${esc(tText('ovh.prefs.prefsVramWarningTitle'))}</strong>
+              <span id="wizHighEndWarnBody" style="margin-inline-start:6px;">${tHtml('ovh.prefs.prefsVramWarningBody', { presetVram: `${reqVram ?? 0} GB`, gpuVram: detectedVramGib !== null ? `${detectedVramGib.toFixed(1)} GB` : '—' })}</span>
             </div>
-            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizUseRecPresetBtn"${selectedTier === recommendedTier ? ' hidden' : ''}>${esc(t('ovh.prefs.prefsPickRecommended'))}</button>
+            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizUseRecPresetBtn"${selectedTier === recommendedTier ? ' hidden' : ''}>${esc(tText('ovh.prefs.prefsPickRecommended'))}</button>
           </div>`
         })()}
         ${
           hasBindingsIni
-            ? `<div class="wiz-banner is-ok" style="padding:5px 10px;font-size:11px;">${t('ovh.prefs.prefsBindingsKept')}</div>`
+            ? `<div class="wiz-banner is-ok" style="padding:5px 10px;font-size:11px;">${esc(tText('ovh.prefs.prefsBindingsKept'))}</div>`
             : ''
         }
         <div class="v31-prefs-inline-row">
           <div class="v31-prefs-section">
-            <strong class="v31-prefs-label">${esc(t('ovh.prefs.prefsGameLang'))}</strong>
-            <div class="v31-prefs-pills" role="group" aria-label="${esc(t('ovh.prefs.prefsGameLang'))}">
+            <strong class="v31-prefs-label">${esc(tText('ovh.prefs.prefsGameLang'))}</strong>
+            <div class="v31-prefs-pills" role="group" aria-label="${esc(tText('ovh.prefs.prefsGameLang'))}">
               ${(
                 [
                   { id: 'off', en: 'English', ar: 'English' },
@@ -975,7 +978,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
             ${
               gameLangMode !== 'off'
                 ? `<div class="v31-prefs-font-row">
-                    <label for="wizArabicFont" class="v31-prefs-label">${esc(t('ovh.prefs.prefsFont'))}</label>
+                    <label for="wizArabicFont" class="v31-prefs-label">${esc(tText('ovh.prefs.prefsFont'))}</label>
                     <select id="wizArabicFont" class="v31-prefs-select" ${busy || prepBusy ? 'disabled' : ''}>
                       ${PREFS_FONTS.map(
                         (f) =>
@@ -987,8 +990,8 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
             }
           </div>
           <div class="v31-prefs-section">
-            <strong class="v31-prefs-label">${esc(t('ovh.prefs.prefsInput'))}</strong>
-            <div class="v31-prefs-pills" role="group" aria-label="${esc(t('ovh.prefs.prefsInput'))}">
+            <strong class="v31-prefs-label">${esc(tText('ovh.prefs.prefsInput'))}</strong>
+            <div class="v31-prefs-pills" role="group" aria-label="${esc(tText('ovh.prefs.prefsInput'))}">
               ${(
                 [
                   { id: 'mnk', en: 'Keyboard & Mouse', ar: 'كيبورد وماوس' },
@@ -1090,7 +1093,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       warnEl.hidden = !showWarn
       const bodyEl = container.querySelector<HTMLElement>('#wizHighEndWarnBody')
       if (bodyEl && showWarn && detectedVramGib !== null && reqVram !== null) {
-        bodyEl.innerHTML = t('ovh.prefs.prefsVramWarningBody', {
+        bodyEl.innerHTML = tHtml('ovh.prefs.prefsVramWarningBody', {
           presetVram: `${reqVram} GB`,
           gpuVram: `${detectedVramGib.toFixed(1)} GB`,
         })
@@ -1604,14 +1607,22 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     const pendingSavedStep = savedWizardStep
     if (pendingSavedStep !== null && pendingSavedStep >= 1 && pendingSavedStep <= 5) {
       step = pendingSavedStep
-      if (step > 1) langConfirmed = true
+      if (step > 1) {
+        langConfirmed = true
+        savedStepFallbackWarn = false
+      } else if (savedStepFallbackWarn) {
+        statusKind = 'warn'
+        statusMsg = tText('ovh.wizard.stepFallbackWarn')
+      }
       savedWizardStep = null
     } else if (pendingSavedStep === null && activationValid && existingGameDetected) {
       langConfirmed = true
       dlDone = true
       pcCheckDone = true
+      savedStepFallbackWarn = false
       step = 5
     } else if (pendingSavedStep === null) {
+      savedStepFallbackWarn = false
       step = 1
     }
 
@@ -1657,7 +1668,15 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       if (targetGameDir && !existingGameDetected && !verifiedExistingOnHdd) {
         await refreshPreflight(targetGameDir)
       }
-      step = canVisitStep(pendingSavedStep) ? pendingSavedStep : 1
+      if (canVisitStep(pendingSavedStep)) {
+        step = pendingSavedStep
+      } else {
+        step = 1
+        langConfirmed = false
+        statusKind = 'warn'
+        statusMsg = tText('ovh.wizard.stepFallbackWarn')
+        savedStepFallbackWarn = true
+      }
       savedWizardStep = null
     }
     if (step === 2 && targetGameDir && !preflight) {
@@ -1790,15 +1809,15 @@ export function mountFirstUpdatePrefsSheet(
     return `
       <div class="v31-vram-warn wiz-banner is-warn" role="alert">
         <div class="v31-vram-warn-text">
-          <strong>${esc(t('ovh.prefs.prefsVramWarningTitle'))}</strong>
-          <span>${t('ovh.prefs.prefsVramWarningBody', {
+          <strong>${esc(tText('ovh.prefs.prefsVramWarningTitle'))}</strong>
+          <span>${tHtml('ovh.prefs.prefsVramWarningBody', {
             presetVram: `${reqVram} GB`,
             gpuVram: `${gpuVram.toFixed(1)} GB`,
           })}</span>
         </div>
         ${
           selectedPreset !== recommendedPreset
-            ? `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="v31PrefsUseRec">${esc(t('ovh.prefs.prefsPickRecommended'))}</button>`
+            ? `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="v31PrefsUseRec">${esc(tText('ovh.prefs.prefsPickRecommended'))}</button>`
             : ''
         }
       </div>
@@ -1821,30 +1840,30 @@ export function mountFirstUpdatePrefsSheet(
         <header class="v31-prefs-header">
           <div>
             <span class="vc-badge vc-badge-accent">${bdi('v3.1.0')}</span>
-            <h2 id="v31PrefsTitle" class="v31-prefs-title">${esc(t('ovh.prefs.prefsSheetTitle'))}</h2>
-            <p class="v31-prefs-subtitle">${t('ovh.prefs.prefsSheetSubtitle')}</p>
+            <h2 id="v31PrefsTitle" class="v31-prefs-title">${esc(tText('ovh.prefs.prefsSheetTitle'))}</h2>
+            <p class="v31-prefs-subtitle">${tHtml('ovh.prefs.prefsSheetSubtitle')}</p>
           </div>
           <div class="v31-prefs-head-actions">
             <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="v31PrefsLangBtn" ${saving ? 'disabled' : ''}>${isAr ? 'English' : 'العربية'}</button>
           </div>
         </header>
 
-        <section class="v31-prefs-safe-card" aria-label="${esc(t('ovh.prefs.prefsSafeTitle'))}">
-          <strong class="v31-prefs-safe-title">${esc(t('ovh.prefs.prefsSafeTitle'))}</strong>
+        <section class="v31-prefs-safe-card" aria-label="${esc(tText('ovh.prefs.prefsSafeTitle'))}">
+          <strong class="v31-prefs-safe-title">${esc(tText('ovh.prefs.prefsSafeTitle'))}</strong>
           <ul class="v31-prefs-safe-list">
             <li>
               <span class="vc-badge vc-badge-ok" aria-hidden="true">✓</span>
-              <span>${t('ovh.prefs.prefsSavesKept', { count: esc(String(safeCount)) })}</span>
+              <span>${tHtml('ovh.prefs.prefsSavesKept', { count: String(safeCount) })}</span>
             </li>
             <li>
               <span class="vc-badge ${summary.hasBindingsIni ? 'vc-badge-ok' : 'vc-badge-muted'}" aria-hidden="true">${summary.hasBindingsIni ? '✓' : '•'}</span>
-              <span>${summary.hasBindingsIni ? esc(t('ovh.prefs.prefsBindingsKept')) : esc(t('ovh.prefs.prefsBindingsNone'))}</span>
+              <span>${summary.hasBindingsIni ? esc(tText('ovh.prefs.prefsBindingsKept')) : esc(tText('ovh.prefs.prefsBindingsNone'))}</span>
             </li>
             ${
               rollbackAvail
                 ? `<li>
                     <span class="vc-badge vc-badge-accent" aria-hidden="true">↺</span>
-                    <span>${esc(t('ovh.prefs.prefsRollbackNotice'))}${rollbackVer ? ` (${bdi(rollbackVer)})` : ''}</span>
+                    <span>${esc(tText('ovh.prefs.prefsRollbackNotice'))}${rollbackVer ? ` (${bdi(rollbackVer)})` : ''}</span>
                   </li>`
                 : ''
             }
@@ -1853,7 +1872,7 @@ export function mountFirstUpdatePrefsSheet(
 
         <section class="v31-prefs-section">
           <div class="v31-prefs-section-head">
-            <strong>${esc(t('ovh.prefs.prefsPreset'))}</strong>
+            <strong>${esc(tText('ovh.prefs.prefsPreset'))}</strong>
             ${
               typeof summary.gpuVramGib === 'number' && Number.isFinite(summary.gpuVramGib)
                 ? `<span class="v31-prefs-meta">${bdi(`VRAM ${summary.gpuVramGib.toFixed(1)} GB`)}</span>`
@@ -1879,8 +1898,8 @@ export function mountFirstUpdatePrefsSheet(
 
         <div class="v31-prefs-row">
           <section class="v31-prefs-section">
-            <strong class="v31-prefs-label">${esc(t('ovh.prefs.prefsGameLang'))}</strong>
-            <div class="v31-prefs-pills" role="group" aria-label="${esc(t('ovh.prefs.prefsGameLang'))}">
+            <strong class="v31-prefs-label">${esc(tText('ovh.prefs.prefsGameLang'))}</strong>
+            <div class="v31-prefs-pills" role="group" aria-label="${esc(tText('ovh.prefs.prefsGameLang'))}">
               ${(
                 [
                   { id: 'off', en: 'English', ar: 'English' },
@@ -1897,7 +1916,7 @@ export function mountFirstUpdatePrefsSheet(
             ${
               gameLangMode !== 'off'
                 ? `<div class="v31-prefs-font-row">
-                    <label for="v31PrefsFont" class="v31-prefs-label">${esc(t('ovh.prefs.prefsFont'))}</label>
+                    <label for="v31PrefsFont" class="v31-prefs-label">${esc(tText('ovh.prefs.prefsFont'))}</label>
                     <select id="v31PrefsFont" class="v31-prefs-select" ${saving ? 'disabled' : ''}>
                       ${PREFS_FONTS.map(
                         (f) =>
@@ -1910,8 +1929,8 @@ export function mountFirstUpdatePrefsSheet(
           </section>
 
           <section class="v31-prefs-section">
-            <strong class="v31-prefs-label">${esc(t('ovh.prefs.prefsInput'))}</strong>
-            <div class="v31-prefs-pills" role="group" aria-label="${esc(t('ovh.prefs.prefsInput'))}">
+            <strong class="v31-prefs-label">${esc(tText('ovh.prefs.prefsInput'))}</strong>
+            <div class="v31-prefs-pills" role="group" aria-label="${esc(tText('ovh.prefs.prefsInput'))}">
               ${(
                 [
                   { id: 'mnk', en: 'Keyboard & Mouse', ar: 'كيبورد وماوس' },
@@ -1932,7 +1951,7 @@ export function mountFirstUpdatePrefsSheet(
 
         <footer class="v31-prefs-footer">
           <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="v31PrefsApplyBtn" ${saving ? 'disabled' : ''}>
-            ${saving ? esc(isAr ? 'جارٍ التطبيق…' : 'Applying…') : esc(t('ovh.prefs.prefsApplyContinue'))}
+            ${saving ? esc(isAr ? 'جارٍ التطبيق…' : 'Applying…') : esc(tText('ovh.prefs.prefsApplyContinue'))}
           </button>
         </footer>
       </div>

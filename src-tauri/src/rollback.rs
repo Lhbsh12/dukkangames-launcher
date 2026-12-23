@@ -1176,6 +1176,15 @@ pub fn download_and_install_legacy_compat_from_base_url_with_progress(
             "Refusing to overwrite unexpected existing backup directory: {}",
             old_dir.display()
         );
+        let existing_cache = dest_dir.join("cache-v06");
+        let staged_cache = staging_dir.join("cache-v06");
+        let preserve_cache = !staged_cache.exists()
+            && !storage::is_reparse_point(&staged_cache)
+            && fs::symlink_metadata(&existing_cache)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            && !storage::has_reparse_component(&existing_cache);
+
         fs::rename(&dest_dir, &old_dir).with_context(|| {
             format!("Moving existing {} aside for atomic update", dest_dir.display())
         })?;
@@ -1195,6 +1204,37 @@ pub fn download_and_install_legacy_compat_from_base_url_with_progress(
             });
         }
         staging_guard.path = None;
+        if preserve_cache {
+            let old_cache = old_dir.join("cache-v06");
+            if !storage::has_reparse_component(&old_cache) {
+                let new_cache = dest_dir.join("cache-v06");
+                if let Err(err) = fs::rename(&old_cache, &new_cache) {
+                    let restore_note = match fs::rename(&dest_dir, &staging_dir) {
+                        Ok(()) => {
+                            staging_guard.path = Some(staging_dir.clone());
+                            match fs::rename(&old_dir, &dest_dir) {
+                                Ok(()) => String::new(),
+                                Err(restore_err) => format!(
+                                    " (previous install remains at {}; restore error: {restore_err})",
+                                    old_dir.display()
+                                ),
+                            }
+                        }
+                        Err(rollback_err) => format!(
+                            " (could not roll back {}; previous install remains at {}: {rollback_err})",
+                            dest_dir.display(),
+                            old_dir.display()
+                        ),
+                    };
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Preserving existing cache-v06 into {} during Legacy Compatibility v0.8.0 update{restore_note}",
+                            new_cache.display()
+                        )
+                    });
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&old_dir);
     } else {
         fs::rename(&staging_dir, &dest_dir).with_context(|| {
@@ -1600,6 +1640,112 @@ mod tests {
         server.join().unwrap();
         assert!(!err.to_string().is_empty());
         assert!(!dest.exists(), "dest_dir must not be created when save backup fails");
+    }
+
+    #[test]
+    fn legacy_compat_reinstall_preserves_cache_v06() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let game = seed_game_dir(tmp.path());
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+
+        let (sums1, sig1, zip1, pubkey1) = make_signed_fixture(PORT_EXE_NAME, b"MZ-legacy-v1");
+        let (url1, server1) = spawn_mock_release_server(
+            vec![
+                (format!("/{}", crate::installer::CHECKSUMS_NAME), 200, sums1),
+                (format!("/{}", crate::installer::CHECKSUMS_SIG_NAME), 200, sig1),
+                (format!("/{LEGACY_COMPAT_ASSET}"), 200, zip1),
+            ],
+            3,
+        );
+        let res1 = download_and_install_legacy_compat_from_base_url(&url1, &base, &cfg, &pubkey1, None)
+            .expect("first v0.8.0 install should succeed");
+        server1.join().unwrap();
+
+        let dest = PathBuf::from(&res1.install_dir);
+        let cache_dir = dest.join("cache-v06");
+        fs::create_dir_all(cache_dir.join("sub")).unwrap();
+        fs::write(cache_dir.join("shaders.bin"), b"warm-v06-shaders").unwrap();
+        fs::write(cache_dir.join("sub/pipeline.bin"), b"warm-v06-pipe").unwrap();
+
+        let (sums2, sig2, zip2, pubkey2) = make_signed_fixture(PORT_EXE_NAME, b"MZ-legacy-v2");
+        let (url2, server2) = spawn_mock_release_server(
+            vec![
+                (format!("/{}", crate::installer::CHECKSUMS_NAME), 200, sums2),
+                (format!("/{}", crate::installer::CHECKSUMS_SIG_NAME), 200, sig2),
+                (format!("/{LEGACY_COMPAT_ASSET}"), 200, zip2),
+            ],
+            3,
+        );
+        let res2 = download_and_install_legacy_compat_from_base_url(&url2, &base, &cfg, &pubkey2, None)
+            .expect("reinstall of v0.8.0 should succeed");
+        server2.join().unwrap();
+
+        assert_eq!(fs::read(PathBuf::from(&res2.exe_path)).unwrap(), b"MZ-legacy-v2");
+        assert_eq!(fs::read(cache_dir.join("shaders.bin")).unwrap(), b"warm-v06-shaders");
+        assert_eq!(fs::read(cache_dir.join("sub/pipeline.bin")).unwrap(), b"warm-v06-pipe");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_compat_reinstall_skips_reparse_cache_v06() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let game = seed_game_dir(tmp.path());
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+
+        let (sums1, sig1, zip1, pubkey1) = make_signed_fixture(PORT_EXE_NAME, b"MZ-legacy-v1");
+        let (url1, server1) = spawn_mock_release_server(
+            vec![
+                (format!("/{}", crate::installer::CHECKSUMS_NAME), 200, sums1),
+                (format!("/{}", crate::installer::CHECKSUMS_SIG_NAME), 200, sig1),
+                (format!("/{LEGACY_COMPAT_ASSET}"), 200, zip1),
+            ],
+            3,
+        );
+        let res1 = download_and_install_legacy_compat_from_base_url(&url1, &base, &cfg, &pubkey1, None)
+            .expect("first v0.8.0 install should succeed");
+        server1.join().unwrap();
+
+        let dest = PathBuf::from(&res1.install_dir);
+        let external_target = tmp.path().join("external-target");
+        fs::create_dir_all(&external_target).unwrap();
+        fs::write(external_target.join("keep.bin"), b"outside").unwrap();
+
+        let junction_path = dest.join("cache-v06");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_path.to_string_lossy(),
+                &external_target.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J should spawn");
+        assert!(status.success(), "mklink /J must succeed");
+        assert!(storage::has_reparse_component(&junction_path));
+
+        let (sums2, sig2, zip2, pubkey2) = make_signed_fixture(PORT_EXE_NAME, b"MZ-legacy-v2");
+        let (url2, server2) = spawn_mock_release_server(
+            vec![
+                (format!("/{}", crate::installer::CHECKSUMS_NAME), 200, sums2),
+                (format!("/{}", crate::installer::CHECKSUMS_SIG_NAME), 200, sig2),
+                (format!("/{LEGACY_COMPAT_ASSET}"), 200, zip2),
+            ],
+            3,
+        );
+        let res2 = download_and_install_legacy_compat_from_base_url(&url2, &base, &cfg, &pubkey2, None)
+            .expect("reinstall with reparse cache-v06 should succeed and skip reparse dir");
+        server2.join().unwrap();
+
+        assert_eq!(fs::read(PathBuf::from(&res2.exe_path)).unwrap(), b"MZ-legacy-v2");
+        assert!(!junction_path.exists(), "reparse-point cache-v06 must not be preserved");
+        assert_eq!(fs::read(external_target.join("keep.bin")).unwrap(), b"outside");
     }
 
     fn seed_game_dir(root: &Path) -> PathBuf {

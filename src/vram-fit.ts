@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { evaluateConfigFit, fitSignature, normalizeConfigFit, presetAdvice, trimEdits, type ConfigFit } from './budget'
 import { icons } from './controls'
-import { getLang, t } from './i18n'
+import { getLang, tText } from './i18n'
 import type { Config, Hardware, LaunchOptions, Values } from './types'
 import './vram-fit.css'
 
@@ -88,7 +88,7 @@ function formatNum(value: number): string {
 }
 
 export function formatFitReason({ key, params }: ConfigFit['reasons'][number]): string {
-  const template = t(key)
+  const template = tText(key)
   return template.replace(/\{(\d+)\}/g, (_match: string, idx: string) => {
     const val = params[Number(idx)] ?? ''
     return Number.isFinite(Number(val)) ? formatNum(Number(val)) : val
@@ -161,11 +161,11 @@ export function renderFitBar(fit: ConfigFit): string {
     .map((part, index) => `<i data-seg="${esc(part.id)}" style="width:${percent(Math.max(0, part.gb))}%;${shade(index)}"></i>`)
     .join('')
   const legend = fit.segments
-    .map((part, index) => `<span data-seg="${esc(part.id)}" style="${shade(index)}">${esc(t(part.labelKey))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
+    .map((part, index) => `<span data-seg="${esc(part.id)}" style="${shade(index)}">${esc(tText(part.labelKey))} <bdi dir="ltr">${esc(formatNum(part.gb))}</bdi></span>`)
     .join('')
   return `<div class="fit-meter ${fit.verdict}">
-    <div class="fit-summary"><strong>${esc(t('vramFit.title'))}</strong>
-      <span>${esc(t('vramFit.usageSummary', { used: formatNum(fit.estimated_gb), budget: formatNum(fit.budget_gb) }))}</span>
+    <div class="fit-summary"><strong>${esc(tText('vramFit.title'))}</strong>
+      <span>${esc(tText('vramFit.usageSummary', { used: formatNum(fit.estimated_gb), budget: formatNum(fit.budget_gb) }))}</span>
     </div>
     <div class="fit-track" aria-hidden="true" style="--limit:${percent(fit.budget_gb)}%">${parts}${renderPressureSlice(fit, percent)}</div>
     <div class="fit-legend">${legend}${renderPressureLegend(fit)}</div>
@@ -188,7 +188,7 @@ const COMPACT_SEGMENT_KEYS: Record<string, string> = {
 
 function compactSegmentLabel(part: ConfigFit['segments'][number]): string {
   const key = COMPACT_SEGMENT_KEYS[part.id]
-  return key ? t(key) : t(part.labelKey)
+  return key ? tText(key) : tText(part.labelKey)
 }
 
 export function renderCompactFitMeter(fit: ConfigFit): string {
@@ -206,7 +206,7 @@ export function renderCompactFitMeter(fit: ConfigFit): string {
   const dotCls = fit.verdict === 'over' ? 'bad' : fit.verdict === 'tight' ? 'warn' : 'ok'
   const statusKey =
     fit.verdict === 'over' ? 'vramFit.statusOver' : fit.verdict === 'tight' ? 'vramFit.statusTight' : 'vramFit.statusFits'
-  const usage = t('vramFit.compactUsage', {
+  const usage = tText('vramFit.compactUsage', {
     used: formatNum(fit.estimated_gb),
     budget: formatNum(fit.budget_gb),
     total: formatNum(fit.total_vram_gb),
@@ -214,7 +214,7 @@ export function renderCompactFitMeter(fit: ConfigFit): string {
   const firstReason = fit.reasons[0]
   const reasonText = firstReason
     ? firstReason.key === presetAdvice
-      ? t('vramFit.heavyModeTip')
+      ? tText('vramFit.heavyModeTip')
       : formatFitReason(firstReason)
     : ''
   const reason = reasonText ? `<span class="fit-compact-reason">${esc(reasonText)}</span>` : ''
@@ -222,8 +222,8 @@ export function renderCompactFitMeter(fit: ConfigFit): string {
     <div class="fit-compact-head">
       <div class="fit-compact-title">
         <span class="dot ${dotCls}"></span>
-        <strong>${esc(t('vramFit.title'))}</strong>
-        <span class="fit-compact-status">${esc(t(statusKey))}</span>
+        <strong>${esc(tText('vramFit.title'))}</strong>
+        <span class="fit-compact-status">${esc(tText(statusKey))}</span>
       </div>
       <span class="fit-compact-usage">${esc(usage)}</span>
     </div>
@@ -232,7 +232,7 @@ export function renderCompactFitMeter(fit: ConfigFit): string {
       <div class="fit-legend is-compact">${legend}${renderPressureLegend(fit)}</div>
       ${reason}
     </div>
-    ${fit.nonlocalSpillGb > 0 ? `<div class="fit-spill-warn" role="status">${esc(t('budget.nonlocalSpill'))}: <bdi dir="ltr">${esc(fit.nonlocalSpillGb.toFixed(2))} GB</bdi></div>` : ''}
+    ${fit.nonlocalSpillGb > 0 ? `<div class="fit-spill-warn" role="status">${esc(tText('budget.nonlocalSpill'))}: <bdi dir="ltr">${esc(fit.nonlocalSpillGb.toFixed(2))} GB</bdi></div>` : ''}
   </div>`
 }
 
@@ -240,23 +240,23 @@ export function renderFitHint(fit: ConfigFit): string {
   if (!fit.budget_gb || dismissed || (!lastTrim && fit.verdict !== 'over')) return ''
   const over = fit.verdict === 'over'
   return `<div class="fit-hint${over ? ' over' : ''}">
-    <span>${esc(over ? formatFitReason(fit.reasons[0]) : t('vramFit.trimmedDone'))}</span>
+    <span>${esc(over ? formatFitReason(fit.reasons[0]) : tText('vramFit.trimmedDone'))}</span>
     ${
       lastTrim
-        ? `<button type="button" class="link-btn" data-action="undo-fit">${esc(t('vramFit.undo'))}</button>`
+        ? `<button type="button" class="link-btn" data-action="undo-fit">${esc(tText('vramFit.undo'))}</button>`
         : fit.trim_actions.length
-          ? `<button type="button" class="link-btn" data-action="trim-fit">${esc(t('vramFit.trimToFit'))}</button>`
+          ? `<button type="button" class="link-btn" data-action="trim-fit">${esc(tText('vramFit.trimToFit'))}</button>`
           : ''
     }
-    <button type="button" class="btn sm ghost icon-only" data-action="dismiss-fit" aria-label="${esc(t('actions.dismissNotice'))}">${icons.close}</button>
+    <button type="button" class="btn sm ghost icon-only" data-action="dismiss-fit" aria-label="${esc(tText('actions.dismissNotice'))}">${icons.close}</button>
   </div>`
 }
 
 export function renderHomeFitPill(fit: ConfigFit): string {
   if (!fit.budget_gb) return ''
   const dotCls = fit.verdict === 'over' ? 'bad' : fit.verdict === 'tight' ? 'warn' : 'ok'
-  const label = t('vramFit.homePill', { used: formatNum(fit.estimated_gb), budget: formatNum(fit.budget_gb) })
-  const tip = fit.reasons.length ? formatFitReason(fit.reasons[0]) : t('vramFit.title')
+  const label = tText('vramFit.homePill', { used: formatNum(fit.estimated_gb), budget: formatNum(fit.budget_gb) })
+  const tip = fit.reasons.length ? formatFitReason(fit.reasons[0]) : tText('vramFit.title')
   return `<button type="button" class="fact-item clickable fit-fact-pill is-${fit.verdict}" data-action="open-vram-fit" title="${esc(tip)}">
     <span class="dot ${dotCls}"></span>
     <span>${esc(label)}</span>

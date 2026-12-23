@@ -10,7 +10,7 @@ import {
   hardwareSummaryPill,
   monitorMaxLabel,
 } from '../hardware-caps'
-import { getLang, t } from '../i18n/index'
+import { getLang, tText } from '../i18n/index'
 import {
   computeTrimPlan,
   currentFit,
@@ -183,7 +183,7 @@ function formatTruthPill(label: string, truth: LmbFeatureTruthDto): string {
 }
 
 function tierName(presetId: string, preset?: LmbPresetDto): string {
-  const localized = t(`ovh.tiers.${presetId}.name`)
+  const localized = tText(`ovh.tiers.${presetId}.name`)
   if (localized && !localized.startsWith('ovh.tiers.')) return localized
   if (presetId === 'ultra_low_6gb') {
     return getLang() === 'ar' ? 'منخفض جداً (6 جيجابايت)' : 'Ultra Low (6 GB)'
@@ -192,7 +192,7 @@ function tierName(presetId: string, preset?: LmbPresetDto): string {
 }
 
 function tierDesc(presetId: string, preset?: LmbPresetDto): string {
-  const localized = t(`ovh.tiers.${presetId}.desc`)
+  const localized = tText(`ovh.tiers.${presetId}.desc`)
   if (localized && !localized.startsWith('ovh.tiers.')) return localized
   if (presetId === 'ultra_low_6gb') {
     return getLang() === 'ar'
@@ -205,7 +205,7 @@ function tierDesc(presetId: string, preset?: LmbPresetDto): string {
 function tabLabel(tabId: AdvTabId, isAr: boolean): string {
   const meta = ADV_TABS.find((x) => x.id === tabId)
   if (!meta) return tabId
-  const localized = t(meta.labelKey)
+  const localized = tText(meta.labelKey)
   if (localized && !localized.startsWith('ovh.')) return localized
   return isAr ? meta.fallbackAr : meta.fallbackEn
 }
@@ -756,7 +756,7 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
       const fk = fullKey(resDef.section, resDef.key)
       mountEssSlot(
         essSlots.resolution,
-        t('ovh.essentials.resolution'),
+        tText('ovh.essentials.resolution'),
         resDef,
         `<select data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(resDef.section)}" data-ctl-name="${esc(resDef.key)}" data-ctl-kind="resolution">${resOpts}</select>`,
       )
@@ -764,9 +764,9 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
       essSlots.resolution.hidden = true
     }
 
-    mountEssSlot(essSlots.upscaler, t('ovh.essentials.upscalerAndMode'), upDef)
+    mountEssSlot(essSlots.upscaler, tText('ovh.essentials.upscalerAndMode'), upDef)
     mountEssSlot(essSlots.upscaler_mode, isAr ? 'وضع مُحسّن الدقة' : 'Upscaler Mode', upModeDef)
-    mountEssSlot(essSlots.ray_reconstruction, t('ovh.essentials.rayReconstruction'), rrDef)
+    mountEssSlot(essSlots.ray_reconstruction, tText('ovh.essentials.rayReconstruction'), rrDef)
     mountEssSlot(essSlots.fg_backend, isAr ? 'محرك توليد الإطارات' : 'FG Backend', fgBackDef)
 
     if (fgMultDef) {
@@ -779,7 +779,7 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
       const fk = fullKey(fgMultDef.section, fgMultDef.key)
       mountEssSlot(
         essSlots.frame_generation,
-        t('ovh.essentials.frameGeneration'),
+        tText('ovh.essentials.frameGeneration'),
         fgMultDef,
         `<select data-ctl-key="${esc(fk)}" data-ctl-sec="${esc(fgMultDef.section)}" data-ctl-name="${esc(fgMultDef.key)}" data-ctl-kind="enum">${opts}</select>`,
       )
@@ -787,13 +787,13 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
       essSlots.frame_generation.hidden = true
     }
 
-    mountEssSlot(essSlots.window_mode, t('ovh.essentials.windowMode'), winDef)
+    mountEssSlot(essSlots.window_mode, tText('ovh.essentials.windowMode'), winDef)
     if (fpsDef) {
       essSlots.frame_rate.style.gridColumn = 'span 2'
       const fpsChipsHtml = `<div class="vc-row" style="gap:4px;margin-top:4px;flex-wrap:wrap" data-fps-chips="1">${FPS_SNAP_CHOICES.map((c) => `<button type="button" class="gfx-reset-btn" data-fps-chip="${esc(c)}" data-fps-sec="${esc(fpsDef.section)}" data-fps-name="${esc(fpsDef.key)}">${esc(c === 'unlimited' ? (isAr ? 'بلا حد' : 'Unlimited') : c)}</button>`).join('')}</div>`
       mountEssSlot(
         essSlots.frame_rate,
-        t('ovh.essentials.fpsCap'),
+        tText('ovh.essentials.fpsCap'),
         fpsDef,
         renderControlInput(
           fpsDef.section,
@@ -851,7 +851,7 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
     if (locked) {
       const hint = state.lock.reason || (state.lock.pid ? `PID ${state.lock.pid}` : '')
       els.lockBanner.hidden = false
-      els.lockBanner.innerHTML = `${esc(t('ovh.advanced.lockWarning'))}${hint ? ` · ${bdi(hint)}` : ''}`
+      els.lockBanner.innerHTML = `${esc(tText('ovh.advanced.lockWarning'))}${hint ? ` · ${bdi(hint)}` : ''}`
     } else {
       els.lockBanner.hidden = true
       els.lockBanner.textContent = ''
@@ -873,15 +873,15 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
 
   const patchStaticLabels = () => {
     const isAr = getLang() === 'ar'
-    els.pageTitle.textContent = t('ovh.nav.graphics')
+    els.pageTitle.textContent = tText('ovh.nav.graphics')
     els.presetsTitle.textContent = isAr ? 'الإعدادات المسبقة' : 'Presets'
-    els.essentialsTitle.textContent = t('ovh.essentials.title')
+    els.essentialsTitle.textContent = tText('ovh.essentials.title')
     els.advancedSummaryTitle.textContent = isAr ? 'الإعدادات المتقدمة' : 'Advanced Settings'
-    els.searchInput.placeholder = t('ovh.advanced.searchPlaceholder')
+    els.searchInput.placeholder = tText('ovh.advanced.searchPlaceholder')
     els.headerResetBtn.textContent = isAr ? 'إعادة ضبط الإعدادات الموصى بها' : 'Reset to Recommended'
     els.resetPresetBtn.textContent = isAr ? 'إعادة ضبط القسم' : 'Reset Active Preset'
-    els.customBadge.textContent = t('ovh.badges.custom')
-    els.monitorCapPill.innerHTML = `${esc(t('ovh.essentials.resolutionCapped'))}: ${bdi(monitorMaxLabel(hw))}`
+    els.customBadge.textContent = tText('ovh.badges.custom')
+    els.monitorCapPill.innerHTML = `${esc(tText('ovh.essentials.resolutionCapped'))}: ${bdi(monitorMaxLabel(hw))}`
     patchTabs()
   }
 
@@ -920,7 +920,7 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
       if (recEl) {
         const isRec = id === state.recommendedPreset
         recEl.hidden = !isRec
-        if (isRec) recEl.textContent = `★ ${t('ovh.badges.recommended')}`
+        if (isRec) recEl.textContent = `★ ${tText('ovh.badges.recommended')}`
       }
     })
 

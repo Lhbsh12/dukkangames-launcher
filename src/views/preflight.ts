@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { getLang, t } from '../i18n/index'
+import { getLang, tText } from '../i18n/index'
 import type { PreflightCheckItem, PreflightReport } from '../types'
 
 type Tier = 'ok' | 'good' | 'tight' | 'bad'
@@ -115,12 +115,12 @@ export function mountPreflightView(container: HTMLElement, _ctx?: { config?: unk
       <section class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">${esc(t('preflight.title'))}</h2>
-            <p class="card-desc">${esc(t('preflight.subtitle'))}</p>
+            <h2 class="card-title">${esc(tText('preflight.title'))}</h2>
+            <p class="card-desc">${esc(tText('preflight.subtitle'))}</p>
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
             <span class="status-pill ${tierClass}">${esc(tierLabel)}</span>
-            <button type="button" class="btn btn-sm" id="pfRecheck" ${busy ? 'disabled' : ''}>${esc(t('preflight.recheck'))}</button>
+            <button type="button" class="btn btn-sm" id="pfRecheck" ${busy ? 'disabled' : ''}>${esc(tText('preflight.recheck'))}</button>
           </div>
         </div>
 
@@ -142,7 +142,7 @@ export function mountPreflightView(container: HTMLElement, _ctx?: { config?: unk
                   <span class="diag-v"><bdi dir="ltr">${esc(report.filesystem)}</bdi></span>
                 </div>
                 <div class="diag-kv">
-                  <span class="diag-k">${esc(t('preflight.availableSpace', { free: fmtSize(report.availableBytes) }))}</span>
+                  <span class="diag-k">${esc(tText('preflight.availableSpace', { free: fmtSize(report.availableBytes) }))}</span>
                   <span class="diag-v"><bdi dir="ltr">${esc(fmtSize(report.requiredBytes))}</bdi></span>
                 </div>
               </div>

@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { icons } from './controls'
-import { getLang, t } from './i18n/index'
+import { getLang, tText } from './i18n/index'
 import type { Config } from './types'
 import './styles/mods.css'
 
@@ -207,14 +207,14 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
   function healthStatusLabel(status: HealthStatus): string {
     switch (status) {
       case 'ok':
-        return t('mods.healthOk')
+        return tText('mods.healthOk')
       case 'degraded':
-        return t('mods.healthDegraded')
+        return tText('mods.healthDegraded')
       case 'failed':
-        return t('mods.healthFailed')
+        return tText('mods.healthFailed')
       case 'pending':
       default:
-        return t('mods.healthPending')
+        return tText('mods.healthPending')
     }
   }
 
@@ -252,7 +252,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       <div class="mods-health-wrap" data-health-mod="${esc(id)}">
         ${badge}
         <details class="mods-health-details">
-          <summary>${esc(t('mods.healthDetailsToggle'))} (${issues.length})</summary>
+          <summary>${esc(tText('mods.healthDetailsToggle'))} (${issues.length})</summary>
           <ul class="mods-health-issues">${items}</ul>
         </details>
       </div>`
@@ -306,14 +306,14 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const displayName = menu.displayName || menu.id
     const cardLocked = locked || !menu.available
     const lockAttr = cardLocked ? 'disabled' : ''
-    const lockTitle = isBusy() ? ` title="${esc(t('mods.busyLockNote'))}"` : ''
+    const lockTitle = isBusy() ? ` title="${esc(tText('mods.busyLockNote'))}"` : ''
     const pausedByClean = menu.enabled && (allOff || envOff)
     const dotClass = !menu.enabled ? 'hollow' : pausedByClean ? 'warn' : 'ok'
     const hotkeyBadge = menu.hotkey
       ? `<span class="mods-hotkey-badge">${esc(isAr ? 'الاختصار:' : 'Hotkey:')} <bdi dir="ltr">${esc(menu.hotkey)}</bdi></span>`
       : ''
     const oneActiveBadge = menu.conflictGroup
-      ? `<span class="mods-excl-badge${menu.enabled && !pausedByClean ? ' is-active' : ' is-peer'}">${esc(t('mods.oneMenuActiveBadge'))}</span>`
+      ? `<span class="mods-excl-badge${menu.enabled && !pausedByClean ? ' is-active' : ' is-peer'}">${esc(tText('mods.oneMenuActiveBadge'))}</span>`
       : ''
     const arabicBadge = menu.arabicStatus === 'ready'
       ? `<span class="mods-badge-ar">${esc(isAr ? 'عربي' : 'AR Ready')}</span>`
@@ -331,14 +331,14 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
               <h3 class="mods-name" dir="auto">${esc(displayName)}</h3>
             </div>
             <div class="mods-catalog-badges">
-              <span class="mods-local-badge">${esc(t('mods.builtinLocalBadge'))}</span>
+              <span class="mods-local-badge">${esc(tText('mods.builtinLocalBadge'))}</span>
               ${arabicBadge}
               ${oneActiveBadge}
               ${hotkeyBadge}
             </div>
           </div>
           <label class="switch"${lockTitle}>
-            <input type="checkbox" data-builtin-toggle="${safeId}" aria-label="${esc(t('mods.enableAria', { name: displayName }))}" ${menu.enabled ? 'checked' : ''} ${lockAttr}>
+            <input type="checkbox" data-builtin-toggle="${safeId}" aria-label="${esc(tText('mods.enableAria', { name: displayName }))}" ${menu.enabled ? 'checked' : ''} ${lockAttr}>
             <span class="switch-track"></span>
           </label>
         </div>
@@ -375,7 +375,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const off = !!list && (list.allOff || list.envOff)
     const isAr = getLang() === 'ar'
 
-    let summary = modsError ? t('mods.summaryUnavailable') : t('mods.summaryReading')
+    let summary = modsError ? tText('mods.summaryUnavailable') : tText('mods.summaryReading')
     if (list) {
       if (list.envOff || list.allOff) {
         summary = isAr
@@ -386,23 +386,23 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           ? `قائمة واحدة نشطة (${builtinEnabled})`
           : `Menu Active (${builtinEnabled})`
       } else {
-        summary = t('mods.summaryEmpty')
+        summary = tText('mods.summaryEmpty')
       }
     }
 
     const builtinErrorHtml = builtinError
-      ? renderCallout('warn', esc(t('mods.builtinTitle')), esc(builtinError))
+      ? renderCallout('warn', esc(tText('mods.builtinTitle')), esc(builtinError))
       : ''
 
-    const builtinTitle = t('mods.builtinTitle')
-    const builtinSub = t('mods.builtinSub')
+    const builtinTitle = tText('mods.builtinTitle')
+    const builtinSub = tText('mods.builtinSub')
     const noteText = isAr
       ? 'تعمل قائمة واحدة فقط في كل مرة — تفعيل إحداهما يوقف الأخرى تلقائياً. التعريب العربي (كامل أو ترجمة فقط) يبقى منفصلاً في صفحة اللعب والتشغيل السريع ويعمل حتى مع وضع الأداء النظيف.'
       : 'Only one menu runs at a time — turning one on automatically turns the other off. Built-in Arabic (Full or Subtitles) stays separate on Play and Quick Play and keeps working in Clean Performance Mode.'
 
     const builtinCardsHtml = builtinMenus.length > 0
       ? `<div class="mods-builtin-grid">${builtinMenus.map(menu => renderBuiltinCard(menu, locked, !!list?.envOff, !!list?.allOff)).join('')}</div>`
-      : `<section class="mods-list-card" aria-label="${esc(builtinTitle)}"><div class="mods-empty-state">${esc(modsError ?? (list ? t('mods.emptyState') : t('mods.summaryReading')))}</div></section>`
+      : `<section class="mods-list-card" aria-label="${esc(builtinTitle)}"><div class="mods-empty-state">${esc(modsError ?? (list ? tText('mods.emptyState') : tText('mods.summaryReading')))}</div></section>`
 
     const body = `
       <section class="mods-section" aria-label="${esc(builtinTitle)}">
@@ -440,12 +440,12 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
             </label>
             <button type="button" class="btn sm ghost" data-mods-action="all-off" ${allOffBtnDisabled ? 'disabled' : ''}>${esc(isAr ? 'إيقاف الكل' : 'Turn Off All')}</button>
             <button type="button" class="btn sm" data-mods-action="folder" title="${esc(isAr ? 'فتح مجلد المودات' : 'Open mods folder')}" ${list ? '' : 'disabled'}>${icons.folder}<span>${esc(isAr ? 'فتح مجلد المودات' : 'Open Mods Folder')}</span></button>
-            <button type="button" class="btn sm" data-mods-action="refresh" ${isBusy() ? `disabled title="${esc(t('mods.busyLockNote'))}"` : ''}>${icons.refresh}<span>${esc(t('mods.refreshBtn'))}</span></button>
+            <button type="button" class="btn sm" data-mods-action="refresh" ${isBusy() ? `disabled title="${esc(tText('mods.busyLockNote'))}"` : ''}>${icons.refresh}<span>${esc(tText('mods.refreshBtn'))}</span></button>
           </div>
         </section>
-        ${list?.envOff ? renderCallout('warn', esc(t('mods.envOffTitle')), esc(t('mods.envOffBody'))) : ''}
-        ${list && list.allOff && !list.envOff ? renderCallout('info', esc(t('mods.allOffTitle')), esc(t('mods.allOffBody'))) : ''}
-        ${list?.gameFolder ? renderCallout('warn', esc(t('mods.readOnlyTitle')), esc(t('mods.readOnlyBody'))) : ''}
+        ${list?.envOff ? renderCallout('warn', esc(tText('mods.envOffTitle')), esc(tText('mods.envOffBody'))) : ''}
+        ${list && list.allOff && !list.envOff ? renderCallout('info', esc(tText('mods.allOffTitle')), esc(tText('mods.allOffBody'))) : ''}
+        ${list?.gameFolder ? renderCallout('warn', esc(tText('mods.readOnlyTitle')), esc(tText('mods.readOnlyBody'))) : ''}
         ${body}
       </div>`
 
@@ -593,7 +593,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
             m => m.asiName.toLowerCase() === result.conflictSwitched!.toLowerCase(),
           )
           const peerName = peerMenu?.displayName || result.conflictSwitched
-          notify(t('mods.conflictSwitched', { active: activeName, peer: peerName }))
+          notify(tText('mods.conflictSwitched', { active: activeName, peer: peerName }))
         }
         for (const warning of result.warnings) {
           notify(warning, true)
