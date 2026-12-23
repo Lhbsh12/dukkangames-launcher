@@ -157,7 +157,7 @@ export const overhaulEn = {
       prefsVramWarningBody: 'The selected preset expects about <bdi dir="ltr">{presetVram}</bdi>, while your GPU reports <bdi dir="ltr">{gpuVram}</bdi>. You may experience stutter or lower stability.',
       prefsPickRecommended: 'Use Recommended Preset',
       prefsSafeTitle: 'Your Data Is Safe',
-      prefsSavesKept: '<bdi dir="ltr">{count}</bdi> save file(s) backed up and kept intact.',
+      prefsSavesKept: '<bdi dir="ltr">{count}</bdi> save file(s) detected and kept untouched.',
       prefsBindingsKept: 'Your keyboard bindings were preserved.',
       prefsBindingsNone: 'No custom keyboard bindings found yet — defaults will be used.',
       prefsRollbackNotice: 'You can switch back anytime from System & Saves.',

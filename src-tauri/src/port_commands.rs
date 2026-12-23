@@ -420,6 +420,12 @@ pub fn start_process(
             process::Kind::Play => ops_lock::OpKind::Play,
             process::Kind::Shaders | process::Kind::Profile => ops_lock::OpKind::ShaderPrep,
         };
+        if kind == process::Kind::Play {
+            ensure!(
+                !is_legacy_compat_running(&state.legacy_compat_child),
+                "Close Legacy Compatibility v0.8.0 before launching GTA VI."
+            );
+        }
         let op_guard = ops_lock::try_acquire_owned(&state.op_lock, op_kind)
             .map_err(|conflict| anyhow::anyhow!("LAUNCHER_BUSY: {conflict}"))?;
         state.runner.start_guarded(
@@ -1084,6 +1090,20 @@ pub fn legacy_compat_v080_status(state: State<'_, Launcher>) -> rollback::Legacy
     rollback::inspect_legacy_compat_v080(&state.base, &cfg)
 }
 
+fn is_legacy_compat_running(slot: &std::sync::Mutex<Option<std::process::Child>>) -> bool {
+    let mut guard = lock_unpoisoned(slot);
+    match guard.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                *guard = None;
+                false
+            }
+        },
+        None => false,
+    }
+}
+
 #[tauri::command]
 pub async fn download_legacy_compat_v080(
     app: AppHandle,
@@ -1095,6 +1115,10 @@ pub async fn download_legacy_compat_v080(
             ensure!(
                 !state.runner.busy(),
                 "Close GTA VI before downloading Legacy Compatibility v0.8.0."
+            );
+            ensure!(
+                !is_legacy_compat_running(&state.legacy_compat_child),
+                "Close Legacy Compatibility v0.8.0 before reinstalling or updating it."
             );
             let _op_guard = state
                 .op_lock
@@ -1130,6 +1154,22 @@ pub fn launch_legacy_compat_v080(state: State<'_, Launcher>) -> Reply<bool> {
             !state.runner.busy(),
             "Close GTA VI before launching Legacy Compatibility v0.8.0."
         );
+        let _op_guard = state
+            .op_lock
+            .try_acquire(ops_lock::OpKind::Play)
+            .map_err(|c| {
+                anyhow::anyhow!(
+                    "Cannot launch Legacy Compatibility v0.8.0 while {} is active",
+                    c.blocked_by.label()
+                )
+            })?;
+        let mut child_slot = lock_unpoisoned(&state.legacy_compat_child);
+        if let Some(child) = child_slot.as_mut() {
+            match child.try_wait() {
+                Ok(None) => anyhow::bail!("Legacy Compatibility v0.8.0 is already running."),
+                Ok(Some(_)) | Err(_) => *child_slot = None,
+            }
+        }
         let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
         let status = rollback::inspect_legacy_compat_v080(&state.base, &cfg);
         ensure!(
@@ -1157,7 +1197,8 @@ pub fn launch_legacy_compat_v080(state: State<'_, Launcher>) -> Reply<bool> {
             "Legacy Compatibility v0.8.0 executable is missing: {}",
             exe_path.display()
         );
-        rollback::spawn_previous_port_clean(&exe_path, &install_dir)?;
+        let child = rollback::spawn_previous_port_clean_handle(&exe_path, &install_dir)?;
+        *child_slot = Some(child);
         Ok(true)
     })())
 }
@@ -1854,6 +1895,7 @@ pub fn complete_onboarding(
         }
 
         config.onboarding_completed = true;
+        config.prefs_wizard_version = config::CURRENT_PREFS_WIZARD_VERSION;
         config.save(&state.base)?;
 
         let mut shortcuts = Vec::new();

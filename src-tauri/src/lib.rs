@@ -55,6 +55,7 @@ pub struct Launcher {
     pub operations: Arc<Mutex<()>>,
     pub settings_io: Arc<Mutex<()>>,
     pub op_lock: Arc<ops_lock::OpLock>,
+    pub legacy_compat_child: Arc<Mutex<Option<std::process::Child>>>,
     pub cancel_flag: Arc<AtomicBool>,
     pub client: Client,
 }
@@ -76,6 +77,7 @@ impl Launcher {
             operations: Arc::new(Mutex::new(())),
             settings_io: Arc::new(Mutex::new(())),
             op_lock: Arc::new(ops_lock::OpLock::new()),
+            legacy_compat_child: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             client,
         }

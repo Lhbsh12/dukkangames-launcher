@@ -635,8 +635,12 @@ where
     })
 }
 
-/// Spawns the previous `DukkanGamesPort.exe` cleanly without inheriting any `LARP_*` env vars.
-pub fn spawn_previous_port_clean(port_exe: &Path, port_dir: &Path) -> Result<()> {
+/// Spawns the previous `DukkanGamesPort.exe` cleanly without inheriting any
+/// `LARP_*`, `VISE_*`, or `MIMALLOC_*` env vars, returning the child handle.
+pub fn spawn_previous_port_clean_handle(
+    port_exe: &Path,
+    port_dir: &Path,
+) -> Result<std::process::Child> {
     let mut cmd = std::process::Command::new(port_exe);
     cmd.current_dir(port_dir);
     for (key, _) in std::env::vars_os() {
@@ -649,7 +653,12 @@ pub fn spawn_previous_port_clean(port_exe: &Path, port_dir: &Path) -> Result<()>
         }
     }
     cmd.spawn()
-        .with_context(|| format!("Launching {}", port_exe.display()))?;
+        .with_context(|| format!("Launching {}", port_exe.display()))
+}
+
+/// Spawns the previous `DukkanGamesPort.exe` cleanly without inheriting any `LARP_*` env vars.
+pub fn spawn_previous_port_clean(port_exe: &Path, port_dir: &Path) -> Result<()> {
+    let _child = spawn_previous_port_clean_handle(port_exe, port_dir)?;
     Ok(())
 }
 

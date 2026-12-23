@@ -599,6 +599,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
                 larpExe: res?.larpExe || ctx.config.paths.larpExe,
               },
               onboardingCompleted: true,
+              prefsWizardVersion: 1,
               hardwareTier: shouldApplyOptimize ? selectedTier : ctx.config.hardwareTier,
               autoTuneMode: (shouldApplyOptimize ? selectedTier : ctx.config.autoTuneMode) as typeof ctx.config.autoTuneMode,
             }

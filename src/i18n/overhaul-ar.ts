@@ -157,7 +157,7 @@ export const overhaulAr = {
       prefsVramWarningBody: 'يتطلب الإعداد المختار حوالي <bdi dir="ltr">{presetVram}</bdi> بينما تبلغ ذاكرة بطاقتك <bdi dir="ltr">{gpuVram}</bdi>. قد تلاحظ تقطيعاً أو انخفاضاً في الثبات.',
       prefsPickRecommended: 'استخدام الإعداد الموصى به',
       prefsSafeTitle: 'بياناتك في أمان',
-      prefsSavesKept: 'تم حفظ <bdi dir="ltr">{count}</bdi> من ملفات التقدم ونسخها احتياطياً بأمان.',
+      prefsSavesKept: 'تم اكتشاف <bdi dir="ltr">{count}</bdi> من ملفات التقدم والحفاظ عليها دون تعديل.',
       prefsBindingsKept: 'تم الحفاظ على تخصيصات لوحة المفاتيح الخاصة بك.',
       prefsBindingsNone: 'لم يتم العثور على تخصيصات لوحة مفاتيح مسبقة — سيتم استخدام الإعدادات الافتراضية.',
       prefsRollbackNotice: 'يمكنك الرجوع للإصدار السابق في أي وقت من تبويب النظام والحفظ.',

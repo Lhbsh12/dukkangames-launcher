@@ -1072,6 +1072,7 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
     })
 
     container.querySelector('#sysCompatDownloadBtn')?.addEventListener('click', async () => {
+      if (compatBusy || disposed) return
       compatBusy = true
       compatDrawerOpen = true
       compatProgress = null
@@ -1114,6 +1115,7 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
     })
 
     container.querySelector('#sysCompatLaunchBtn')?.addEventListener('click', async () => {
+      if (compatBusy || disposed) return
       compatBusy = true
       compatError = null
       compatNotice = null

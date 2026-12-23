@@ -61,7 +61,7 @@ const ULTRA_LOW_6GB_QUALITY_BOOL_KEYS: &[(&str, &str, bool)] = &[
     ("graphics", "tree_tessellation", false),
     ("graphics", "rt_gi_ultra", false),
 ];
-const ULTRA_LOW_6GB_STREAM_BUDGET: i64 = 2304;
+const ULTRA_LOW_6GB_STREAM_BUDGET: i64 = 2880;
 const ULTRA_LOW_6GB_VIEW_DISTANCE: f64 = 0.75;
 const ULTRA_LOW_6GB_RAW_STR_KEYS: &[(&str, &str)] = &[
     ("bvh_quality", "low"),
@@ -586,7 +586,7 @@ fn matches_ultra_low_6gb(doc: &LmbDoc, hw: &Hardware) -> bool {
             return Some(fg_backend);
         }
         if section == "graphics" && key == "stream_budget" {
-            return Some("2304");
+            return Some("2880");
         }
         if section == "graphics" && key == "view_distance" {
             return Some("0.75");
@@ -1622,7 +1622,7 @@ mod tests {
             doc.get("graphics", "stream_budget")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("2304")
+            Some("2880")
         );
         assert_eq!(
             doc.get("graphics", "dlss_preset")
