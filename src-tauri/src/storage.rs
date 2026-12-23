@@ -249,13 +249,23 @@ pub fn scan_reclaimable_storage(
 
     if !download_active {
         let now = SystemTime::now();
-        for (dl_dir, id_prefix) in [
+        let mut dl_dirs = vec![
             (install_dir.join("mods").join(".downloads"), "stale-dl:"),
             (
                 install_dir.join("mods-vault").join(".downloads"),
                 "stale-dl:mods-vault/",
             ),
-        ] {
+        ];
+        if let Some(engine_root) = active_cache_dir.and_then(Path::parent)
+            && !engine_root.as_os_str().is_empty()
+            && crate::config::norm_path_key(engine_root) != crate::config::norm_path_key(install_dir)
+        {
+            dl_dirs.push((
+                engine_root.join("mods-vault").join(".downloads"),
+                "stale-dl:engine-mods-vault/",
+            ));
+        }
+        for (dl_dir, id_prefix) in dl_dirs {
             if !dl_dir.is_dir() || has_reparse_component(&dl_dir) {
                 continue;
             }
@@ -641,5 +651,38 @@ mod tests {
         let scan = scan_reclaimable_storage(dir.path(), false, false, None, None);
         assert!(scan.total_reclaimable_bytes >= SHOW_BANNER_THRESHOLD_BYTES);
         assert!(scan.show_banner);
+    }
+
+    #[test]
+    fn sibling_engine_active_cache_is_protected_and_engine_stale_downloads_are_detected() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("appdata-port");
+        let engine = root.path().join("GTA 6").join("DukkanGames Engine");
+        let active_cache = engine.join("cache-v08");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(active_cache.join("shaders")).unwrap();
+        fs::write(active_cache.join("shaders/shaders.data"), vec![0u8; 64]).unwrap();
+        fs::write(active_cache.join("shaders/shaders.index"), vec![0u8; 64]).unwrap();
+        write_valid_v08_receipt(&base);
+
+        // Superseded cache-v06 in base should be eligible while active sibling cache-v08 stays untouched.
+        fs::create_dir_all(base.join("cache-v06")).unwrap();
+        fs::write(base.join("cache-v06/old.bin"), vec![0u8; 2048]).unwrap();
+
+        // Recent download in sibling engine mods-vault/.downloads is ignored (not stale),
+        // while verifying active_cache itself is never listed.
+        let dl_dir = engine.join("mods-vault").join(".downloads");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::write(dl_dir.join("fresh.part"), b"active").unwrap();
+
+        let scan = scan_reclaimable_storage(&base, false, false, Some(&active_cache), None);
+        assert!(scan.items.iter().any(|i| i.id == "cache:cache-v06"));
+        assert!(scan.items.iter().all(|i| !i.path.contains("cache-v08")));
+        assert!(scan.items.iter().all(|i| !i.path.contains("fresh.part")));
+
+        let cleaned = clean_reclaimable_storage(&base, false, false, false, None, Some(&active_cache), None);
+        assert!(cleaned.errors.is_empty());
+        assert!(!base.join("cache-v06").exists());
+        assert!(active_cache.join("shaders/shaders.data").is_file());
     }
 }

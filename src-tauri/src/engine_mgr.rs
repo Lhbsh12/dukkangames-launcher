@@ -19,11 +19,11 @@ pub const ENGINE_META_FILE: &str = "engine-meta.json";
 pub const ENGINE_LATEST_URL: &str = "https://cdn.dukkangames.com/engine/latest.json";
 pub const ENGINE_LATEST_SIG_URL: &str = "https://cdn.dukkangames.com/engine/latest.json.sig";
 pub const ENGINE_FALLBACK_REPO: &str = "Lhbsh12/dukkangames-launcher";
-pub const ENGINE_FALLBACK_TAG: &str = "engine-v1.0.1";
+pub const ENGINE_FALLBACK_TAG: &str = "engine-v1.0.2";
 pub const ENGINE_FALLBACK_LATEST_URL: &str =
-    "https://github.com/Lhbsh12/dukkangames-launcher/releases/download/engine-v1.0.1/latest.json";
+    "https://github.com/Lhbsh12/dukkangames-launcher/releases/download/engine-v1.0.2/latest.json";
 pub const ENGINE_FALLBACK_SIG_URL: &str =
-    "https://github.com/Lhbsh12/dukkangames-launcher/releases/download/engine-v1.0.1/latest.json.sig";
+    "https://github.com/Lhbsh12/dukkangames-launcher/releases/download/engine-v1.0.2/latest.json.sig";
 
 /// Hex-encoded Ed25519 public key matching `crate::updater::UPDATE_PUBLIC_KEY`.
 pub const ENGINE_UPDATE_PUBLIC_KEY_HEX: &str =
@@ -75,7 +75,7 @@ pub fn parse_engine_meta(raw: &str) -> Result<EngineMeta> {
 }
 
 /// Returns the primary CDN URLs followed by the GitHub fallback URLs on
-/// `Lhbsh12/dukkangames-launcher` tag `engine-v1.0.1`.
+/// `Lhbsh12/dukkangames-launcher` tag `engine-v1.0.2`.
 pub fn engine_fallback_urls() -> Vec<(&'static str, &'static str)> {
     vec![
         (ENGINE_LATEST_URL, ENGINE_LATEST_SIG_URL),
@@ -154,7 +154,7 @@ fn verify_manifest_signature_with_key(
 }
 
 /// Fetches and verifies `latest.json` + `latest.json.sig` from the CDN, falling back to
-/// `Lhbsh12/dukkangames-launcher` tag `engine-v1.0.1`.
+/// `Lhbsh12/dukkangames-launcher` tag `engine-v1.0.2`.
 pub fn fetch_verified_engine_meta(client: &Client) -> Result<EngineMeta> {
     let mut last_err = None;
     for (manifest_url, sig_url) in engine_fallback_urls() {
@@ -624,10 +624,10 @@ mod tests {
         assert_eq!(urls[0].0, "https://cdn.dukkangames.com/engine/latest.json");
         assert_eq!(urls[0].1, "https://cdn.dukkangames.com/engine/latest.json.sig");
         assert!(urls[1].0.contains("Lhbsh12/dukkangames-launcher"));
-        assert!(urls[1].0.contains("engine-v1.0.1"));
+        assert!(urls[1].0.contains("engine-v1.0.2"));
         assert!(!urls[1].0.contains("dukkangames-port"));
         assert!(urls[1].1.contains("Lhbsh12/dukkangames-launcher"));
-        assert!(urls[1].1.contains("engine-v1.0.1"));
+        assert!(urls[1].1.contains("engine-v1.0.2"));
     }
 
     #[test]

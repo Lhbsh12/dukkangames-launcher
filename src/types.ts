@@ -186,17 +186,6 @@ export interface ProfileApplyResult {
   warnings: string[]
 }
 
-export interface ChannelReleaseInfo {
-  channel: 'stable' | 'experimental' | string
-  currentVersion: string
-  targetTag: string
-  targetVersion: string
-  available: boolean
-  requiresShaderPrep: boolean
-  summary: string
-  publishedAt?: string | null
-}
-
 export interface HardwareProfile {
   tier: GpuTier
   cpuTier: CpuTier
@@ -298,13 +287,37 @@ export interface UpdateProgress {
   total: number | null
 }
 
-export interface ClassicRollbackStatus {
+export interface PreviousPortRollbackStatus {
   available: boolean
-  classicVersion: string
-  classicTag: string
-  confirmedUpgrade: boolean
-  hasClassicCache: boolean
-  capturedAtUnix: number | null
+  portDir: string | null
+  portExe: string | null
+  sourceVersion: string | null
+  hasPreV3Backup: boolean
+  hasClassicBackup: boolean
+  hasLegacyCache: boolean
+  legacyCacheName: string | null
+  enginePresent: boolean
+  engineIntact: boolean
+  activeDataDir: string
+  reason: string | null
+  reasonCode?: 'not_found' | 'engine_missing' | 'engine_v3_mixed' | string | null
+}
+
+export interface RollbackOptions {
+  restoreShortcuts: boolean
+  launchNow: boolean
+}
+
+export interface RollbackResult {
+  ok: boolean
+  portDir: string
+  portExe: string
+  sourceVersion: string | null
+  savesBackupZip: string | null
+  restoredFiles: string[]
+  shortcutsRestored: string[]
+  launched: boolean
+  warnings: string[]
 }
 
 export type GpuArch = 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
@@ -704,7 +717,9 @@ export interface ManifestPreview {
 export interface EngineEnsureResult {
   ready: boolean
   exePath: string | null
+  cacheDir?: string | null
   source: string | null
+  version?: string | null
 }
 
 export interface ProcessStateDto {

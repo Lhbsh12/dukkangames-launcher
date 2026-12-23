@@ -36,15 +36,49 @@ static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 const SAVE_RENAME_ATTEMPTS: usize = 5;
 const LEGACY_TITLE_ID: &str = "7952987A";
 const ULTRA_LOW_6GB_ID: &str = "ultra_low_6gb";
-const ULTRA_LOW_6GB_KEYS: &[(&str, &str, &str)] = &[
-    ("meta", "profile", "custom"),
+const ULTRA_LOW_6GB_QUALITY_STR_KEYS: &[(&str, &str, &str)] = &[
     ("meta", "console", "series-s"),
     ("graphics", "upscaler_mode", "perf"),
+    ("graphics", "dlss_preset", "k"),
+    ("graphics", "fg_multiplier", "2x"),
     ("graphics", "texture_detail", "2 levels down"),
-    ("graphics", "view_distance", "0.75"),
+    ("graphics", "vram_limit", "90"),
     ("graphics", "low_memory", "on"),
-    ("graphics", "vram_limit", "80"),
-    ("raw_block", "small_cull_threshold", "2"),
+    ("graphics", "lod_scale", "0.5"),
+    ("graphics", "directional_shadow_quality", "low"),
+    ("graphics", "local_shadow_quality", "low"),
+    ("graphics", "soft_shadows", "low"),
+    ("graphics", "volumetrics_quality", "low"),
+    ("graphics", "reflection_quality", "low"),
+    ("graphics", "water_quality", "low"),
+    ("graphics", "rt_ultra", "off"),
+];
+const ULTRA_LOW_6GB_QUALITY_BOOL_KEYS: &[(&str, &str, bool)] = &[
+    ("graphics", "aniso_16", false),
+    ("graphics", "hair_tile_shadows", false),
+    ("graphics", "tree_tessellation", false),
+    ("graphics", "rt_gi_ultra", false),
+];
+const ULTRA_LOW_6GB_STREAM_BUDGET: i64 = 2304;
+const ULTRA_LOW_6GB_VIEW_DISTANCE: f64 = 0.75;
+const ULTRA_LOW_6GB_RAW_STR_KEYS: &[(&str, &str)] = &[
+    ("bvh_quality", "low"),
+    ("small_cull_threshold", "4"),
+    ("grass_lod", "0.5"),
+    ("vehicle_hd_count", "1"),
+    ("decoration_resolution_shift", "2"),
+    ("max_tex_upgrades_per_frame", "2"),
+    ("hair_gpu_memory_budget", "low"),
+    ("volumetrics_lighting_quality", "low"),
+    ("volumetrics_raymarch_quality", "low"),
+    ("rt_directional_shadows", "low"),
+];
+const ULTRA_LOW_6GB_RAW_BOOL_KEYS: &[(&str, bool)] = &[
+    ("async_compute_enabled", false),
+    ("volumetrics_raymarch_resolution_unclamped", false),
+    ("rt_lod_light_shadows", false),
+    ("rt_dynamic_shadows", false),
+    ("water_reflection_ssr", false),
 ];
 const LOW_RAM_LIMIT_MIB: u64 = 16_384;
 
@@ -352,6 +386,37 @@ pub fn total_ram_mib() -> u64 {
     0
 }
 
+fn default_upscaler_for_hw(hw: &Hardware) -> &'static str {
+    let arch_lower = hw.arch.to_ascii_lowercase();
+    let gpu_lower = hw.gpu.as_deref().unwrap_or("").to_ascii_lowercase();
+    if hw.vendor_id == Some(0x10de)
+        || matches!(
+            arch_lower.as_str(),
+            "turing" | "ampere" | "ada" | "blackwell"
+        )
+        || gpu_lower.contains("nvidia")
+        || gpu_lower.contains("geforce")
+        || gpu_lower.contains("rtx")
+        || gpu_lower.contains("gtx")
+    {
+        "dlss"
+    } else if hw.vendor_id == Some(0x8086)
+        || arch_lower == "arc"
+        || gpu_lower.contains("intel")
+        || gpu_lower.contains("arc")
+    {
+        "xess"
+    } else if hw.vendor_id == Some(0x1002)
+        || matches!(arch_lower.as_str(), "rdna2" | "rdna3" | "rdna4")
+        || gpu_lower.contains("radeon")
+        || gpu_lower.contains("amd")
+    {
+        "fsr"
+    } else {
+        "dlss"
+    }
+}
+
 fn default_fg_backend_for_hw(hw: &Hardware) -> &'static str {
     let arch_lower = hw.arch.to_ascii_lowercase();
     match arch_lower.as_str() {
@@ -461,16 +526,21 @@ fn scalar_matches_def(kind: Kind, actual: &str, expected: &str, default_val: &st
 }
 
 fn matches_ultra_low_6gb(doc: &LmbDoc, hw: &Hardware) -> bool {
-    let expected_raw: Vec<(&str, &str)> = ULTRA_LOW_6GB_KEYS
-        .iter()
-        .filter(|(s, _, _)| *s == "raw_block")
-        .map(|(_, k, v)| (*k, *v))
-        .collect();
+    let expected_raw_count =
+        ULTRA_LOW_6GB_RAW_STR_KEYS.len() + ULTRA_LOW_6GB_RAW_BOOL_KEYS.len();
     let actual_raw: Vec<(&str, &LmbValue)> = doc.section("raw_block").collect();
-    if actual_raw.len() != expected_raw.len() {
+    if actual_raw.len() != expected_raw_count {
         return false;
     }
-    for (key, expected) in &expected_raw {
+    for (key, expected) in ULTRA_LOW_6GB_RAW_BOOL_KEYS {
+        let Some(actual) = doc.get("raw_block", key).and_then(LmbValue::scalar_text) else {
+            return false;
+        };
+        if parse_tolerant_bool(&actual) != Some(*expected) {
+            return false;
+        }
+    }
+    for (key, expected) in ULTRA_LOW_6GB_RAW_STR_KEYS {
         let Some(actual) = doc.get("raw_block", key).and_then(LmbValue::scalar_text) else {
             return false;
         };
@@ -489,18 +559,31 @@ fn matches_ultra_low_6gb(doc: &LmbDoc, hw: &Hardware) -> bool {
             return false;
         }
     }
+    let upscaler = default_upscaler_for_hw(hw);
     let fg_backend = default_fg_backend_for_hw(hw);
     let expected_override = |section: &str, key: &str| -> Option<&'static str> {
+        if section == "graphics" && key == "upscaler" {
+            return Some(upscaler);
+        }
         if section == "graphics" && key == "fg_backend" {
             return Some(fg_backend);
         }
-        if section == "graphics" && key == "fg_multiplier" {
-            return Some("2x");
+        if section == "graphics" && key == "stream_budget" {
+            return Some("2304");
         }
-        ULTRA_LOW_6GB_KEYS
+        if section == "graphics" && key == "view_distance" {
+            return Some("0.75");
+        }
+        if let Some((_, _, v)) = ULTRA_LOW_6GB_QUALITY_STR_KEYS
             .iter()
             .find(|(s, k, _)| *s == section && *k == key)
-            .map(|(_, _, v)| *v)
+        {
+            return Some(*v);
+        }
+        ULTRA_LOW_6GB_QUALITY_BOOL_KEYS
+            .iter()
+            .find(|(s, k, _)| *s == section && *k == key)
+            .map(|(_, _, v)| if *v { "true" } else { "false" })
     };
     REGISTRY
         .iter()
@@ -615,11 +698,48 @@ fn apply_preset_to_doc_for_ram(
             doc.remove("raw_block", &key);
         }
         doc.remove_empty_section("raw_block");
-        for (section, key, value) in ULTRA_LOW_6GB_KEYS {
+        for (section, key, value) in ULTRA_LOW_6GB_QUALITY_STR_KEYS {
             doc.set(section, key, *value);
         }
+        for (section, key, value) in ULTRA_LOW_6GB_QUALITY_BOOL_KEYS {
+            doc.set(section, key, LmbValue::Bool(*value));
+        }
+        doc.set(
+            "graphics",
+            "stream_budget",
+            LmbValue::Int(ULTRA_LOW_6GB_STREAM_BUDGET),
+        );
+        doc.set(
+            "graphics",
+            "view_distance",
+            LmbValue::Float(ULTRA_LOW_6GB_VIEW_DISTANCE),
+        );
+        doc.set("graphics", "upscaler", default_upscaler_for_hw(hw));
         doc.set("graphics", "fg_backend", default_fg_backend_for_hw(hw));
-        doc.set("graphics", "fg_multiplier", "2x");
+        for (key, value) in ULTRA_LOW_6GB_RAW_STR_KEYS {
+            doc.set("raw_block", key, *value);
+        }
+        for (key, value) in ULTRA_LOW_6GB_RAW_BOOL_KEYS {
+            doc.set("raw_block", key, LmbValue::Bool(*value));
+        }
+
+        // Stamped UserPersonal / non-Quality defaults for 6 GB preset (editable without losing badge).
+        doc.set("meta", "profile", "custom");
+        let target_fps = if hw.logical_cores >= 8 { 40 } else { 30 };
+        doc.set("display", "frame_rate", LmbValue::Int(target_fps));
+        doc.set("graphics", "motion_blur", LmbValue::Bool(false));
+        doc.set("graphics", "depth_of_field", LmbValue::Bool(false));
+        doc.set("graphics", "vignette", LmbValue::Bool(false));
+        doc.set("graphics", "aim_vignette", LmbValue::Bool(false));
+        if doc.get("ui", "perf_overlay").is_none() {
+            doc.set("ui", "perf_overlay", "mini");
+        }
+        if doc.get("ui", "boot_hint").is_none() {
+            doc.set("ui", "boot_hint", LmbValue::Bool(true));
+        }
+        if doc.get("ui", "pad_chord").is_none() {
+            doc.set("ui", "pad_chord", LmbValue::Bool(true));
+        }
     } else {
         let preset = find_builtin_preset(preset_id)
             .ok_or_else(|| anyhow!("unknown preset '{preset_id}'"))?;
@@ -1469,7 +1589,110 @@ mod tests {
             doc.get("graphics", "vram_limit")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("80")
+            Some("90")
+        );
+        assert_eq!(
+            doc.get("graphics", "stream_budget")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("2304")
+        );
+        assert_eq!(
+            doc.get("graphics", "dlss_preset")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("k")
+        );
+        assert_eq!(
+            doc.get("graphics", "upscaler")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("dlss")
+        );
+        assert_eq!(
+            doc.get("graphics", "lod_scale")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("0.5")
+        );
+        assert_eq!(
+            doc.get("graphics", "aniso_16").and_then(LmbValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc.get("graphics", "hair_tile_shadows")
+                .and_then(LmbValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc.get("graphics", "tree_tessellation")
+                .and_then(LmbValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc.get("display", "frame_rate")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("40")
+        );
+        assert_eq!(
+            doc.get("graphics", "motion_blur").and_then(LmbValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc.get("graphics", "depth_of_field")
+                .and_then(LmbValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc.get("graphics", "vignette").and_then(LmbValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc.get("graphics", "aim_vignette").and_then(LmbValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc.get("ui", "perf_overlay")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("mini")
+        );
+        assert_eq!(
+            doc.get("ui", "boot_hint").and_then(LmbValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            doc.get("ui", "pad_chord").and_then(LmbValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            doc.get("raw_block", "async_compute_enabled")
+                .and_then(LmbValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            doc.get("raw_block", "bvh_quality")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            doc.get("raw_block", "grass_lod")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("0.5")
+        );
+        assert_eq!(
+            doc.get("raw_block", "vehicle_hd_count")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            doc.get("raw_block", "water_reflection_ssr")
+                .and_then(LmbValue::as_bool),
+            Some(false)
         );
         assert_eq!(
             doc.get("graphics", "fg_multiplier")
@@ -1487,6 +1710,15 @@ mod tests {
             detect_active_preset_with_overlay(&doc, &hw_6gb),
             ULTRA_LOW_6GB_ID
         );
+        // Editing UserPersonal keys preserves ultra_low_6gb badge
+        let mut user_edited = doc.clone();
+        user_edited.set("display", "frame_rate", LmbValue::Int(60));
+        user_edited.set("graphics", "motion_blur", LmbValue::Bool(true));
+        assert_eq!(
+            detect_active_preset_with_overlay(&user_edited, &hw_6gb),
+            ULTRA_LOW_6GB_ID
+        );
+
         let mut fg_off = doc.clone();
         fg_off.set("graphics", "fg_multiplier", "off");
         assert_eq!(detect_active_preset_with_overlay(&fg_off, &hw_6gb), "custom");
@@ -1512,7 +1744,7 @@ mod tests {
                 .get("raw_block", "small_cull_threshold")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("2")
+            Some("4")
         );
         assert_eq!(
             ada_doc
@@ -1536,9 +1768,16 @@ mod tests {
         };
         let amd_state = apply_preset(dir.path(), ULTRA_LOW_6GB_ID, &amd_hw, false).unwrap();
         assert_eq!(amd_state.active_preset, ULTRA_LOW_6GB_ID);
+        let amd_doc = load_doc(dir.path()).unwrap();
         assert_eq!(
-            load_doc(dir.path())
-                .unwrap()
+            amd_doc
+                .get("graphics", "upscaler")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("fsr")
+        );
+        assert_eq!(
+            amd_doc
                 .get("graphics", "fg_backend")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
@@ -1551,8 +1790,8 @@ mod tests {
             vram_bytes: Some(6 * 1024 * 1024 * 1024),
             vram_budget_bytes: None,
             vram_current_usage_bytes: None,
-            logical_cores: 12,
-            cpu: Some("Intel Core i5-12400F".into()),
+            logical_cores: 6,
+            cpu: Some("Intel Core i5-10400F".into()),
             os: "Windows 11".into(),
             driver: None,
             monitor_max_width: Some(1920),
@@ -1560,17 +1799,36 @@ mod tests {
         };
         let intel_state = apply_preset(dir.path(), ULTRA_LOW_6GB_ID, &intel_hw, false).unwrap();
         assert_eq!(intel_state.active_preset, ULTRA_LOW_6GB_ID);
+        let intel_doc = load_doc(dir.path()).unwrap();
         assert_eq!(
-            load_doc(dir.path())
-                .unwrap()
+            intel_doc
+                .get("graphics", "upscaler")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("xess")
+        );
+        assert_eq!(
+            intel_doc
                 .get("graphics", "fg_backend")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
             Some("xess")
         );
+        assert_eq!(
+            intel_doc
+                .get("display", "frame_rate")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("30")
+        );
         let mut ada_3x = ada_doc.clone();
         ada_3x.set("graphics", "fg_multiplier", "3x");
         assert_eq!(detect_active_preset_with_overlay(&ada_3x, &ada_hw), "custom");
+
+        // Verify TOML migration leaves ultra_low_6gb clean with zero unmapped/retired keys
+        let report = migrate_in_place(&mut ada_doc.clone());
+        assert!(report.unmapped_keys.is_empty(), "{report:?}");
+        assert!(report.removed_retired.is_empty(), "{report:?}");
     }
 
     #[test]
@@ -1757,6 +2015,97 @@ mod tests {
             assert_eq!(
                 doc.get("ui", "shader_toast").and_then(LmbValue::scalar_text).as_deref(),
                 Some("false")
+            );
+        }
+    }
+
+    #[test]
+    fn ultra_low_6gb_fg_multiplier_changes_never_flip_to_unrelated_preset() {
+        // RTX 20/30 6 GB defaults to XeSS FG 2x and toggling Off / 2x never flips to another preset.
+        let dir30 = tempdir().unwrap();
+        let hw30 = sample_hw(
+            "NVIDIA GeForce RTX 3060 Laptop GPU",
+            "ampere",
+            6,
+            "Intel Core i5-12500H",
+            16,
+        );
+        let s0 = apply_preset(dir30.path(), ULTRA_LOW_6GB_ID, &hw30, false).unwrap();
+        assert_eq!(s0.active_preset, ULTRA_LOW_6GB_ID);
+        assert_eq!(
+            s0.values.get("graphics.fg_backend").map(String::as_str),
+            Some("xess")
+        );
+        assert_eq!(
+            s0.values.get("graphics.fg_multiplier").map(String::as_str),
+            Some("2x")
+        );
+
+        let s_off = set_values(
+            dir30.path(),
+            &[LmbValuePatch {
+                section: "graphics".into(),
+                key: "fg_multiplier".into(),
+                value: Some("off".into()),
+            }],
+            &hw30,
+            false,
+        )
+        .unwrap();
+        assert!(
+            s_off.active_preset == ULTRA_LOW_6GB_ID || s_off.active_preset == "custom",
+            "expected ultra_low_6gb or custom, got {}",
+            s_off.active_preset
+        );
+
+        let s_back = set_values(
+            dir30.path(),
+            &[LmbValuePatch {
+                section: "graphics".into(),
+                key: "fg_multiplier".into(),
+                value: Some("2x".into()),
+            }],
+            &hw30,
+            false,
+        )
+        .unwrap();
+        assert_eq!(s_back.active_preset, ULTRA_LOW_6GB_ID);
+
+        // RTX 40/50 6 GB defaults to hardware FG 2x and supports Off / 2x / 3x / 4x cleanly.
+        let dir40 = tempdir().unwrap();
+        let hw40 = sample_hw(
+            "NVIDIA GeForce RTX 4050 Laptop GPU",
+            "ada",
+            6,
+            "Intel Core i7-13700H",
+            16,
+        );
+        let a0 = apply_preset(dir40.path(), ULTRA_LOW_6GB_ID, &hw40, false).unwrap();
+        assert_eq!(a0.active_preset, ULTRA_LOW_6GB_ID);
+        assert_eq!(
+            a0.values.get("graphics.fg_multiplier").map(String::as_str),
+            Some("2x")
+        );
+        for mult in ["off", "2x", "3x", "4x"] {
+            let st = set_values(
+                dir40.path(),
+                &[LmbValuePatch {
+                    section: "graphics".into(),
+                    key: "fg_multiplier".into(),
+                    value: Some(mult.into()),
+                }],
+                &hw40,
+                false,
+            )
+            .unwrap();
+            assert!(
+                st.active_preset == ULTRA_LOW_6GB_ID || st.active_preset == "custom",
+                "RTX 40/50 fg_multiplier={mult} unexpectedly flipped preset to {}",
+                st.active_preset
+            );
+            assert_eq!(
+                st.values.get("graphics.fg_multiplier").map(String::as_str),
+                Some(mult)
             );
         }
     }

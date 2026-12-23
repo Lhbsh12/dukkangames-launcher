@@ -67,7 +67,7 @@ export interface ConfigFit {
 function effectiveFrameGenerator(autoTuneMode: string | undefined, launch: LaunchOptions, values: Values): string {
   const rawLaunch = (launch.frameGenerator ?? '').trim()
   const launchFg = !rawLaunch || rawLaunch === 'auto' || rawLaunch === 'default' ? undefined : rawLaunch
-  const rawSaved = (values.frame_generator ?? '').trim()
+  const rawSaved = (values.frame_generator ?? values.fg_backend ?? '').trim()
   const savedFg = !rawSaved || rawSaved === 'default' ? undefined : rawSaved
   const chosen = autoTuneMode === 'profile' ? (launchFg ?? savedFg) : (savedFg ?? launchFg)
   return chosen ?? 'default'
@@ -107,28 +107,29 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
         ? 'quality'
         : mode
   const frameGenerator = effectiveFrameGenerator(autoTuneMode, launch, values)
+  const fgMult = values.frame_generation ?? values.fg_multiplier ?? 'off'
   const fg =
     frameGenerator === 'xess'
-      ? values.frame_generation === '2x'
+      ? fgMult === '2x'
         ? fgXess2x
-        : values.frame_generation === '3x'
+        : fgMult === '3x'
           ? fgXess3x
-          : values.frame_generation === '4x'
+          : fgMult === '4x'
             ? fgXess4x
-            : values.frame_generation === '5x'
+            : fgMult === '5x'
               ? fgXess5x
-              : values.frame_generation === '6x'
+              : fgMult === '6x'
                 ? fgXess6x
                 : 0
-      : values.frame_generation === '2x'
+      : fgMult === '2x'
         ? fgDlss2x
-        : values.frame_generation === '3x'
+        : fgMult === '3x'
           ? fgDlss3x
-          : values.frame_generation === '4x'
+          : fgMult === '4x'
             ? fgDlss4x
-            : values.frame_generation === '5x'
+            : fgMult === '5x'
               ? fgDlss5x
-              : values.frame_generation === '6x'
+              : fgMult === '6x'
                 ? fgDlss6x
                 : 0
   const segments: FitSegment[] = []
@@ -202,7 +203,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     : ['l-int8', 'l-perf'].includes(launch.dlssInt8)
       ? 'L'
       : undefined
-  const presetUpper = (int8Preset ?? launch.dlssPreset ?? '').toUpperCase()
+  const presetUpper = (int8Preset ?? (launch.dlssPreset && launch.dlssPreset !== 'default' ? launch.dlssPreset : values.dlss_preset) ?? '').toUpperCase()
   const compute = budget > 0 && dlss && !rr && (arch === 'turing' || arch === 'ampere') && ['M', 'L'].includes(presetUpper)
   if (compute) {
     flagged_controls.push(int8Preset ? 'dlssInt8' : 'dlssPreset')
@@ -292,4 +293,29 @@ export function trimEdits(config: Config, settings: Values, trimActions: TrimAct
     }
   }
   return { launch, settings: nextSettings, undoLaunch, undoSettings }
+}
+
+export function normalizeConfigFit(raw: unknown): ConfigFit | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  const verdict = r.verdict
+  if (verdict !== 'fits' && verdict !== 'tight' && verdict !== 'over') return null
+  const num = (k: string, fallback = 0): number => {
+    const v = r[k]
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback
+  }
+  return {
+    verdict,
+    estimated_gb: num('estimated_gb'),
+    budget_gb: num('budget_gb'),
+    total_vram_gb: num('total_vram_gb'),
+    static_budget_gb: typeof r.static_budget_gb === 'number' ? r.static_budget_gb : undefined,
+    dxgi_pressure_gb: typeof r.dxgi_pressure_gb === 'number' ? r.dxgi_pressure_gb : undefined,
+    nonlocalSpillGb: num('nonlocalSpillGb', num('nonlocal_spill_gb', 0)),
+    arch: (typeof r.arch === 'string' ? r.arch : 'unknown') as Hardware['arch'],
+    segments: Array.isArray(r.segments) ? (r.segments as FitSegment[]) : [],
+    flagged_controls: Array.isArray(r.flagged_controls) ? (r.flagged_controls as string[]) : [],
+    reasons: Array.isArray(r.reasons) ? (r.reasons as FitReason[]) : [],
+    trim_actions: Array.isArray(r.trim_actions) ? (r.trim_actions as TrimAction[]) : [],
+  }
 }

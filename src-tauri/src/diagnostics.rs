@@ -80,6 +80,9 @@ pub(crate) fn build_report(
         hw.logical_cores,
     );
 
+    let port_root = crate::config::resolve_runtime_root(base, config);
+    let lmb_toml_path = port_root.join("lmb.toml");
+
     let data = &config.paths.data_dir;
     let saved = data
         .is_absolute()
@@ -87,7 +90,12 @@ pub(crate) fn build_report(
         .flatten();
     if config.validate().is_ok() {
         let opt = &config.launch;
-        if let Some(triage) = budget::format_diagnostics_triage(hw, config, saved.as_ref()) {
+        if lmb_toml_path.is_file()
+            && let Ok(doc) = crate::lmb_settings::load_doc(&port_root)
+        {
+            let triage = budget::format_diagnostics_triage_from_lmb(hw, config, &doc);
+            let _ = writeln!(text, "{}", scrub_line(&config.paths, &config.launch, base, &triage));
+        } else if let Some(triage) = budget::format_diagnostics_triage(hw, config, saved.as_ref()) {
             let _ = writeln!(text, "{triage}");
         }
         let _ = writeln!(
@@ -126,13 +134,6 @@ pub(crate) fn build_report(
     let scrubbed_saved = scrub_line(&config.paths, &config.launch, base, &scrubbed_saved);
     let _ = writeln!(text, "Saved settings.ini overrides: {scrubbed_saved}");
 
-    let port_root = config
-        .paths
-        .larp_exe
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(base);
-    let lmb_toml_path = port_root.join("lmb.toml");
     if let Ok(raw) = std::fs::read_to_string(&lmb_toml_path) {
         let _ = writeln!(text, "\nlmb.toml:");
         for line in raw.lines() {
@@ -281,5 +282,46 @@ mod tests {
         std::fs::create_dir_all(cache).unwrap();
         std::fs::write(game.join(crate::config::GAME_EXE), b"exe").unwrap();
         std::fs::write(root.join("DukkanGamesEngine.exe"), b"MZ\0DUKKAN-PORT-BUILD-ID:7ad29128b712-20261215201426;").unwrap();
+    }
+
+    #[test]
+    fn report_uses_lmb_toml_for_config_fit_triage_and_scrubs_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("Game Files");
+        let root = temp.path().join("SecretPortRoot");
+        let data = root.join("data");
+        let cache = root.join("cache");
+        fs_setup(&game, &root, &data, &cache);
+
+        let mut config = Config::default();
+        config.paths.game_dir = game;
+        config.paths.larp_exe = root.join("DukkanGamesEngine.exe");
+        config.paths.data_dir = data;
+        config.paths.cache_dir = cache;
+
+        let hw = hardware::Hardware {
+            gpu: Some("NVIDIA GeForce RTX 2060".into()),
+            arch: "turing".into(),
+            vendor_id: Some(0x10de),
+            vram_bytes: Some(6 * 1024 * 1024 * 1024),
+            vram_budget_bytes: None,
+            vram_current_usage_bytes: None,
+            logical_cores: 12,
+            cpu: Some("Intel Core i5-12400F".into()),
+            os: "Windows 11".into(),
+            driver: Some("572.16".into()),
+            monitor_max_width: Some(1920),
+            monitor_max_height: Some(1080),
+        };
+
+        crate::lmb_settings::apply_preset(&root, "ultra_low_6gb", &hw, false).unwrap();
+        let report = build_report(&config, &root, &[], &hw);
+        assert!(
+            report.contains("Config fit: fits (est. 4.49 / 5.4 GB usable on 6 GB turing;"),
+            "{report}"
+        );
+        assert!(report.contains("vram_limit=90"), "{report}");
+        assert!(report.contains("bvh_quality=low"), "{report}");
+        assert!(!report.contains("SecretPortRoot"), "{report}");
     }
 }

@@ -1,9 +1,9 @@
 //! Port & Engine commands merged into unified DukkanGames Launcher v3.0.0.
 //! Colliding commands (activate_code, get_audio_muted, set_audio_muted) live in main.rs.
 use crate::{
-    Launcher, Reply, arabic_mod, bindings, config, dukkan_config,
+    Launcher, Reply, arabic_mod, bindings, budget, config, dukkan_config,
     hardware, installer, lmb_settings, mods, ops_lock, pcsetup, process, profiles,
-    receipt_gate, reply, runtimes, settings, shader_prep, steam, updater,
+    receipt_gate, reply, rollback, runtimes, settings, shader_prep, steam, updater,
 };
 
 use std::{
@@ -105,24 +105,47 @@ pub fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         config.paths.cache_dir = state.base.join("cache-v08");
         config_dirty = true;
     }
-    if config.paths.larp_exe.as_os_str().is_empty() || !config.paths.larp_exe.is_file() {
+    let larp_in_legacy_port = !config.paths.larp_exe.as_os_str().is_empty()
+        && config
+            .paths
+            .larp_exe
+            .parent()
+            .is_some_and(config::is_legacy_port_dir)
+        && !crate::engine_mgr::is_v3_compatible_engine(&config.paths.larp_exe);
+    if config.paths.larp_exe.as_os_str().is_empty()
+        || !config.paths.larp_exe.is_file()
+        || larp_in_legacy_port
+    {
         let exe_parent = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_owned));
-        let sibling_port = config
-            .paths
-            .game_dir
-            .parent()
-            .map(|p| p.join("DukkanGames Port"));
-        let mut search_roots: Vec<&Path> = vec![state.base.as_path()];
-        if let Some(ref p) = exe_parent {
-            search_roots.push(p.as_path());
-        }
-        if let Some(ref s) = sibling_port {
+        let sibling_engine = config::sibling_engine_dir_for_game(&config.paths.game_dir);
+        let base_engine = state.base.join("engine");
+        let mut search_roots: Vec<&Path> = Vec::new();
+        if let Some(ref s) = sibling_engine {
             search_roots.push(s.as_path());
         }
-        if let Some(found_engine) = crate::engine_mgr::find_installed_engine(&search_roots) {
+        search_roots.push(base_engine.as_path());
+        if !config::is_legacy_port_dir(&state.base) {
+            search_roots.push(state.base.as_path());
+        }
+        if let Some(ref p) = exe_parent
+            && !config::is_legacy_port_dir(p)
+        {
+            search_roots.push(p.as_path());
+        }
+        if let Some(found_engine) = crate::engine_mgr::find_installed_engine(&search_roots)
+            && crate::engine_mgr::is_v3_compatible_engine(&found_engine)
+        {
             config.paths.larp_exe = found_engine;
+            config_dirty = true;
+        }
+    }
+    if !cfg!(test) && game_or_engine_dir_exists(&config) {
+        let before_cache = config.paths.cache_dir.clone();
+        let write_root = runtime_root_for_write(&state, &config);
+        let _ = maybe_relocate_shader_cache(&write_root, &mut config);
+        if config::norm_path_key(&config.paths.cache_dir) != config::norm_path_key(&before_cache) {
             config_dirty = true;
         }
     }
@@ -207,14 +230,81 @@ pub fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(result)
 }
 
-#[tauri::command]
-pub fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
-    let _lock = lock_unpoisoned(&state.settings_io);
-    reply((|| {
-        config.save(&state.base)?;
+fn game_or_engine_dir_exists(config: &Config) -> bool {
+    if config.paths.game_dir.as_os_str().is_empty() {
+        return false;
+    }
+    if config.paths.game_dir.is_dir() {
+        return true;
+    }
+    config::sibling_engine_dir_for_game(&config.paths.game_dir)
+        .is_some_and(|engine_dir| engine_dir.is_dir())
+}
+
+fn default_cache_volume_eligible(gta_root: &Path) -> bool {
+    use crate::preflight::DriveMediaProvider;
+    gta_root.is_absolute()
+        && config::is_ntfs_volume(gta_root)
+        && crate::preflight::OsSystemProvider.drive_media_kind(gta_root)
+            != crate::preflight::DriveMediaKind::Hdd
+}
+
+fn save_config_in_base_with<F, G>(
+    base: &Path,
+    mut config: Config,
+    sync_dukkan_cfg: bool,
+    is_eligible_root: F,
+    free_bytes_fn: G,
+) -> Result<Config>
+where
+    F: Fn(&Path) -> bool,
+    G: Fn(&Path) -> Option<u64>,
+{
+    if game_or_engine_dir_exists(&config) {
+        let write_root = config::resolve_runtime_root_for_write_with_probe(
+            base,
+            &config,
+            |sibling| {
+                let Some(parent) = sibling.parent() else {
+                    return false;
+                };
+                if !is_eligible_root(parent) {
+                    return false;
+                }
+                if fs::create_dir_all(sibling).is_err() {
+                    return false;
+                }
+                installer::probe_dir_writable(sibling)
+            },
+        );
+        let _ = maybe_relocate_shader_cache_with_probe(
+            &write_root,
+            &mut config,
+            &is_eligible_root,
+            &free_bytes_fn,
+        );
+    }
+    config.save(base)?;
+    if sync_dukkan_cfg {
         let _ = dukkan_config::sync_game_path_default(&config.paths.game_dir);
-        Ok(())
-    })())
+    }
+    Ok(config)
+}
+
+fn save_config_in_base(base: &Path, config: Config, sync_dukkan_cfg: bool) -> Result<Config> {
+    save_config_in_base_with(
+        base,
+        config,
+        sync_dukkan_cfg,
+        default_cache_volume_eligible,
+        pcsetup::free_bytes,
+    )
+}
+
+#[tauri::command]
+pub fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<Config> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    reply(save_config_in_base(&state.base, config, !cfg!(test)))
 }
 
 #[tauri::command]
@@ -386,7 +476,7 @@ pub fn lmb_apply_preset(
 ) -> Reply<lmb_settings::LmbStateDto> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-    let root = runtime_root(&state, &cfg);
+    let root = runtime_root_for_write(&state, &cfg);
     let hw = hardware::detect();
     let running = state.runner.is_running();
     reply(lmb_settings::apply_preset(&root, &preset_id, &hw, running))
@@ -399,7 +489,7 @@ pub fn lmb_set_values(
 ) -> Reply<lmb_settings::LmbStateDto> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-    let root = runtime_root(&state, &cfg);
+    let root = runtime_root_for_write(&state, &cfg);
     let hw = hardware::detect();
     let running = state.runner.is_running();
     reply(lmb_settings::set_values(&root, &patches, &hw, running))
@@ -409,21 +499,48 @@ pub fn lmb_set_values(
 pub fn lmb_reset_to_recommended(state: State<'_, Launcher>) -> Reply<lmb_settings::LmbStateDto> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-    let root = runtime_root(&state, &cfg);
+    let root = runtime_root_for_write(&state, &cfg);
     let hw = hardware::detect();
     let running = state.runner.is_running();
     reply(lmb_settings::reset_to_recommended(&root, &hw, running))
 }
 
 #[tauri::command]
+pub fn lmb_config_fit(state: State<'_, Launcher>) -> Reply<budget::ConfigFit> {
+    let _lock = lock_unpoisoned(&state.settings_io);
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    let root = runtime_root(&state, &cfg);
+    let hw = hardware::detect();
+    reply(
+        lmb_settings::load_doc(&root)
+            .map(|doc| budget::evaluate_config_fit_from_lmb(&cfg, &hw, &doc)),
+    )
+}
+
+fn resolve_exe_or_runtime_root(
+    state: &Launcher,
+    exe: &Path,
+    for_write: bool,
+) -> Result<PathBuf> {
+    if !exe.as_os_str().is_empty() {
+        let dir = process::runtime_dir(exe)?;
+        if !config::is_legacy_port_dir(&dir) || crate::engine_mgr::is_v3_compatible_engine(exe) {
+            return Ok(dir);
+        }
+    }
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    Ok(if for_write {
+        runtime_root_for_write(state, &cfg)
+    } else {
+        runtime_root(state, &cfg)
+    })
+}
+
+#[tauri::command]
 pub async fn runtime_status(state: State<'_, Launcher>, larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
-    let base = state.base.clone();
+    let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let root = if larp_exe.as_os_str().is_empty() {
-            Some(base)
-        } else {
-            process::runtime_dir(&larp_exe).ok()
-        };
+        let root = resolve_exe_or_runtime_root(&state, &larp_exe, false).ok();
         runtimes::list(root.as_deref())
     })
     .await
@@ -443,11 +560,7 @@ fn runtime_operation(
         !state.runner.busy(),
         "Stop the current DukkanGames Port operation before installing runtimes"
     );
-    let root = if exe.as_os_str().is_empty() {
-        state.base.clone()
-    } else {
-        process::runtime_dir(exe)?
-    };
+    let root = resolve_exe_or_runtime_root(state, exe, true)?;
     action(&root)?;
     Ok(runtimes::list(Some(&root)))
 }
@@ -476,13 +589,10 @@ pub async fn arabic_mod_status(
     larp_exe: PathBuf,
     _fallback_font: Option<String>,
 ) -> Reply<arabic_mod::ArabicModStatus> {
-    let base = state.base.clone();
+    let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let port_root = if larp_exe.as_os_str().is_empty() {
-            base
-        } else {
-            process::runtime_dir(&larp_exe).unwrap_or(base)
-        };
+        let port_root = resolve_exe_or_runtime_root(&state, &larp_exe, false)
+            .unwrap_or_else(|_| state.base.clone());
         let _ = mods::migrate_mods_isolation_once(&port_root);
         let arabic_dir = mods::arabic_dir(&port_root);
         Ok(arabic_mod::status_in_arabic_dir(&arabic_dir))
@@ -512,11 +622,7 @@ pub async fn set_arabic_mod(
                 !state.runner.busy(),
                 "Stop GTA VI before changing the Arabic localization mod"
             );
-            let port_root = if larp_exe.as_os_str().is_empty() {
-                state.base.clone()
-            } else {
-                process::runtime_dir(&larp_exe)?
-            };
+            let port_root = resolve_exe_or_runtime_root(&state, &larp_exe, true)?;
             let _ = mods::migrate_mods_isolation_once(&port_root);
             let arabic_dir = mods::arabic_dir(&port_root);
             let target_mode = arabic_mod::normalize_mode(&mode);
@@ -620,17 +726,6 @@ pub async fn install_update(
 }
 
 #[tauri::command]
-pub fn classic_rollback_status(state: State<'_, Launcher>) -> updater::ClassicRollbackStatus {
-    updater::classic_rollback_status(&state.base)
-}
-
-#[tauri::command]
-pub fn confirm_new_port_upgrade(state: State<'_, Launcher>) -> Reply<()> {
-    let _lock = lock_unpoisoned(&state.settings_io);
-    reply(updater::confirm_new_port_upgrade(&state.base))
-}
-
-#[tauri::command]
 pub fn list_profiles(state: State<'_, Launcher>) -> Reply<profiles::ProfileListResult> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let mut cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
@@ -652,12 +747,14 @@ pub fn save_profile(
 ) -> Reply<profiles::UserProfile> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-    reply(profiles::save_profile(
+    let root = runtime_root(&state, &cfg);
+    reply(profiles::save_profile_with_port_root(
         &state.base,
         &cfg,
         &name,
         id.as_deref(),
         include_keybinds.unwrap_or(true),
+        Some(&root),
     ))
 }
 
@@ -665,7 +762,8 @@ pub fn save_profile(
 pub fn apply_profile(state: State<'_, Launcher>, id: String) -> Reply<profiles::ProfileApplyResult> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-    reply(profiles::apply_profile(&state.base, &cfg, &id))
+    let root = runtime_root_for_write(&state, &cfg);
+    reply(profiles::apply_profile_with_port_root(&state.base, &cfg, &id, Some(&root)))
 }
 
 #[tauri::command]
@@ -689,7 +787,8 @@ pub fn delete_profile(state: State<'_, Launcher>, id: String) -> Reply<()> {
 pub fn undo_last_profile_switch(state: State<'_, Launcher>) -> Reply<profiles::ProfileApplyResult> {
     let _lock = lock_unpoisoned(&state.settings_io);
     let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-    reply(profiles::undo_last_switch(&state.base, &cfg))
+    let root = runtime_root_for_write(&state, &cfg);
+    reply(profiles::undo_last_switch_with_port_root(&state.base, &cfg, Some(&root)))
 }
 
 #[tauri::command]
@@ -711,60 +810,6 @@ pub fn is_experimental_unlocked(state: State<'_, Launcher>) -> bool {
 }
 
 #[tauri::command]
-pub async fn check_channel_release(
-    state: State<'_, Launcher>,
-    channel: String,
-) -> Reply<updater::ChannelReleaseInfo> {
-    let base = state.base.clone();
-    async_runtime::spawn_blocking(move || {
-        reply(updater::check_channel_release_for_base(&base, &channel))
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub async fn switch_release_channel(
-    app: AppHandle,
-    state: State<'_, Launcher>,
-    larp_exe: PathBuf,
-    channel: String,
-    expected_tag: String,
-) -> Reply<updater::UpdateInfo> {
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        reply((|| {
-            let _operation = state
-                .operations
-                .try_lock()
-                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
-            ensure!(
-                !state.runner.busy(),
-                "Stop GTA VI before switching release channels so your saves finish cleanly."
-            );
-            let mut extra_data_dirs = vec![state.base.join("data")];
-            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
-                if !saved.paths.data_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.data_dir.clone());
-                }
-                if !saved.paths.game_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
-                }
-            }
-            updater::switch_release_channel_with_data_dirs(
-                &app,
-                &larp_exe,
-                &extra_data_dirs,
-                &channel,
-                &expected_tag,
-            )
-        })())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
 pub async fn ensure_arabic_mod(
     app: AppHandle,
     state: State<'_, Launcher>,
@@ -782,7 +827,7 @@ pub async fn ensure_arabic_mod(
                 "Stop GTA VI before checking or repairing the Arabic localization mod"
             );
             let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-            let port_root = process::runtime_dir(&cfg.paths.larp_exe).unwrap_or_else(|_| state.base.clone());
+            let port_root = runtime_root_for_write(&state, &cfg);
             let _ = mods::migrate_mods_isolation_once(&port_root);
             let arabic_dir = mods::arabic_dir(&port_root);
             arabic_mod::ensure_in_arabic_dir(
@@ -801,39 +846,6 @@ pub async fn ensure_arabic_mod(
 #[tauri::command]
 pub fn arabic_mod_busy() -> bool {
     arabic_mod::is_busy()
-}
-
-#[tauri::command]
-pub async fn rollback_to_classic_port(
-    app: AppHandle,
-    state: State<'_, Launcher>,
-    larp_exe: PathBuf,
-) -> Reply<updater::UpdateInfo> {
-    let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || {
-        reply((|| {
-            let _operation = state
-                .operations
-                .try_lock()
-                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
-            ensure!(
-                !state.runner.busy(),
-                "Stop GTA VI before switching back to Classic Port so your saves finish cleanly."
-            );
-            let mut extra_data_dirs = vec![state.base.join("data")];
-            if let Ok(Some(saved)) = Config::read_saved(&state.base) {
-                if !saved.paths.data_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.data_dir);
-                }
-                if !saved.paths.game_dir.as_os_str().is_empty() {
-                    extra_data_dirs.push(saved.paths.game_dir.join("data"));
-                }
-            }
-            updater::rollback_to_classic_port(&app, &state.base, &larp_exe, &extra_data_dirs)
-        })())
-    })
-    .await
-    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -860,16 +872,85 @@ pub fn launch_setup_updater(game_dir: PathBuf) -> Reply<bool> {
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("dukkan-home", "https://dukkangames.com/"),
     ("dukkan-support", "https://dukkangames.com/launcher-guide"),
+    ("guide", "https://dukkangames.com/launcher-guide"),
+    ("rollback-guide", "https://dukkangames.com/launcher-guide#rollback"),
+    ("previous-port-releases", "https://github.com/Lhbsh12/dukkangames-port/releases/latest"),
     ("dukkan-whatsapp", "https://wa.me/962776473265"),
     ("dukkan-discord", "https://discord.gg/qaqUWy6CqY"),
     ("spotify-radio", "https://github.com/alexguale0508/LARP-SpotifyRadio/releases/tag/v2.0.1"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];
 
-/// The folder `DukkanGamesEngine.exe` runs from (its runtimes, the MFG ini), or the
-/// launcher's own folder when DukkanGamesEngine.exe is not chosen yet.
-fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
-    process::runtime_dir(&config.paths.larp_exe).unwrap_or_else(|_| state.base.clone())
+/// The folder `DukkanGamesEngine.exe` runs from (its runtimes, lmb.toml, mods vault), or the
+/// sibling `<GTA 6>\DukkanGames Engine` / launcher state folder when the engine is not installed yet.
+pub(crate) fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
+    config::resolve_runtime_root(&state.base, config)
+}
+
+pub(crate) fn runtime_root_for_write(state: &Launcher, config: &Config) -> PathBuf {
+    config::resolve_runtime_root_for_write(&state.base, config)
+}
+
+#[tauri::command]
+pub fn previous_port_rollback_status(
+    state: State<'_, Launcher>,
+) -> rollback::PreviousPortRollbackStatus {
+    let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+    rollback::inspect_previous_port_rollback(&state.base, &cfg)
+}
+
+#[tauri::command]
+pub async fn rollback_to_previous_port(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    options: Option<rollback::RollbackOptions>,
+) -> Reply<rollback::RollbackResult> {
+    let state = state.inner().clone();
+    let opts = options.unwrap_or(rollback::RollbackOptions {
+        restore_shortcuts: true,
+        launch_now: true,
+    });
+    let app_for_exit = app.clone();
+    let result = async_runtime::spawn_blocking(move || {
+        reply((|| {
+            ensure!(
+                !state.runner.busy(),
+                "Close GTA VI before switching back to the previous port."
+            );
+            let _op_guard = state
+                .op_lock
+                .try_acquire(ops_lock::OpKind::BackupRestore)
+                .map_err(|c| {
+                    anyhow::anyhow!(
+                        "Cannot roll back while {} is active",
+                        c.blocked_by.label()
+                    )
+                })?;
+            let _ops = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Wait for the current operation to finish before rolling back."))?;
+            let _io = lock_unpoisoned(&state.settings_io);
+            let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            rollback::execute_previous_port_rollback_with(
+                &state.base,
+                &cfg,
+                &opts,
+                installer::restore_previous_port_shortcuts,
+                rollback::spawn_previous_port_clean,
+            )
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+
+    if result.launched {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            app_for_exit.exit(0);
+        });
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1040,7 +1121,8 @@ pub async fn restore_saves(
 #[tauri::command]
 pub fn open_runtime_folder(state: State<'_, Launcher>, larp_exe: PathBuf, folder: PathBuf) -> Reply<()> {
     reply((|| {
-        let root = process::runtime_dir(&larp_exe).unwrap_or_else(|_| state.base.clone());
+        let root = resolve_exe_or_runtime_root(&state, &larp_exe, false)
+            .unwrap_or_else(|_| state.base.clone());
         let canon_root = fs::canonicalize(&root).context("Resolving runtime root folder")?;
         let canon_folder = fs::canonicalize(&folder).with_context(|| format!("Opening {}", folder.display()))?;
         ensure!(canon_folder.is_dir(), "Runtime folder does not exist");
@@ -1329,11 +1411,35 @@ pub fn open_folder(state: State<'_, Launcher>, kind: String) -> Reply<()> {
                 }
             }
             "mods" => {
-                let port_root = runtime_root(&state, &cfg);
+                let port_root = runtime_root_for_write(&state, &cfg);
                 let _ = mods::migrate_mods_isolation_once(&port_root);
                 let vault = mods::mods_vault_dir(&port_root);
                 fs::create_dir_all(&vault).context("Creating the mods folder")?;
                 vault
+            }
+            "engine" => {
+                let port_root = runtime_root_for_write(&state, &cfg);
+                fs::create_dir_all(&port_root).context("Creating the engine folder")?;
+                port_root
+            }
+            "cache" => {
+                let port_root = runtime_root_for_write(&state, &cfg);
+                let eff = shader_prep::effective_cache_dir(&cfg, &port_root);
+                let resolved = config::resolve_v07_cache_dir(&eff);
+                if resolved.is_dir() {
+                    resolved
+                } else {
+                    fs::create_dir_all(&resolved).context("Creating the shader cache folder")?;
+                    resolved
+                }
+            }
+            "previous-port" => {
+                let status = rollback::inspect_previous_port_rollback(&state.base, &cfg);
+                let dir = status
+                    .port_dir
+                    .map(PathBuf::from)
+                    .context("No previous DukkanGames Port folder was detected on this PC")?;
+                dir
             }
             "logs" => {
                 let logs = state.base.join("logs");
@@ -1345,44 +1451,6 @@ pub fn open_folder(state: State<'_, Launcher>, kind: String) -> Reply<()> {
         };
         installer::open_folder_in_explorer(&target)
     })())
-}
-
-fn is_ntfs_volume(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
-        use windows::core::PCWSTR;
-
-        let Some(std::path::Component::Prefix(prefix)) = path.components().next() else {
-            return false;
-        };
-        let mut root = prefix.as_os_str().to_os_string();
-        root.push("\\");
-        let wide: Vec<u16> = root.encode_wide().chain(Some(0)).collect();
-        let mut fs_buf = vec![0u16; 64];
-        if unsafe {
-            GetVolumeInformationW(
-                PCWSTR(wide.as_ptr()),
-                None,
-                None,
-                None,
-                None,
-                Some(&mut fs_buf),
-            )
-        }
-        .is_err()
-        {
-            return false;
-        }
-        let fs_name = String::from_utf16_lossy(&fs_buf);
-        fs_name.trim_end_matches('\0').trim().eq_ignore_ascii_case("NTFS")
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        false
-    }
 }
 
 fn persist_lmb_meta_cache_dir(port_root: &Path, cache_dir: &Path) -> Result<()> {
@@ -1409,25 +1477,47 @@ fn persist_lmb_meta_cache_dir(port_root: &Path, cache_dir: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Truth #2: preserve warm C: shader cache when C: has >= 10 GiB free.
-/// Only auto-redirect a brand-new install (no warm C: cache or C: < 25 GiB free)
-/// onto a non-C: NTFS game drive that passes reparse and write probes.
-/// Keeps `data_dir` (saves) and `activation-receipt.json` on `%LOCALAPPDATA%`.
-fn maybe_relocate_shader_cache(port_root: &Path, config: &mut Config) -> Result<()> {
-    use crate::preflight::DriveMediaProvider;
+/// Truth #2: preserve any existing warm `cache-v08` when its volume has >= 10 GiB free.
+/// For brand-new unwarmed installs (or low C: space < 25 GiB), place `cache-v08` inside the
+/// sibling `<GTA 6 Main Folder>\DukkanGames Engine\cache-v08` folder (outside `Game Files`,
+/// inside the customer's GTA 6 main folder on their NTFS SSD) so the launcher itself can be
+/// installed anywhere without consuming 6-8+ GB on C:.
+/// Keeps `data_dir` (saves), `SavesVault`, and `activation-receipt.json` protected on `%LOCALAPPDATA%`.
+pub fn maybe_relocate_shader_cache(port_root: &Path, config: &mut Config) -> Result<()> {
+    maybe_relocate_shader_cache_with_probe(
+        port_root,
+        config,
+        default_cache_volume_eligible,
+        pcsetup::free_bytes,
+    )
+}
+
+fn maybe_relocate_shader_cache_with_probe<F, G>(
+    port_root: &Path,
+    config: &mut Config,
+    is_eligible_root: F,
+    free_bytes_fn: G,
+) -> Result<()>
+where
+    F: Fn(&Path) -> bool,
+    G: Fn(&Path) -> Option<u64>,
+{
     const GIB: u64 = 1u64 << 30;
     let current_cache = config::resolve_v07_cache_dir(&config.paths.cache_dir);
+    let current_cache_raw = current_cache.to_string_lossy();
+    let current_cache_clean = current_cache_raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&current_cache_raw);
     let on_c_drive = current_cache.as_os_str().is_empty()
-        || current_cache
-            .to_string_lossy()
+        || current_cache_clean
             .to_ascii_lowercase()
             .starts_with("c:");
-    let c_free = pcsetup::free_bytes(Path::new("C:\\"));
+    let c_free = free_bytes_fn(Path::new("C:\\"));
     let current_warm = shader_prep::shader_cache_has_entries(&current_cache);
     let current_free = if on_c_drive {
         c_free
     } else {
-        pcsetup::free_bytes(&current_cache)
+        free_bytes_fn(&current_cache)
     };
 
     if current_warm && current_free.is_some_and(|b| b >= 10 * GIB) {
@@ -1439,27 +1529,26 @@ fn maybe_relocate_shader_cache(port_root: &Path, config: &mut Config) -> Result<
         return Ok(());
     }
 
-    let relocate_base = config
-        .paths
-        .game_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| port_root.to_path_buf());
-    let relocate_raw = relocate_base.to_string_lossy();
-    let relocate_clean = relocate_raw
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&relocate_raw);
-    let base_is_non_c_ssd_ntfs = relocate_base.is_absolute()
-        && !relocate_clean.to_ascii_lowercase().starts_with("c:")
-        && is_ntfs_volume(&relocate_base)
-        && crate::preflight::OsSystemProvider.drive_media_kind(&relocate_base)
-            == crate::preflight::DriveMediaKind::Ssd;
-    if !base_is_non_c_ssd_ntfs {
+    let Some(engine_dir) = config::sibling_engine_dir_for_game(&config.paths.game_dir) else {
+        return Ok(());
+    };
+    let Some(gta_root) = engine_dir.parent() else {
+        return Ok(());
+    };
+    if !is_eligible_root(gta_root) {
         return Ok(());
     }
 
-    let raw_candidate = relocate_base.join("cache-v08");
+    // Never redirect an unwarmed cache onto a full volume when the current volume has more room.
+    if let Some(target_free) = free_bytes_fn(gta_root) {
+        let enough_for_cache = target_free >= 10 * GIB;
+        let strictly_more_free = current_free.is_some_and(|cur| target_free > cur);
+        if !enough_for_cache && !strictly_more_free {
+            return Ok(());
+        }
+    }
+
+    let raw_candidate = engine_dir.join("cache-v08");
     let clean_str = raw_candidate
         .to_string_lossy()
         .trim_end_matches(['\\', '/'])
@@ -1472,15 +1561,18 @@ fn maybe_relocate_shader_cache(port_root: &Path, config: &mut Config) -> Result<
     if fs::create_dir_all(&candidate).is_err() {
         return Ok(());
     }
-    let probe = candidate.join(format!(".write-probe-{}", std::process::id()));
-    if fs::write(&probe, b"ok").is_err() {
+    if !installer::probe_dir_writable(&candidate) {
         return Ok(());
     }
-    let _ = fs::remove_file(&probe);
 
-    if candidate != current_cache {
+    if config::norm_path_key(&candidate) != config::norm_path_key(&current_cache) {
         config.paths.cache_dir = candidate.clone();
         persist_lmb_meta_cache_dir(port_root, &candidate)?;
+        if config::norm_path_key(&engine_dir) != config::norm_path_key(port_root)
+            && engine_dir.is_dir()
+        {
+            let _ = persist_lmb_meta_cache_dir(&engine_dir, &candidate);
+        }
     }
     Ok(())
 }
@@ -1497,7 +1589,7 @@ pub fn complete_onboarding(
     reply((|| {
         let _lock = lock_unpoisoned(&state.settings_io);
         let mut config = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-        let port_root = runtime_root(&state, &config);
+        let port_root = runtime_root_for_write(&state, &config);
         let mut applied_tier: Option<String> = None;
         let mut cache_warning: Option<String> = None;
 
@@ -1576,6 +1668,9 @@ pub fn complete_onboarding(
         Ok(serde_json::json!({
             "ok": true,
             "tierId": applied_tier.unwrap_or_else(|| config.hardware_tier.clone()),
+            "cacheDir": config.paths.cache_dir.to_string_lossy(),
+            "larpExe": config.paths.larp_exe.to_string_lossy(),
+            "config": config,
             "shortcuts": shortcuts,
             "steam": steam_result,
             "steamWarning": steam_warning,
@@ -1629,7 +1724,7 @@ pub async fn apply_quick_language(
             } else {
                 arabic_mod::MODE_FULL
             };
-            let port_root = runtime_root(&state, &config);
+            let port_root = runtime_root_for_write(&state, &config);
             let mut mod_applied = false;
             let mut mod_warning: Option<String> = None;
 
@@ -1788,3 +1883,122 @@ pub fn get_engine_log_tail(
 /// `DUKKAN-PORT-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
 static BUILD_ID: &str = concat!("DUKKAN-PORT-BUILD-ID:", env!("DUKKAN_PORT_BUILD_ID"), ";");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_config_never_creates_folders_on_nonexistent_preview_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("launcher-base");
+        fs::create_dir_all(&base).unwrap();
+
+        let preview_gta = tmp.path().join("PreviewDrive").join("GTA 6");
+        let preview_game = preview_gta.join("Game Files");
+        let preview_engine = preview_gta.join(config::ENGINE_SUBDIR_NAME);
+
+        let mut cfg = Config::initial(&base);
+        let orig_cache = base.join("cache-v08");
+        cfg.paths.game_dir = preview_game.clone();
+        cfg.paths.cache_dir = orig_cache.clone();
+
+        let returned = save_config_in_base_with(
+            &base,
+            cfg,
+            false,
+            |_| true,
+            |_| Some(100 * (1u64 << 30)),
+        )
+        .unwrap();
+
+        assert!(
+            !preview_gta.exists(),
+            "save_config must never create GTA 6 folder on a nonexistent preview drive"
+        );
+        assert!(
+            !preview_engine.exists(),
+            "save_config must never create DukkanGames Engine on a nonexistent preview drive"
+        );
+        assert_eq!(returned.paths.game_dir, preview_game);
+        assert_eq!(returned.paths.cache_dir, orig_cache);
+
+        let on_disk = Config::load(&base).unwrap();
+        assert_eq!(on_disk.paths.cache_dir, orig_cache);
+    }
+
+    #[test]
+    fn save_config_relocates_cache_and_returns_updated_config_when_game_or_engine_dir_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("launcher-base");
+        let gta = tmp.path().join("GameDrive").join("GTA 6");
+        let game = gta.join("Game Files");
+        let engine_dir = gta.join(config::ENGINE_SUBDIR_NAME);
+        let expected_cache = engine_dir.join("cache-v08");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&game).unwrap();
+
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game.clone();
+        cfg.paths.cache_dir = base.join("cache-v08");
+
+        let returned = save_config_in_base_with(
+            &base,
+            cfg,
+            false,
+            |_| true,
+            |_| Some(120 * (1u64 << 30)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            config::norm_path_key(&returned.paths.cache_dir),
+            config::norm_path_key(&expected_cache),
+            "save_config must return the relocated cache_dir"
+        );
+        assert!(expected_cache.is_dir());
+        assert!(engine_dir.join("lmb.toml").is_file());
+
+        let on_disk = Config::load(&base).unwrap();
+        assert_eq!(
+            config::norm_path_key(&on_disk.paths.cache_dir),
+            config::norm_path_key(&expected_cache)
+        );
+
+        // Subsequent save using the returned config keeps the relocated cache_dir intact.
+        let mut follow_up = returned;
+        follow_up.theme.preset = "vice-dusk".to_owned();
+        let returned_again = save_config_in_base_with(
+            &base,
+            follow_up,
+            false,
+            |_| true,
+            |_| Some(120 * (1u64 << 30)),
+        )
+        .unwrap();
+        assert_eq!(
+            config::norm_path_key(&returned_again.paths.cache_dir),
+            config::norm_path_key(&expected_cache)
+        );
+
+        // Also relocates when only sibling DukkanGames Engine already exists on disk.
+        let gta_eng_only = tmp.path().join("EngineOnly").join("GTA 6");
+        let eng_only = gta_eng_only.join(config::ENGINE_SUBDIR_NAME);
+        fs::create_dir_all(&eng_only).unwrap();
+        let mut eng_cfg = Config::initial(&base);
+        eng_cfg.paths.game_dir = gta_eng_only.join("Game Files");
+        eng_cfg.paths.cache_dir = base.join("cache-v08");
+        let eng_returned = save_config_in_base_with(
+            &base,
+            eng_cfg,
+            false,
+            |_| true,
+            |_| Some(120 * (1u64 << 30)),
+        )
+        .unwrap();
+        assert_eq!(
+            config::norm_path_key(&eng_returned.paths.cache_dir),
+            config::norm_path_key(&eng_only.join("cache-v08"))
+        );
+    }
+}

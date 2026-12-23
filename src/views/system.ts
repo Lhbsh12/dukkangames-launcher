@@ -2,10 +2,16 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { getLang } from '../i18n/index'
+import { applyThemeToDocument, normalizeThemePreset, SUPPORTED_THEME_PRESETS, type ThemePresetId } from '../palette'
+import type { SetupSelfUpdateInfo } from '../update-ui'
 import type {
   ActivationStatus,
   BatchFixReport,
+  EngineEnsureResult,
+  GameUpdateStatus,
   Package,
+  PreviousPortRollbackStatus,
+  RollbackResult,
   RuntimeProgress,
   SaveSource,
   SetupCheck,
@@ -15,6 +21,13 @@ import type {
   VcppInstallResult,
   VerifyRepairReport,
 } from '../types'
+
+const THEME_META: Record<ThemePresetId, { en: string; ar: string; swatches: [string, string, string] }> = {
+  dukkan: { en: 'Dukkan Studio', ar: 'استوديو دكّان', swatches: ['#060914', '#3b82f6', '#ec4899'] },
+  'vice-dusk': { en: 'Vice City Dusk', ar: 'غسق فايس سيتي', swatches: ['#060914', '#ff4d94', '#ff8c5a'] },
+  'leonida-keys': { en: 'Leonida Keys', ar: 'جزر ليونيدا', swatches: ['#041016', '#06b6d4', '#f59e0b'] },
+  'jason-lucia': { en: 'Jason & Lucia', ar: 'جيسون ولوسيا', swatches: ['#0b060d', '#f43f5e', '#fb923c'] },
+}
 
 interface RawStorageItem {
   id: string
@@ -76,6 +89,33 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
   let logText = ''
   let reportText = ''
   let engineInfo = ''
+  let engineBusy = false
+  let engineProgressMsg = ''
+  let engineProgressPct: number | null = null
+  let unlistenEngine: UnlistenFn | null = null
+  let rollbackStatus: PreviousPortRollbackStatus | null = null
+  let rollbackBusy = false
+  let rollbackRestoreShortcuts = true
+  let launcherUpdate: SetupSelfUpdateInfo | null = null
+  let launcherUpdateBusy = false
+  let gameUpdate: GameUpdateStatus | null = null
+
+  const rollbackUnavailableText = (rb: PreviousPortRollbackStatus | null, isAr: boolean): string => {
+    switch (rb?.reasonCode) {
+      case 'engine_missing':
+        return isAr
+          ? `تم العثور على ${bdi('DukkanGamesPort.exe')} السابق لكن ملف المحرك المرافق ${bdi('DukkanGamesEngine.exe')} مفقود. يمكنك نسخ الحفظ وتنزيل الإصدار السابق بأمان من الروابط أدناه.`
+          : `Previous ${bdi('DukkanGamesPort.exe')} was found, but its companion ${bdi('DukkanGamesEngine.exe')} is missing. Back up your saves and download a clean previous release below.`
+      case 'engine_v3_mixed':
+        return isAr
+          ? `ملف المحرك الموجود بجانب ${bdi('DukkanGamesPort.exe')} يتبع لإصدار v3 (${bdi('cache-v08')}). لتجنب تعارض الإصدارات، انسخ الحفظ ونزّل إصداراً سابقاً نظيفاً من الروابط أدناه.`
+          : `The companion engine beside ${bdi('DukkanGamesPort.exe')} belongs to v3 (${bdi('cache-v08')}). Back up your saves and download a clean previous release below to avoid mixing versions.`
+      default:
+        return isAr
+          ? 'لم يتم العثور على مجلد الإصدار السابق على القرص — هذا طبيعي في التثبيت الجديد. يمكنك دائماً نسخ الحفظ أو تنزيل الإصدار السابق من الروابط أدناه.'
+          : 'No previous DukkanGamesPort.exe install was detected on disk (normal for fresh v3 installs). You can always back up saves or download a previous release below.'
+    }
+  }
 
   const notify = (msg: string, isErr = false) => {
     if (isErr) {
@@ -286,11 +326,14 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
           <div class="vc-row" style="gap:5px;flex-wrap:wrap;">
             <span style="font-size:11px;color:var(--vc-fg-subtle);">${isAr ? 'المجلدات:' : 'Folders:'}</span>
             <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-open-folder="game">${isAr ? 'اللعبة' : 'Game'}</button>
+            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-open-folder="engine">${isAr ? 'المحرك' : 'Engine'}</button>
+            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-open-folder="cache">${isAr ? 'الكاش' : 'Cache'}</button>
             <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-open-folder="saves">${isAr ? 'الحفظ' : 'Saves'}</button>
             <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-open-folder="mods">${isAr ? 'المودات' : 'Mods'}</button>
             <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-open-folder="logs">${isAr ? 'السجلات' : 'Logs'}</button>
             <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-open-folder="launcher">${isAr ? 'المشغّل' : 'Launcher'}</button>
           </div>
+          ${ctx.config.paths.cacheDir ? `<p class="vc-card-sub" style="margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(ctx.config.paths.cacheDir)}">${isAr ? 'كاش المظللات:' : 'Shader Cache:'} ${bdi(ctx.config.paths.cacheDir)}</p>` : ''}
         </section>
 
         <!-- 5. Activation, Game Files, Updates, Steam & Live Log -->
@@ -306,10 +349,16 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
           <div class="vc-stack" style="gap:6px;">
             <div class="vc-row" style="gap:6px;flex-wrap:wrap;">
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysVerifyGame" ${busy ? 'disabled' : ''}>${isAr ? 'فحص وإصلاح اللعبة' : 'Verify & Repair Game'}</button>
-              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCheckEngine" ${busy ? 'disabled' : ''}>${isAr ? 'فحص تحديث المحرك' : 'Check Engine Update'}</button>
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCheckLauncherUpdate" ${busy || launcherUpdateBusy ? 'disabled' : ''}>${launcherUpdateBusy ? (isAr ? 'جارٍ التحديث…' : 'Updating…') : (isAr ? 'فحص تحديث المشغّل' : 'Check Launcher Update')}</button>
+              ${launcherUpdate?.updateAvailable && launcherUpdate.verifiedSignature ? `<button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="sysInstallLauncherUpdate" ${busy || launcherUpdateBusy ? 'disabled' : ''}>${isAr ? `تثبيت v${esc(launcherUpdate.latestVersion)}` : `Install v${esc(launcherUpdate.latestVersion)}`}</button>` : ''}
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCheckGameUpdate" ${busy ? 'disabled' : ''}>${isAr ? 'فحص تحديث بيانات اللعبة' : 'Check Game Data Update'}</button>
+              ${gameUpdate?.updateAvailable ? `<button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="sysLaunchSetupUpdater" ${busy ? 'disabled' : ''}>${gameUpdate.setupExeFound ? (isAr ? 'تشغيل محدّث اللعبة' : 'Run Game Updater') : (isAr ? 'فتح دليل التحديث' : 'Open Update Guide')}</button>` : ''}
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCheckEngine" ${busy || engineBusy ? 'disabled' : ''}>${isAr ? 'فحص تحديث المحرك' : 'Check Engine Update'}</button>
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysEnsureEngine" ${busy || engineBusy ? 'disabled' : ''}>${engineBusy ? (isAr ? 'جارٍ تحديث المحرك…' : 'Updating Engine…') : (isAr ? 'تحديث / إصلاح المحرك' : 'Update / Repair Engine')}</button>
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenWizard">${isAr ? 'إعادة فتح المعالج' : 'Re-open Setup Wizard'}</button>
-              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysWhatsNew">${isAr ? `ما الجديد في ${bdi('v3.0.2')}` : "What's New in v3.0.2"}</button>
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysWhatsNew">${isAr ? `ما الجديد في ${bdi('v3.0.3')}` : "What's New in v3.0.3"}</button>
             </div>
+            ${engineBusy ? `<div><div class="vc-progress-track"><div class="vc-progress-fill" style="width:${engineProgressPct ?? 38}%"></div></div><div style="font-size:11px;color:#cbd5e1;margin-top:3px;">${esc(engineProgressMsg || (isAr ? 'جارٍ تنزيل والتحقق من المحرك…' : 'Downloading & verifying engine…'))}</div></div>` : ''}
             <div class="vc-row" style="gap:6px;flex-wrap:wrap;">
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysBuildDiag">${isAr ? 'تقرير مساعدة' : 'Create Help Report'}</button>
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysSteamBtn" ${!steam?.installed ? `disabled title="${esc(isAr ? 'Steam غير مثبّت على هذا الجهاز.' : 'Steam is not installed on this PC.')}"` : ''}>${steam?.added ? (isAr ? `إزالة من ${bdi('Steam')}` : 'Remove from Steam') : (isAr ? `إضافة إلى ${bdi('Steam')}` : 'Add to Steam')}</button>
@@ -323,6 +372,32 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
             </div>
           </div>
           ${!steam?.installed ? `<p class="vc-card-sub" style="margin:0;">${isAr ? `خيار ${bdi('Steam')} معطّل لأن ${bdi('Steam')} غير مثبّت على هذا الجهاز.` : 'Steam shortcut is disabled because Steam was not detected on this PC.'}</p>` : ''}
+          ${
+            launcherUpdate
+              ? `<p class="vc-card-sub" dir="auto" style="margin:0;">${
+                  launcherUpdate.updateAvailable
+                    ? (isAr
+                        ? `تحديث المشغّل: ${bdi(`v${launcherUpdate.currentVersion} → v${launcherUpdate.latestVersion}`)} · ${launcherUpdate.verifiedSignature ? 'موثّق' : 'غير موثّق'}`
+                        : `Launcher update: ${bdi(`v${launcherUpdate.currentVersion} → v${launcherUpdate.latestVersion}`)} · ${launcherUpdate.verifiedSignature ? 'Signature verified' : 'Unverified'}`)
+                    : (isAr
+                        ? `المشغّل محدّث (${bdi(`v${launcherUpdate.currentVersion}`)})`
+                        : `Launcher up to date (${bdi(`v${launcherUpdate.currentVersion}`)})`)
+                }</p>`
+              : ''
+          }
+          ${
+            gameUpdate
+              ? `<p class="vc-card-sub" dir="auto" style="margin:0;">${
+                  gameUpdate.updateAvailable
+                    ? (isAr
+                        ? `تحديث بيانات اللعبة متاح: ${bdi(gameUpdate.installedVersion ?? '—')} → ${bdi(gameUpdate.latestVersion)}`
+                        : `Game data update available: ${bdi(gameUpdate.installedVersion ?? '—')} → ${bdi(gameUpdate.latestVersion)}`)
+                    : (isAr
+                        ? `بيانات اللعبة محدثة (${bdi(gameUpdate.latestVersion)})`
+                        : `Game data up to date (${bdi(gameUpdate.latestVersion)})`)
+                }</p>`
+              : ''
+          }
           ${engineInfo ? `<p class="vc-card-sub" dir="auto" style="margin:0;">${esc(engineInfo)}</p>` : ''}
           ${reportText ? `<pre class="vc-console" style="margin:4px 0 0;">${esc(reportText)}</pre>` : ''}
           ${
@@ -331,8 +406,88 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
               : ''
           }
         </section>
+
+        <!-- 6. Safe 1-Click Rollback to Previous Port -->
+        <section class="vc-card is-wide">
+          <div class="vc-card-head">
+            <div>
+              <h2 class="vc-card-title">${isAr ? `الرجوع الآمن للإصدار السابق (${bdi('v0.8.x / v0.9.x')})` : 'Safe 1-Click Rollback to Previous Port (v0.8.x / v0.9.x)'}</h2>
+              <p class="vc-card-sub">${isAr ? `عُد إلى مشغّل البورت السابق بضغطة واحدة مع نسخة احتياطية تلقائية لتقدمك، ودون حذف ملفات الحفظ أو اللعبة أو كاش ${bdi('v3')}.` : 'Switch back to your intact previous DukkanGamesPort.exe anytime — automatically backs up newer saves and keeps Game Files & v3 cache untouched.'}</p>
+            </div>
+            <span class="vc-badge ${rollbackStatus?.available ? 'vc-badge-ok' : 'vc-badge-muted'}">${rollbackStatus === null ? (isAr ? 'جارٍ الفحص…' : 'Checking…') : rollbackStatus.available ? (isAr ? 'جاهز للرجوع' : 'Ready') : (isAr ? 'دليل يدوي' : 'Manual Fallback')}</span>
+          </div>
+          ${
+            rollbackStatus?.available
+              ? `<div class="vc-stack" style="gap:6px;">
+                  <div class="vc-banner is-ok" style="font-size:12px;">
+                    <div><strong>${isAr ? 'تم العثور على الإصدار السابق سليماً:' : 'Intact previous port found:'}</strong> ${bdi(rollbackStatus.portDir ?? '')}${rollbackStatus.sourceVersion ? ` · ${bdi(rollbackStatus.sourceVersion)}` : ''}</div>
+                    <div style="opacity:0.9;margin-top:2px;">${
+                      rollbackStatus.hasLegacyCache
+                        ? (isAr
+                            ? `كاش المظللات القديم (${bdi(rollbackStatus.legacyCacheName ?? 'cache')}) محفوظ وجاهز دون إعادة تجميع · سيتم نسخ تقدمك الحالي احتياطياً في ملف ${bdi('.zip')} قبل الرجوع.`
+                            : `Warm legacy shader cache (${bdi(rollbackStatus.legacyCacheName ?? 'cache')}) is intact · current saves will be backed up to a .zip automatically before switching.`)
+                        : (isAr
+                            ? `سيتم نسخ تقدمك الحالي احتياطياً في ملف ${bdi('.zip')} والحفاظ على أحدث ملفات الحفظ عند فتح البورت السابق.`
+                            : 'Current saves will be backed up to a .zip and newest progress stays preserved when launching the previous port.')
+                    }</div>
+                  </div>
+                  <div class="vc-row" style="gap:6px;flex-wrap:wrap;">
+                    <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="sysOpenRollbackDialog" ${busy || rollbackBusy ? 'disabled' : ''}>${rollbackBusy ? (isAr ? 'جارٍ الرجوع…' : 'Switching Back…') : (isAr ? 'الرجوع إلى الإصدار السابق' : 'Switch Back to Previous Port')}</button>
+                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-open-folder="previous-port">${isAr ? 'فتح مجلد الإصدار السابق' : 'Open Previous Port Folder'}</button>
+                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenRollbackGuide">${isAr ? 'دليل الرجوع ↗' : 'Rollback Guide ↗'}</button>
+                  </div>
+                </div>`
+              : `<div class="vc-stack" style="gap:6px;">
+                  <p class="vc-card-sub" style="margin:0;">${rollbackUnavailableText(rollbackStatus, isAr)}</p>
+                  <div class="vc-row" style="gap:6px;flex-wrap:wrap;">
+                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysRollbackBackupSaves" ${busy ? 'disabled' : ''}>${isAr ? 'نسخ الحفظ (.zip)' : 'Backup Saves (.zip)'}</button>
+                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenPrevReleases">${isAr ? 'تنزيل الإصدار السابق ↗' : 'Previous Port Releases ↗'}</button>
+                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenRollbackGuide">${isAr ? 'دليل الرجوع ↗' : 'Rollback Guide ↗'}</button>
+                  </div>
+                </div>`
+          }
+        </section>
+
+        <!-- 7. Appearance Theme -->
+        <section class="vc-card is-wide">
+          <div class="vc-card-head">
+            <div>
+              <h2 class="vc-card-title">${isAr ? 'مظهر المشغّل' : 'Appearance Theme'}</h2>
+              <p class="vc-card-sub">${isAr ? 'اختر سمة الألوان المفضلة لديك — تُحفظ تلقائياً.' : 'Choose your preferred color palette — saved automatically.'}</p>
+            </div>
+            <span class="vc-badge vc-badge-accent">${esc(isAr ? THEME_META[normalizeThemePreset(ctx.config.theme?.preset)].ar : THEME_META[normalizeThemePreset(ctx.config.theme?.preset)].en)}</span>
+          </div>
+          <div class="sys-theme-grid">
+            ${SUPPORTED_THEME_PRESETS.map((presetId) => {
+              const meta = THEME_META[presetId]
+              const active = normalizeThemePreset(ctx.config.theme?.preset) === presetId
+              return `<button type="button" class="sys-theme-btn${active ? ' is-active' : ''}" data-sys-theme="${esc(presetId)}" aria-pressed="${active ? 'true' : 'false'}">
+                <span>${esc(isAr ? meta.ar : meta.en)}</span>
+                <span class="sys-theme-dots" aria-hidden="true">
+                  ${meta.swatches.map((hex) => `<span class="sys-theme-dot" style="background:${hex}"></span>`).join('')}
+                </span>
+              </button>`
+            }).join('')}
+          </div>
+        </section>
         </div>
       </div>
+      <dialog id="sysRollbackDialog" class="vc-confirm-dialog" dir="${isAr ? 'rtl' : 'ltr'}" aria-labelledby="sysRollbackDialogTitle">
+        <h1 id="sysRollbackDialogTitle">${isAr ? 'تأكيد الرجوع إلى الإصدار السابق' : 'Confirm Rollback to Previous Port'}</h1>
+        <ul class="vc-confirm-dialog-list">
+          <li>${isAr ? `سيتم حفظ نسخة احتياطية فورية من ملفات الحفظ في ملف ${bdi('.zip')} وضمان عدم استبدال تقدمك الأحدث.` : 'Your latest saves are backed up automatically to a timestamped .zip and kept active (newer progress is never masked).'}</li>
+          <li>${isAr ? `لن يتم حذف ${bdi('Game Files')} أو ${bdi('SavesVault')} أو ${bdi('bindings.ini')} أو كاش ${bdi('cache-v08')} — يمكنك العودة لـ ${bdi('v3')} في أي وقت.` : 'Game Files, SavesVault, bindings.ini, and cache-v08 stay 100% untouched — you can return to v3 anytime.'}</li>
+          <li>${isAr ? `سيتم تشغيل ${bdi(rollbackStatus?.portExe ?? 'DukkanGamesPort.exe')} وإغلاق مشغّل ${bdi('v3')}.` : `Launches ${bdi(rollbackStatus?.portExe ?? 'DukkanGamesPort.exe')} cleanly and closes Launcher v3.`}</li>
+        </ul>
+        <label class="vc-confirm-dialog-check">
+          <input type="checkbox" id="sysRollbackShortcutsChk" ${rollbackRestoreShortcuts ? 'checked' : ''} />
+          <span>${isAr ? `إعادة توجيه اختصارات سطح المكتب وقائمة ابدأ إلى ${bdi('DukkanGamesPort.exe')} (لن يحذفها إلغاء تثبيت ${bdi('v3')} لاحقاً)` : 'Restore Desktop & Start Menu shortcuts to DukkanGamesPort.exe (safe even if you later uninstall v3)'}</span>
+        </label>
+        <form method="dialog" class="vc-confirm-dialog-actions">
+          <button type="submit" value="cancel" class="vc-btn vc-btn-ghost vc-btn-sm" autofocus>${isAr ? 'إلغاء' : 'Cancel'}</button>
+          <button type="submit" value="confirm" class="vc-btn vc-btn-primary vc-btn-sm">${isAr ? 'نعم، ارجع وشغّل الإصدار السابق' : 'Yes, Roll Back & Launch'}</button>
+        </form>
+      </dialog>
     `
 
     container.querySelectorAll<HTMLButtonElement>('[data-open-folder]').forEach((btn) => {
@@ -643,6 +798,198 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
       }
     })
 
+    container.querySelector('#sysEnsureEngine')?.addEventListener('click', async () => {
+      if (engineBusy || busy) return
+      engineBusy = true
+      engineProgressMsg = ''
+      engineProgressPct = 10
+      render()
+      try {
+        const res = await invoke<EngineEnsureResult>('engine_ensure_installed', {
+          config: ctx.config,
+          forceUpdate: true,
+        })
+        if (res?.ready && res.exePath) {
+          const boot = await invoke<{ config?: typeof ctx.config }>('bootstrap').catch(() => null)
+          if (boot?.config) {
+            ctx.setConfig(boot.config)
+          } else {
+            ctx.setConfig({
+              ...ctx.config,
+              paths: {
+                ...ctx.config.paths,
+                larpExe: res.exePath,
+                cacheDir: res.cacheDir || ctx.config.paths.cacheDir,
+              },
+            })
+            await ctx.saveConfig().catch(() => undefined)
+          }
+          const verTag = res.version ? ` v${res.version}` : ''
+          engineInfo = isAr
+            ? `تم تحديث وتوثيق المحرك${verTag} في ${res.exePath}`
+            : `Engine${verTag} verified & updated at ${res.exePath}`
+          notify(isAr ? `تم تحديث المحرك${verTag} بنجاح!` : `Engine${verTag} updated & verified!`)
+        } else {
+          notify(isAr ? 'تعذّر تحديث المحرك.' : 'Could not update engine.', true)
+        }
+      } catch (e) {
+        notify(String(e), true)
+      } finally {
+        engineBusy = false
+        engineProgressMsg = ''
+        engineProgressPct = null
+        if (!disposed) render()
+      }
+    })
+
+    const rollbackDialog = container.querySelector<HTMLDialogElement>('#sysRollbackDialog')
+    container.querySelector('#sysOpenRollbackDialog')?.addEventListener('click', () => {
+      if (!rollbackStatus?.available || rollbackBusy || busy) return
+      if (rollbackDialog && typeof rollbackDialog.showModal === 'function') {
+        rollbackDialog.returnValue = ''
+        rollbackDialog.showModal()
+      }
+    })
+
+    container.querySelector<HTMLInputElement>('#sysRollbackShortcutsChk')?.addEventListener('change', (ev) => {
+      rollbackRestoreShortcuts = (ev.currentTarget as HTMLInputElement).checked
+    })
+
+    rollbackDialog?.addEventListener('close', () => {
+      const choice = rollbackDialog.returnValue
+      rollbackDialog.returnValue = ''
+      if (choice !== 'confirm' || rollbackBusy || disposed) return
+      void (async () => {
+        rollbackBusy = true
+        render()
+        try {
+          const res = await invoke<RollbackResult>('rollback_to_previous_port', {
+            options: {
+              restoreShortcuts: rollbackRestoreShortcuts,
+              launchNow: true,
+            },
+          })
+          const warnTail = res.warnings.length > 0 ? ` (${res.warnings.join('; ')})` : ''
+          notify(
+            isAr
+              ? `تم تشغيل الإصدار السابق بنجاح وحفظ نسخة احتياطية للحفظ${warnTail}.`
+              : `Previous port launched and saves backed up${warnTail}.`,
+          )
+        } catch (e) {
+          notify(String(e), true)
+        } finally {
+          rollbackBusy = false
+          if (!disposed) render()
+        }
+      })()
+    })
+
+    container.querySelector('#sysRollbackBackupSaves')?.addEventListener('click', () => {
+      container.querySelector<HTMLButtonElement>('#sysBackupSaves')?.click()
+    })
+
+    container.querySelector('#sysOpenRollbackGuide')?.addEventListener('click', () => {
+      void invoke('open_link', { name: 'rollback-guide' })
+        .catch(() => invoke('open_external_url', { url: 'https://dukkangames.com/launcher-guide#rollback' }))
+        .catch((e) => notify(String(e), true))
+    })
+
+    container.querySelector('#sysOpenPrevReleases')?.addEventListener('click', () => {
+      void invoke('open_link', { name: 'previous-port-releases' })
+        .catch(() => invoke('open_external_url', { url: 'https://github.com/Lhbsh12/dukkangames-port/releases/latest' }))
+        .catch((e) => notify(String(e), true))
+    })
+
+    container.querySelector('#sysCheckLauncherUpdate')?.addEventListener('click', async () => {
+      launcherUpdateBusy = true
+      render()
+      try {
+        launcherUpdate = await invoke<SetupSelfUpdateInfo>('check_setup_update')
+        notify(
+          launcherUpdate.updateAvailable
+            ? (isAr ? `يتوفر تحديث للمشغّل: v${launcherUpdate.latestVersion}` : `Launcher update available: v${launcherUpdate.latestVersion}`)
+            : (isAr ? `المشغّل محدّث (v${launcherUpdate.currentVersion}).` : `Launcher is up to date (v${launcherUpdate.currentVersion}).`),
+        )
+      } catch (e) {
+        notify(String(e), true)
+      } finally {
+        launcherUpdateBusy = false
+        if (!disposed) render()
+      }
+    })
+
+    container.querySelector('#sysInstallLauncherUpdate')?.addEventListener('click', async () => {
+      if (!launcherUpdate?.updateAvailable || !launcherUpdate.verifiedSignature) return
+      launcherUpdateBusy = true
+      render()
+      try {
+        const didUpdate = await invoke<boolean>('install_setup_update')
+        if (!didUpdate) {
+          notify(isAr ? 'المشغّل محدّث بالفعل.' : 'Launcher is already up to date.')
+        }
+      } catch (e) {
+        notify(String(e), true)
+      } finally {
+        launcherUpdateBusy = false
+        if (!disposed) render()
+      }
+    })
+
+    container.querySelector('#sysCheckGameUpdate')?.addEventListener('click', async () => {
+      if (!ctx.config.paths.gameDir) {
+        notify(isAr ? 'حدد مجلد اللعبة أولاً.' : 'Set your game folder first.', true)
+        return
+      }
+      busy = true
+      render()
+      try {
+        gameUpdate = await invoke<GameUpdateStatus>('check_game_update', { gameDir: ctx.config.paths.gameDir })
+        notify(
+          gameUpdate.updateAvailable
+            ? (isAr ? `يتوفر تحديث لبيانات اللعبة: ${gameUpdate.latestVersion}` : `Game data update available: ${gameUpdate.latestVersion}`)
+            : (isAr ? 'بيانات اللعبة محدثة.' : 'Game data is up to date.'),
+        )
+      } catch (e) {
+        notify(String(e), true)
+      } finally {
+        busy = false
+        if (!disposed) render()
+      }
+    })
+
+    container.querySelector('#sysLaunchSetupUpdater')?.addEventListener('click', async () => {
+      if (!ctx.config.paths.gameDir) return
+      try {
+        const launched = await invoke<boolean>('launch_setup_updater', { gameDir: ctx.config.paths.gameDir })
+        if (!launched) {
+          await invoke('open_link', { name: 'guide' })
+            .catch(() => invoke('open_link', { name: 'dukkan-support' }))
+            .catch(() => invoke('open_external_url', { url: 'https://dukkangames.com/launcher-guide' }))
+        }
+      } catch (e) {
+        notify(String(e), true)
+      }
+    })
+
+    container.querySelectorAll<HTMLButtonElement>('[data-sys-theme]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const preset = normalizeThemePreset(btn.dataset.sysTheme)
+        const prev = ctx.config.theme
+        const nextTheme = { ...ctx.config.theme, preset }
+        ctx.setConfig({ ...ctx.config, theme: nextTheme })
+        applyThemeToDocument(nextTheme)
+        render()
+        try {
+          await ctx.saveConfig()
+          notify(isAr ? `تم تفعيل المظهر: ${THEME_META[preset].ar}` : `Theme applied: ${THEME_META[preset].en}`)
+        } catch (e) {
+          ctx.setConfig({ ...ctx.config, theme: prev })
+          applyThemeToDocument(prev)
+          notify(String(e), true)
+        }
+      })
+    })
+
     container.querySelector('#sysOpenWizard')?.addEventListener('click', () => void ctx.switchAppMode('wizard'))
 
     container.querySelector('#sysWhatsNew')?.addEventListener('click', () => {
@@ -711,15 +1058,30 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
       return
     }
     unlistenRt = rtListener
-    const [actRes, steamRes, rtRes] = await Promise.allSettled([
+    const engListener = await listen<{ stage?: string; bytes?: number; total?: number; message?: string }>('engine-install-progress', (ev) => {
+      if (disposed || !ev.payload) return
+      engineProgressMsg = ev.payload.message || ev.payload.stage || ''
+      if (ev.payload.total && ev.payload.total > 0 && typeof ev.payload.bytes === 'number') {
+        engineProgressPct = Math.min(100, Math.round((ev.payload.bytes / ev.payload.total) * 100))
+      }
+      if (engineBusy) render()
+    }).catch(() => null)
+    if (disposed) {
+      engListener?.()
+      return
+    }
+    unlistenEngine = engListener
+    const [actRes, steamRes, rtRes, rbRes] = await Promise.allSettled([
       invoke<ActivationStatus>('activation_status'),
       invoke<SteamStatus>('steam_status'),
       invoke<Package[]>('runtime_status', { larpExe: ctx.config.paths.larpExe }),
+      invoke<PreviousPortRollbackStatus>('previous_port_rollback_status'),
     ])
     if (disposed) return
     if (actRes.status === 'fulfilled') activation = actRes.value
     if (steamRes.status === 'fulfilled') steam = steamRes.value
     if (rtRes.status === 'fulfilled') runtimes = rtRes.value
+    if (rbRes.status === 'fulfilled') rollbackStatus = rbRes.value
     render()
   })()
 
@@ -728,6 +1090,10 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
     if (unlistenRt) {
       unlistenRt()
       unlistenRt = null
+    }
+    if (unlistenEngine) {
+      unlistenEngine()
+      unlistenEngine = null
     }
   }
 }

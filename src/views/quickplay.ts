@@ -54,8 +54,8 @@ const normalizeArabicMode = (raw?: string | null): ArabicMode => {
   return 'off'
 }
 
-const TIER_OPTIONS: Array<{ id: Exclude<LmbPresetId, 'custom'>; en: string; ar: string }> = [
-  { id: 'ultra_low_6gb', en: 'Ultra-Low · 6 GB', ar: 'منخفض جداً · 6 GB' },
+const TIER_OPTIONS: Array<{ id: Exclude<LmbPresetId, 'custom'>; en: string; ar: string; detail?: string }> = [
+  { id: 'ultra_low_6gb', en: 'Ultra-Low · 6 GB', ar: 'منخفض جداً · 6 GB', detail: '6 GB · 40 FPS · FG 2x · 1080p' },
   { id: 'low_spec_8gb', en: 'Low-Spec · 8 GB', ar: 'مواصفات اقتصادية · 8 GB' },
   { id: 'series_s', en: 'Xbox Series S', ar: 'Xbox Series S' },
   { id: 'series_x', en: 'Xbox Series X', ar: 'Xbox Series X' },
@@ -201,7 +201,7 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
       fgSel.innerHTML = choices
         .map(
           (fg) =>
-            `<option value="${fg}"${current === fg ? ' selected' : ''}>${esc(frameGenLabel(fg, hw, currentFgBackend(), isAr, currentPipelineFgBackend()))}</option>`,
+            `<option value="${esc(fg)}"${current === fg ? ' selected' : ''}>${esc(frameGenLabel(fg, hw, currentFgBackend(), isAr, currentPipelineFgBackend()))}</option>`,
         )
         .join('')
       fgSel.value = current
@@ -211,7 +211,7 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
       const choices = allowedResolutions(hw, 'quick')
       const current = currentResValue()
       resSel.innerHTML = choices
-        .map((r) => `<option value="${r}"${current === r ? ' selected' : ''}>${r}</option>`)
+        .map((r) => `<option value="${esc(r)}"${current === r ? ' selected' : ''}>${esc(r)}</option>`)
         .join('')
       resSel.value = current
     }
@@ -691,8 +691,11 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
             <select class="qp-select" id="qpTierSelect">
               <option value="custom" disabled hidden${tierId === 'custom' ? ' selected' : ''}>${isAr ? 'مخصص (يدوي)' : 'Custom (Manual)'}</option>
               ${TIER_OPTIONS.map(
-                (opt) =>
-                  `<option value="${opt.id}"${tierId === opt.id ? ' selected' : ''}>${recommendedTier === opt.id ? '★ ' : ''}${esc(isAr ? opt.ar : opt.en)}</option>`,
+                (opt) => {
+                  const base = isAr ? opt.ar : opt.en
+                  const text = opt.detail ? `${base} (${opt.detail})` : base
+                  return `<option value="${opt.id}"${tierId === opt.id ? ' selected' : ''}>${recommendedTier === opt.id ? '★ ' : ''}${esc(text)}</option>`
+                },
               ).join('')}
             </select>
           </label>

@@ -71,10 +71,13 @@ fn list_drives(required_bytes: Option<u64>) -> Vec<DriveInfo> {
 #[tauri::command]
 fn derive_target_layout(selected_path: String) -> serde_json::Value {
     let (gta_root, game_dir, port_dir) = derive_gta6_layout(&selected_path);
+    let (engine_dir, cache_dir) = dukkan_setup::preflight::derive_engine_and_cache_dirs(&gta_root);
     serde_json::json!({
         "gtaRoot": gta_root,
         "gameDir": game_dir,
         "portDir": port_dir,
+        "engineDir": engine_dir,
+        "cacheDir": cache_dir,
     })
 }
 
@@ -279,7 +282,7 @@ async fn run_preflight(
                 }
                 probe_urls.truncate(4);
             } else {
-                // Before Step 3 activation, probe the public manifest endpoint so Step 2 doesn't hit 401 on protected /data/* files.
+                // Before Step 2 activation, probe the public manifest endpoint so Step 1 doesn't hit 401 on protected /data/* files.
                 probe_urls.push(url.to_owned());
             }
         }
@@ -610,9 +613,9 @@ fn finalize_port_config(
         let _ = write_port_portable_launcher_config(&dir, gpath);
         let Some(candidate) = detect_installed_port(&dir) else {
             return Err(if language.eq_ignore_ascii_case("ar") {
-                "لم يتم العثور على مشغّل دكّان الألعاب بورت في مجلد التثبيت. ارجع للخطوة 5 لإعادة التثبيت.".to_owned()
+                "لم يتم العثور على مشغّل دكّان الألعاب بورت في مجلد التثبيت. ارجع للخطوة 3 لإعادة التثبيت.".to_owned()
             } else {
-                "DukkanGames Port launcher was not found in the install folder. Re-run Step 5 first.".to_owned()
+                "DukkanGames Port launcher was not found in the install folder. Re-run Step 3 first.".to_owned()
             });
         };
         std::process::Command::new(&candidate)
@@ -697,18 +700,20 @@ fn load_custom_wallpaper(path: String) -> Result<String, String> {
     dukkan_setup::load_custom_wallpaper_data_uri(Path::new(&path))
 }
 
-fn resolve_active_cache_dir(base: &Path) -> Option<PathBuf> {
-    if let Ok(doc) = dukkan_setup::lmb_settings::load_doc(base) {
-        if let Some(meta_dir) = doc
-            .get("meta", "cache_dir")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-        {
-            let resolved = dukkan_setup::config::resolve_v07_cache_dir(&meta_dir);
-            if dukkan_setup::config::validate_path("cacheDir", &resolved).is_ok() {
-                return Some(resolved);
+fn resolve_active_cache_dir(base: &Path, runtime_root: &Path) -> Option<PathBuf> {
+    for lmb_root in [runtime_root, base] {
+        if let Ok(doc) = dukkan_setup::lmb_settings::load_doc(lmb_root) {
+            if let Some(meta_dir) = doc
+                .get("meta", "cache_dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+            {
+                let resolved = dukkan_setup::config::resolve_v07_cache_dir(&meta_dir);
+                if dukkan_setup::config::validate_path("cacheDir", &resolved).is_ok() {
+                    return Some(resolved);
+                }
             }
         }
     }
@@ -732,13 +737,13 @@ fn storage_scan(
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| state.base.clone());
+    let cfg = dukkan_setup::config::Config::load(&state.base)
+        .unwrap_or_else(|_| dukkan_setup::config::Config::initial(&state.base));
+    let runtime_root = dukkan_setup::config::resolve_runtime_root(&state.base, &cfg);
     let game_running = state.runner.is_running();
     let download_active = state.op_lock.is_active(dukkan_setup::ops_lock::OpKind::Download);
-    let active_cache_dir = resolve_active_cache_dir(&base);
-    let game_dir = dukkan_setup::config::Config::load(&state.base)
-        .ok()
-        .map(|c| c.paths.game_dir)
-        .filter(|p| !p.as_os_str().is_empty());
+    let active_cache_dir = resolve_active_cache_dir(&base, &runtime_root);
+    let game_dir = (!cfg.paths.game_dir.as_os_str().is_empty()).then_some(cfg.paths.game_dir);
     Ok(dukkan_setup::storage::scan_reclaimable_storage(
         &base,
         game_running,
@@ -771,13 +776,13 @@ fn storage_clean(
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| state.base.clone());
+    let cfg = dukkan_setup::config::Config::load(&state.base)
+        .unwrap_or_else(|_| dukkan_setup::config::Config::initial(&state.base));
+    let runtime_root = dukkan_setup::config::resolve_runtime_root(&state.base, &cfg);
     let game_running = state.runner.is_running();
     let download_active = state.op_lock.is_active(dukkan_setup::ops_lock::OpKind::Download);
-    let active_cache_dir = resolve_active_cache_dir(&base);
-    let game_dir = dukkan_setup::config::Config::load(&state.base)
-        .ok()
-        .map(|c| c.paths.game_dir)
-        .filter(|p| !p.as_os_str().is_empty());
+    let active_cache_dir = resolve_active_cache_dir(&base, &runtime_root);
+    let game_dir = (!cfg.paths.game_dir.as_os_str().is_empty()).then_some(cfg.paths.game_dir);
     Ok(dukkan_setup::storage::clean_reclaimable_storage(
         &base,
         game_running,
@@ -870,15 +875,80 @@ fn copy_missing_or_newer_dir(src: &Path, dst: &Path) -> std::io::Result<usize> {
     Ok(copied)
 }
 
+const GTA_SHORTCUT_MARKER: &str = "gta-shortcut-ensured.v1";
+
+fn should_ensure_gta_shortcut(
+    base_dir: &Path,
+    migrated_this_boot: bool,
+    onboarding_completed: bool,
+    appdata: Option<&Path>,
+) -> bool {
+    if base_dir.join(GTA_SHORTCUT_MARKER).is_file() {
+        return false;
+    }
+    let roaming_migrated = appdata.is_some_and(|a| {
+        a.join("com.dukkangames.port")
+            .join("bridge-prefs.migrated.json")
+            .is_file()
+    });
+    migrated_this_boot
+        || onboarding_completed
+        || base_dir.join("migration-receipt.json").is_file()
+        || base_dir.join("pre-v3-backup").is_dir()
+        || base_dir.join("bridge-prefs.migrated.json").is_file()
+        || roaming_migrated
+}
+
+fn ensure_gta_shortcut_once_with<F>(base_dir: &Path, should_run: bool, ensure_fn: F) -> bool
+where
+    F: FnOnce() -> anyhow::Result<Vec<String>>,
+{
+    if !should_run || base_dir.join(GTA_SHORTCUT_MARKER).is_file() {
+        return false;
+    }
+    match ensure_fn() {
+        Ok(paths) if !paths.is_empty() => {
+            if let Err(err) = dukkan_setup::activation::atomic_write_bytes(
+                &base_dir.join(GTA_SHORTCUT_MARKER),
+                b"1\n",
+            ) {
+                eprintln!("[startup] could not write {GTA_SHORTCUT_MARKER}: {err:#}");
+            }
+            true
+        }
+        Ok(_) => {
+            eprintln!(
+                "[startup] Grand Theft Auto VI Desktop shortcut was not confirmed; will retry next launch"
+            );
+            false
+        }
+        Err(err) => {
+            eprintln!("[startup] failed ensuring Grand Theft Auto VI shortcut: {err:#}");
+            false
+        }
+    }
+}
+
 fn run_unified_boot_migrator(
     base_dir: &Path,
     cli: &dukkan_setup::installer::CliArgs,
-) {
+) -> bool {
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    run_unified_boot_migrator_with_appdata(base_dir, cli, appdata.as_deref())
+}
+
+fn run_unified_boot_migrator_with_appdata(
+    base_dir: &Path,
+    cli: &dukkan_setup::installer::CliArgs,
+    appdata: Option<&Path>,
+) -> bool {
     let roaming_prefs = appdata
-        .as_ref()
         .map(|a| a.join("com.dukkangames.port").join("bridge-prefs.json"));
     let roaming_prefs_exists = roaming_prefs.as_ref().is_some_and(|p| p.is_file());
+    let existing_cfg_present = dukkan_setup::Config::read_saved(base_dir)
+        .ok()
+        .flatten()
+        .is_some();
     let existing_cfg = dukkan_setup::Config::load(base_dir).ok();
     let onboarding_done = existing_cfg.as_ref().is_some_and(|c| c.onboarding_completed);
 
@@ -908,17 +978,48 @@ fn run_unified_boot_migrator(
         || roaming_prefs_exists
         || auto_legacy_dir.is_some();
     if !should_run {
-        return;
+        return false;
     }
 
     let mut items_migrated: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut source_version: Option<String> = None;
     let mut source_dir_path = cli.migrate_from.clone().or(auto_legacy_dir);
+    let mut backup_done = false;
+    let mut prefs_set_cache_dir = false;
 
     let mut cfg = existing_cfg.unwrap_or_else(|| dukkan_setup::Config::initial(base_dir));
 
-    if let Some(ref src_dir) = source_dir_path {
+    let dest_prefs = base_dir.join("bridge-prefs.json");
+    let pre_import_prefs = if let Some(ref src_dir) = source_dir_path {
+        let p = src_dir.join("bridge-prefs.json");
+        p.is_file().then_some(p)
+    } else {
+        None
+    }
+    .or_else(|| roaming_prefs.clone().filter(|p| p.is_file()))
+    .or_else(|| dest_prefs.is_file().then(|| dest_prefs.clone()));
+    let prefs_val = pre_import_prefs
+        .as_ref()
+        .and_then(|pf| std::fs::read(pf).ok())
+        .and_then(|bytes| {
+            let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            serde_json::from_slice::<serde_json::Value>(stripped).ok()
+        });
+    if source_dir_path.is_none()
+        && let Some(ref val) = prefs_val
+        && let Some(sd) = val["port_install_dir"].as_str().filter(|s| !s.trim().is_empty())
+    {
+        let cand = PathBuf::from(sd);
+        if cand.is_dir() && !dukkan_setup::storage::has_reparse_component(&cand) {
+            source_dir_path = Some(cand);
+        }
+    }
+
+    if let Some(ref src_dir) = source_dir_path
+        && !backup_done
+    {
+        backup_done = true;
         if let Err(err) = dukkan_setup::installer::create_pre_v3_backup(src_dir, base_dir) {
             warnings.push(format!("Backup warning: {err:#}"));
         } else {
@@ -926,10 +1027,9 @@ fn run_unified_boot_migrator(
         }
     }
 
-    let dest_prefs = base_dir.join("bridge-prefs.json");
     let imported_prefs = dukkan_setup::installer::import_bridge_prefs(
         source_dir_path.as_deref(),
-        appdata.as_deref(),
+        appdata,
         &dest_prefs,
     )
     .unwrap_or(false);
@@ -939,8 +1039,10 @@ fn run_unified_boot_migrator(
         roaming_prefs.clone().filter(|p| p.is_file())
     };
     if let Some(pf) = prefs_file_to_read {
-        if let Ok(raw) = std::fs::read_to_string(&pf)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        if let Ok(raw) = std::fs::read(&pf)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(
+                raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw),
+            )
         {
             if imported_prefs || roaming_prefs_exists || cli.consume_bridge_prefs {
                 items_migrated.push("bridge-prefs.json".to_owned());
@@ -956,6 +1058,15 @@ fn run_unified_boot_migrator(
                     source_dir_path = Some(cand);
                 }
             }
+            if let Some(ref src_dir) = source_dir_path
+                && !backup_done
+            {
+                if let Err(err) = dukkan_setup::installer::create_pre_v3_backup(src_dir, base_dir) {
+                    warnings.push(format!("Backup warning: {err:#}"));
+                } else {
+                    items_migrated.push("pre-v3-backup".to_owned());
+                }
+            }
             if let Some(g) = val["game_dir"].as_str().filter(|s| !s.trim().is_empty()) {
                 cfg.paths.game_dir = PathBuf::from(g);
             }
@@ -965,6 +1076,7 @@ fn run_unified_boot_migrator(
             if let Some(c) = val["cache_dir"].as_str().filter(|s| !s.trim().is_empty()) {
                 cfg.paths.cache_dir =
                     dukkan_setup::config::resolve_v07_cache_dir(Path::new(c));
+                prefs_set_cache_dir = true;
             }
             if let Some(am) = val["arabic_mode"].as_str().filter(|s| !s.trim().is_empty()) {
                 cfg.arabic_mode = dukkan_setup::arabic_mod::normalize_mode(am);
@@ -991,18 +1103,38 @@ fn run_unified_boot_migrator(
     }
 
     if let Some(ref src_dir) = source_dir_path {
+        let mut legacy_data_dir_cand: Option<PathBuf> = None;
         if let Ok(Some(legacy_cfg)) = dukkan_setup::Config::read_saved(src_dir) {
             if cfg.paths.game_dir.as_os_str().is_empty() && !legacy_cfg.paths.game_dir.as_os_str().is_empty() {
                 cfg.paths.game_dir = legacy_cfg.paths.game_dir;
             }
-            if cfg.paths.data_dir.as_os_str().is_empty() && !legacy_cfg.paths.data_dir.as_os_str().is_empty() {
-                cfg.paths.data_dir = legacy_cfg.paths.data_dir;
+            if !legacy_cfg.paths.data_dir.as_os_str().is_empty() {
+                legacy_data_dir_cand = Some(legacy_cfg.paths.data_dir);
             }
-            if cfg.paths.cache_dir.as_os_str().is_empty() && !legacy_cfg.paths.cache_dir.as_os_str().is_empty() {
+            if ((!existing_cfg_present && !prefs_set_cache_dir) || cfg.paths.cache_dir.as_os_str().is_empty())
+                && !legacy_cfg.paths.cache_dir.as_os_str().is_empty()
+            {
                 cfg.paths.cache_dir = dukkan_setup::config::resolve_v07_cache_dir(&legacy_cfg.paths.cache_dir);
             }
         }
         if src_dir != base_dir {
+            let current_has_saves = cfg.paths.data_dir.is_dir()
+                && dukkan_setup::pcsetup::has_saved_game_data(&cfg.paths.data_dir);
+            if !current_has_saves {
+                let mut data_candidates = Vec::with_capacity(2);
+                if let Some(ld) = legacy_data_dir_cand {
+                    data_candidates.push(ld);
+                }
+                data_candidates.push(src_dir.join("data"));
+                if let Some(chosen_data) = data_candidates.into_iter().find(|p| {
+                    p.is_dir()
+                        && !dukkan_setup::storage::has_reparse_component(p)
+                        && dukkan_setup::pcsetup::has_saved_game_data(p)
+                }) {
+                    cfg.paths.data_dir = chosen_data;
+                    items_migrated.push("data".to_owned());
+                }
+            }
             for fname in ["lmb.toml", "bindings.ini", "controls.ini", "activation-receipt.json"] {
                 if copy_missing_or_newer_file(&src_dir.join(fname), &base_dir.join(fname)).unwrap_or(false) {
                     items_migrated.push(fname.to_owned());
@@ -1015,7 +1147,7 @@ fn run_unified_boot_migrator(
             }
         }
     }
-    if let Some(ref a) = appdata {
+    if let Some(a) = appdata {
         let rr = a.join("com.dukkangames.port").join("activation-receipt.json");
         if copy_missing_or_newer_file(&rr, &base_dir.join("activation-receipt.json")).unwrap_or(false)
             && !items_migrated.contains(&"activation-receipt.json".to_owned())
@@ -1065,6 +1197,7 @@ fn run_unified_boot_migrator(
             &encoded,
         );
     }
+    true
 }
 
 #[tauri::command]
@@ -1114,7 +1247,9 @@ fn migration_status(state: State<'_, dukkan_setup::Launcher>) -> MigrationStatus
 struct EngineEnsureResult {
     ready: bool,
     exe_path: Option<String>,
+    cache_dir: Option<String>,
     source: Option<String>,
+    version: Option<String>,
 }
 
 #[tauri::command]
@@ -1122,6 +1257,7 @@ async fn engine_ensure_installed(
     app: AppHandle,
     state: State<'_, dukkan_setup::Launcher>,
     config: Option<dukkan_setup::config::Config>,
+    force_update: Option<bool>,
 ) -> Result<EngineEnsureResult, String> {
     if state.runner.busy() {
         return Err("Close GTA VI before installing or updating the engine.".to_owned());
@@ -1134,26 +1270,37 @@ async fn engine_ensure_installed(
 
     let launcher_bg = state.inner().clone();
     let app_bg = app.clone();
+    let force_update = force_update.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || -> Result<EngineEnsureResult, String> {
         let cfg = config
             .or_else(|| dukkan_setup::Config::load(&launcher_bg.base).ok())
             .unwrap_or_else(|| dukkan_setup::Config::initial(&launcher_bg.base));
         let configured = cfg.paths.larp_exe.clone();
-        let mut roots: Vec<PathBuf> = vec![launcher_bg.base.clone()];
-        if let Some(parent) = configured.parent() {
-            if !parent.as_os_str().is_empty() {
-                roots.push(parent.to_path_buf());
-            }
+        let configured_in_legacy = configured
+            .parent()
+            .is_some_and(dukkan_setup::config::is_legacy_port_dir);
+
+        // Search ONLY v3-owned engine locations — NEVER attach to or overwrite a legacy
+        // DukkanGamesPort.exe directory so rollback stays 100% intact.
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(sibling) = dukkan_setup::config::sibling_engine_dir_for_game(&cfg.paths.game_dir)
+        {
+            roots.push(sibling);
         }
-        if !cfg.paths.data_dir.as_os_str().is_empty() {
-            roots.push(cfg.paths.data_dir.clone());
+        if let Some(parent) = configured.parent()
+            && !parent.as_os_str().is_empty()
+            && !configured_in_legacy
+        {
+            roots.push(parent.to_path_buf());
         }
-        if let Some(parent) = cfg.paths.game_dir.parent() {
-            if !parent.as_os_str().is_empty() {
-                roots.push(parent.join("DukkanGames Port"));
-            }
+        roots.push(launcher_bg.base.join("engine"));
+        if !dukkan_setup::config::is_legacy_port_dir(&launcher_bg.base) {
+            roots.push(launcher_bg.base.clone());
         }
-        let mut found: Option<PathBuf> = if !configured.as_os_str().is_empty() && configured.is_file()
+
+        let mut found: Option<PathBuf> = if !configured.as_os_str().is_empty()
+            && configured.is_file()
+            && !configured_in_legacy
         {
             Some(configured.clone())
         } else {
@@ -1164,29 +1311,64 @@ async fn engine_ensure_installed(
             found = dukkan_setup::engine_mgr::find_installed_engine(&root_refs);
         }
 
-        if let Some(ref exe) = found {
-            if dukkan_setup::engine_mgr::is_v3_compatible_engine(exe) {
-                if cfg.paths.larp_exe != *exe {
-                    let _io = dukkan_setup::port_commands::lock_unpoisoned(&launcher_bg.settings_io);
-                    let mut saved = dukkan_setup::Config::load(&launcher_bg.base)
-                        .unwrap_or_else(|_| cfg.clone());
+        if !force_update
+            && let Some(ref exe) = found
+            && dukkan_setup::engine_mgr::is_v3_compatible_engine(exe)
+        {
+            let existing_ver = exe
+                .parent()
+                .and_then(|p| std::fs::read_to_string(p.join(dukkan_setup::engine_mgr::ENGINE_META_FILE)).ok())
+                .and_then(|raw| dukkan_setup::engine_mgr::parse_engine_meta(&raw).ok())
+                .map(|m| m.version);
+            let resolved_cache_dir = {
+                let _io = dukkan_setup::port_commands::lock_unpoisoned(&launcher_bg.settings_io);
+                let mut saved = dukkan_setup::Config::load(&launcher_bg.base)
+                    .unwrap_or_else(|_| cfg.clone());
+                let mut dirty = false;
+                if saved.paths.game_dir.as_os_str().is_empty()
+                    && !cfg.paths.game_dir.as_os_str().is_empty()
+                {
+                    saved.paths.game_dir = cfg.paths.game_dir.clone();
+                    dirty = true;
+                }
+                if saved.paths.larp_exe != *exe {
                     saved.paths.larp_exe = exe.clone();
+                    dirty = true;
+                }
+                let before_cache = saved.paths.cache_dir.clone();
+                if let Some(parent) = exe.parent() {
+                    let _ = dukkan_setup::port_commands::maybe_relocate_shader_cache(parent, &mut saved);
+                }
+                if dukkan_setup::config::norm_path_key(&saved.paths.cache_dir)
+                    != dukkan_setup::config::norm_path_key(&before_cache)
+                {
+                    dirty = true;
+                }
+                if dirty {
                     let _ = saved.save(&launcher_bg.base);
                 }
-                return Ok(EngineEnsureResult {
-                    ready: true,
-                    exe_path: Some(exe.to_string_lossy().into_owned()),
-                    source: Some("existing".to_owned()),
-                });
-            }
+                (!saved.paths.cache_dir.as_os_str().is_empty())
+                    .then(|| saved.paths.cache_dir.to_string_lossy().into_owned())
+            };
+            return Ok(EngineEnsureResult {
+                ready: true,
+                exe_path: Some(exe.to_string_lossy().into_owned()),
+                cache_dir: resolved_cache_dir,
+                source: Some("existing".to_owned()),
+                version: existing_ver,
+            });
         }
 
+        // Fresh installs place DukkanGamesEngine.exe + cache-v08 in `<GTA 6>\DukkanGames Engine`
+        // (outside `Game Files`, inside the GTA 6 main folder on SSD) so C: stays lightweight.
         let dest_dir = found
             .as_deref()
             .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|p| !p.as_os_str().is_empty() && !dukkan_setup::config::is_legacy_port_dir(p))
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| launcher_bg.base.join("engine"));
+            .unwrap_or_else(|| {
+                dukkan_setup::config::preferred_engine_dir(&launcher_bg.base, &cfg.paths.game_dir)
+            });
         let client = reqwest::blocking::Client::builder()
             .https_only(true)
             .connect_timeout(Duration::from_secs(15))
@@ -1195,7 +1377,7 @@ async fn engine_ensure_installed(
             .build()
             .map_err(|e| format!("Failed to build engine HTTP client: {e}"))?;
         let app_for_evt = app_bg.clone();
-        let (installed_exe, _meta) =
+        let (installed_exe, meta) =
             dukkan_setup::engine_mgr::install_verified_engine(&client, &dest_dir, move |stage, bytes, total, msg| {
                 let _ = app_for_evt.emit(
                     "engine-install-progress",
@@ -1208,15 +1390,29 @@ async fn engine_ensure_installed(
                 );
             })
             .map_err(|e| format!("{e:#}"))?;
-        {
+        // Carry over an initial lmb.toml from base if the new engine folder doesn't have one yet.
+        let base_lmb = launcher_bg.base.join("lmb.toml");
+        let dest_lmb = dest_dir.join("lmb.toml");
+        if base_lmb.is_file() && !dest_lmb.exists() && !dukkan_setup::storage::has_reparse_component(&dest_dir) {
+            let _ = std::fs::copy(&base_lmb, &dest_lmb);
+        }
+        let resolved_cache_dir = {
             let _io = dukkan_setup::port_commands::lock_unpoisoned(&launcher_bg.settings_io);
             let mut saved = dukkan_setup::Config::load(&launcher_bg.base)
                 .unwrap_or_else(|_| cfg.clone());
+            if saved.paths.game_dir.as_os_str().is_empty()
+                && !cfg.paths.game_dir.as_os_str().is_empty()
+            {
+                saved.paths.game_dir = cfg.paths.game_dir.clone();
+            }
             saved.paths.larp_exe = installed_exe.clone();
+            let _ = dukkan_setup::port_commands::maybe_relocate_shader_cache(&dest_dir, &mut saved);
             saved
                 .save(&launcher_bg.base)
                 .map_err(|e| format!("Saving engine path failed: {e:#}"))?;
-        }
+            (!saved.paths.cache_dir.as_os_str().is_empty())
+                .then(|| saved.paths.cache_dir.to_string_lossy().into_owned())
+        };
         let source = if found.is_some() {
             "upgraded"
         } else {
@@ -1225,7 +1421,9 @@ async fn engine_ensure_installed(
         Ok(EngineEnsureResult {
             ready: true,
             exe_path: Some(installed_exe.to_string_lossy().into_owned()),
+            cache_dir: resolved_cache_dir,
             source: Some(source.to_owned()),
+            version: Some(meta.version),
         })
     })
     .await
@@ -1242,6 +1440,7 @@ async fn engine_check_update(
             .try_acquire(dukkan_setup::ops_lock::OpKind::EngineUpdate)
             .map_err(|c| format!("Cannot check engine update while {} is active", c.blocked_by.label()))?;
         let client = reqwest::blocking::Client::builder()
+            .https_only(true)
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
@@ -1287,7 +1486,7 @@ fn main() {
     }
 
     let base_dir = dukkan_setup::installer::default_port_install_dir();
-    run_unified_boot_migrator(&base_dir, &cli);
+    let migrated_this_boot = run_unified_boot_migrator(&base_dir, &cli);
     let webview_dir = dukkan_setup::config::webview_user_data_dir(&base_dir);
     let unified_state = dukkan_setup::Launcher::new(base_dir.clone());
 
@@ -1384,8 +1583,29 @@ fn main() {
                 }
             }
             if let Ok(exe) = std::env::current_exe() {
-                if let Ok(icon) = dukkan_setup::installer::ensure_game_icon_extracted(&setup_base) {
-                    let _ = dukkan_setup::steam::migrate_legacy_port_shortcuts(&exe, &icon);
+                match dukkan_setup::installer::ensure_game_icon_extracted(&setup_base) {
+                    Ok(icon) => {
+                        if let Err(err) = dukkan_setup::steam::migrate_legacy_port_shortcuts(&exe, &icon) {
+                            eprintln!("[startup] Steam shortcut migration skipped: {err:#}");
+                        }
+                        let onboarding_done = dukkan_setup::Config::load(&setup_base)
+                            .is_ok_and(|c| c.onboarding_completed);
+                        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+                        let should_ensure = should_ensure_gta_shortcut(
+                            &setup_base,
+                            migrated_this_boot,
+                            onboarding_done,
+                            appdata.as_deref(),
+                        );
+                        ensure_gta_shortcut_once_with(&setup_base, should_ensure, || {
+                            dukkan_setup::installer::ensure_gta_quickplay_shortcut(&exe, &icon)
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[startup] could not extract game-icon.ico (will retry shortcut next launch): {err:#}"
+                        );
+                    }
                 }
             }
             if let Some(cfg) = app.config().app.windows.first() {
@@ -1481,6 +1701,7 @@ fn main() {
             dukkan_setup::port_commands::lmb_apply_preset,
             dukkan_setup::port_commands::lmb_set_values,
             dukkan_setup::port_commands::lmb_reset_to_recommended,
+            dukkan_setup::port_commands::lmb_config_fit,
             dukkan_setup::port_commands::shader_prep_status,
             dukkan_setup::port_commands::runtime_status,
             dukkan_setup::port_commands::install_runtimes,
@@ -1498,11 +1719,6 @@ fn main() {
             dukkan_setup::port_commands::export_profile,
             dukkan_setup::port_commands::import_profile,
             dukkan_setup::port_commands::is_experimental_unlocked,
-            dukkan_setup::port_commands::check_channel_release,
-            dukkan_setup::port_commands::switch_release_channel,
-            dukkan_setup::port_commands::classic_rollback_status,
-            dukkan_setup::port_commands::confirm_new_port_upgrade,
-            dukkan_setup::port_commands::rollback_to_classic_port,
             dukkan_setup::port_commands::check_game_update,
             dukkan_setup::port_commands::launch_setup_updater,
             dukkan_setup::port_commands::open_logs,
@@ -1518,6 +1734,8 @@ fn main() {
             dukkan_setup::port_commands::open_whatsapp_reset,
             dukkan_setup::port_commands::backup_saves,
             dukkan_setup::port_commands::restore_saves,
+            dukkan_setup::port_commands::previous_port_rollback_status,
+            dukkan_setup::port_commands::rollback_to_previous_port,
             dukkan_setup::mods::mods_list,
             dukkan_setup::mods::mods_set_all_off,
             dukkan_setup::mods::mods_open_folder,
@@ -1531,7 +1749,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_launch_mode;
+    use super::{
+        GTA_SHORTCUT_MARKER, ensure_gta_shortcut_once_with, resolve_launch_mode,
+        run_unified_boot_migrator_with_appdata, should_ensure_gta_shortcut,
+    };
 
     #[test]
     fn resolve_launch_mode_respects_flags_and_onboarding() {
@@ -1541,5 +1762,159 @@ mod tests {
         assert_eq!(resolve_launch_mode(true, false, true), "quick-play");
         assert_eq!(resolve_launch_mode(false, true, true), "wizard");
         assert_eq!(resolve_launch_mode(false, true, false), "wizard");
+    }
+
+    #[test]
+    fn boot_migrator_creates_pre_v3_backup_from_bridge_prefs_port_install_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let base_dir = root.path().join("unified-base");
+        let legacy_dir = root.path().join("legacy-port");
+        let appdata = root.path().join("appdata");
+        let roaming = appdata.join("com.dukkangames.port");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(legacy_dir.join("data/7952987A/saves")).unwrap();
+        std::fs::create_dir_all(&roaming).unwrap();
+
+        // Untouched classic-backup in base_dir must remain byte-exact.
+        std::fs::create_dir_all(base_dir.join("classic-backup")).unwrap();
+        std::fs::write(base_dir.join("classic-backup/keep.txt"), b"classic-ok").unwrap();
+
+        std::fs::write(legacy_dir.join("bindings.ini"), b"[keys]\njump = Space\n").unwrap();
+        std::fs::write(legacy_dir.join("lmb.toml"), b"[ui]\nperf_overlay = \"mini\"\n").unwrap();
+        std::fs::write(legacy_dir.join("data/7952987A/saves/slot1.sav"), b"save-data").unwrap();
+        let prefs = serde_json::json!({
+            "from_version": "v0.8.0-dukkangames.7",
+            "port_install_dir": legacy_dir.to_string_lossy(),
+        });
+        std::fs::write(
+            roaming.join("bridge-prefs.json"),
+            serde_json::to_vec(&prefs).unwrap(),
+        )
+        .unwrap();
+
+        let cli = dukkan_setup::installer::CliArgs {
+            consume_bridge_prefs: true,
+            ..Default::default()
+        };
+        let ran = run_unified_boot_migrator_with_appdata(&base_dir, &cli, Some(&appdata));
+        assert!(ran);
+
+        let backup_dir = base_dir.join("pre-v3-backup");
+        assert!(backup_dir.is_dir(), "pre-v3-backup must be created from bridge-prefs port_install_dir");
+        assert_eq!(
+            std::fs::read(backup_dir.join("bindings.ini")).unwrap(),
+            b"[keys]\njump = Space\n"
+        );
+        assert_eq!(
+            std::fs::read(backup_dir.join("lmb.toml")).unwrap(),
+            b"[ui]\nperf_overlay = \"mini\"\n"
+        );
+        assert_eq!(
+            std::fs::read(base_dir.join("classic-backup/keep.txt")).unwrap(),
+            b"classic-ok"
+        );
+        assert!(roaming.join("bridge-prefs.migrated.json").is_file());
+        let saved_cfg = dukkan_setup::Config::read_saved(&base_dir).unwrap().unwrap();
+        assert_eq!(saved_cfg.paths.data_dir, legacy_dir.join("data"));
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(base_dir.join("migration-receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["itemsMigrated"].as_array().unwrap().iter().filter(|v| v.as_str() == Some("pre-v3-backup")).count(), 1);
+    }
+
+    #[test]
+    fn should_ensure_gta_shortcut_triggers_on_migration_signals_and_respects_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("base");
+        let appdata = root.path().join("appdata");
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert!(!should_ensure_gta_shortcut(&base, false, false, Some(&appdata)));
+        assert!(should_ensure_gta_shortcut(&base, true, false, Some(&appdata)));
+        assert!(should_ensure_gta_shortcut(&base, false, true, Some(&appdata)));
+
+        std::fs::write(base.join("migration-receipt.json"), b"{}").unwrap();
+        assert!(should_ensure_gta_shortcut(&base, false, false, Some(&appdata)));
+        std::fs::remove_file(base.join("migration-receipt.json")).unwrap();
+
+        std::fs::create_dir_all(base.join("pre-v3-backup")).unwrap();
+        assert!(should_ensure_gta_shortcut(&base, false, false, Some(&appdata)));
+        std::fs::remove_dir_all(base.join("pre-v3-backup")).unwrap();
+
+        std::fs::write(base.join("bridge-prefs.migrated.json"), b"{}").unwrap();
+        assert!(should_ensure_gta_shortcut(&base, false, false, Some(&appdata)));
+        std::fs::remove_file(base.join("bridge-prefs.migrated.json")).unwrap();
+
+        let roaming = appdata.join("com.dukkangames.port");
+        std::fs::create_dir_all(&roaming).unwrap();
+        std::fs::write(roaming.join("bridge-prefs.migrated.json"), b"{}").unwrap();
+        assert!(should_ensure_gta_shortcut(&base, false, false, Some(&appdata)));
+
+        std::fs::write(base.join(GTA_SHORTCUT_MARKER), b"1\n").unwrap();
+        assert!(!should_ensure_gta_shortcut(&base, true, true, Some(&appdata)));
+    }
+
+    #[test]
+    fn gta_shortcut_marker_written_only_after_confirmed_success_and_skips_when_present() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        let marker = base.join(GTA_SHORTCUT_MARKER);
+
+        // Error does not write marker (will retry next launch).
+        assert!(!ensure_gta_shortcut_once_with(&base, true, || {
+            Err(anyhow::anyhow!("transient failure"))
+        }));
+        assert!(!marker.exists());
+
+        // Empty Ok does not write marker (Desktop shortcut not confirmed).
+        assert!(!ensure_gta_shortcut_once_with(&base, true, || Ok(Vec::new())));
+        assert!(!marker.exists());
+
+        // Confirmed Ok writes marker.
+        assert!(ensure_gta_shortcut_once_with(&base, true, || {
+            Ok(vec![r"C:\Users\Test\Desktop\Grand Theft Auto VI.lnk".to_owned()])
+        }));
+        assert!(marker.is_file());
+
+        // Present marker skips invocation so manual user deletion is respected.
+        let mut called = false;
+        assert!(!ensure_gta_shortcut_once_with(&base, true, || {
+            called = true;
+            Ok(vec!["unexpected".to_owned()])
+        }));
+        assert!(!called);
+    }
+
+    #[test]
+    fn boot_migrator_inherits_legacy_cfg_custom_data_and_cache_dirs_without_bridge_prefs() {
+        let root = tempfile::tempdir().unwrap();
+        let base_dir = root.path().join("v3-base");
+        let legacy_dir = root.path().join("legacy-v070");
+        let custom_data = root.path().join("custom-saves");
+        let custom_cache = root.path().join("custom-cache").join("cache-v08");
+        let appdata = root.path().join("appdata");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(legacy_dir.join("data")).unwrap();
+        std::fs::create_dir_all(custom_data.join("7952987A/saves")).unwrap();
+        std::fs::create_dir_all(&custom_cache).unwrap();
+        std::fs::create_dir_all(&appdata).unwrap();
+        std::fs::write(custom_data.join("7952987A/saves/slot1.sav"), b"custom-save").unwrap();
+        std::fs::write(legacy_dir.join("DukkanGamesPort.exe"), b"legacy-bin").unwrap();
+
+        let mut legacy_cfg = dukkan_setup::Config::initial(&legacy_dir);
+        legacy_cfg.paths.data_dir = custom_data.clone();
+        legacy_cfg.paths.cache_dir = custom_cache.clone();
+        legacy_cfg.save(&legacy_dir).unwrap();
+
+        let cli = dukkan_setup::installer::CliArgs {
+            migrate_from: Some(legacy_dir.clone()),
+            ..Default::default()
+        };
+        assert!(run_unified_boot_migrator_with_appdata(&base_dir, &cli, Some(&appdata)));
+        let saved_cfg = dukkan_setup::Config::read_saved(&base_dir).unwrap().unwrap();
+        assert_eq!(saved_cfg.paths.data_dir, custom_data);
+        assert_eq!(saved_cfg.paths.cache_dir, custom_cache);
     }
 }

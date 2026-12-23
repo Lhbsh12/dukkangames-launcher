@@ -756,6 +756,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_LASTING_PIPELINES",
+    "LARP_LOW_MEMORY",
     "LARP_HOST_RAM_FLOOR_MB",
     "LARP_DISPLAY_MODE",
     "LARP_HDR",
@@ -845,6 +846,40 @@ fn should_default_subrender_workers_8(logical_cores: usize) -> bool {
     logical_cores >= 12
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_HW_OVERRIDE: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+fn current_hw_cores_and_ram() -> (usize, u64) {
+    #[cfg(test)]
+    if let Some(pair) = TEST_HW_OVERRIDE.with(|cell| cell.get()) {
+        return pair;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let ram = crate::lmb_settings::total_ram_mib();
+    (cores, ram)
+}
+
+fn apply_lmb_overrides(child: &mut Command, doc: &larp_settings_core::toml::LmbDoc) {
+    for (raw_key, raw_val) in doc.section("overrides") {
+        let key = raw_key.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            continue;
+        }
+        let val = raw_val
+            .scalar_text()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if val.is_empty() {
+            child.env_remove(&key);
+        } else {
+            child.env(&key, val);
+        }
+    }
+}
+
 fn should_force_mfg_off_for_hw(
     hw: &crate::hardware::Hardware,
     doc: &larp_settings_core::toml::LmbDoc,
@@ -868,6 +903,26 @@ fn prepare_play_command(
     hw: &crate::hardware::Hardware,
     doc: &larp_settings_core::toml::LmbDoc,
     mod_plan: &crate::mods::ModLaunchPlan,
+) -> Result<(Command, bool)> {
+    prepare_play_command_with_ram(
+        config,
+        root,
+        base,
+        hw,
+        doc,
+        mod_plan,
+        crate::lmb_settings::total_ram_mib(),
+    )
+}
+
+fn prepare_play_command_with_ram(
+    config: &Config,
+    root: &Path,
+    base: &Path,
+    hw: &crate::hardware::Hardware,
+    doc: &larp_settings_core::toml::LmbDoc,
+    mod_plan: &crate::mods::ModLaunchPlan,
+    ram_mib: u64,
 ) -> Result<(Command, bool)> {
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
@@ -943,8 +998,13 @@ fn prepare_play_command(
         child.env("LARP_SUBRENDER_WORKERS", "8");
     }
 
-    if should_allow_mimalloc_large_pages(crate::lmb_settings::total_ram_mib()) {
+    if should_allow_mimalloc_large_pages(ram_mib) {
         child.env("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1");
+    }
+    if crate::lmb_settings::is_low_memory_for_ram(doc, ram_mib) {
+        child
+            .env("LARP_LOW_MEMORY", "1")
+            .env("LARP_HOST_RAM_FLOOR_MB", "512");
     }
 
     let effective = resolve_effective_pipeline_for_play(root, doc, hw);
@@ -1086,22 +1146,7 @@ fn prepare_play_command(
     }
 
     // Apply user [overrides] from lmb.toml LAST (empty value removes the key).
-    for (raw_key, raw_val) in doc.section("overrides") {
-        let key = raw_key.trim().to_ascii_uppercase();
-        if key.is_empty() {
-            continue;
-        }
-        let val = raw_val
-            .scalar_text()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        if val.is_empty() {
-            child.env_remove(&key);
-        } else {
-            child.env(&key, val);
-        }
-    }
+    apply_lmb_overrides(&mut child, doc);
 
     let effective_console = crate::lmb_settings::effective_console_for_doc(doc);
     let lmb_path = crate::lmb_settings::lmb_toml_path(root);
@@ -1177,23 +1222,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
 
     config::validate_path("gameDir", &paths.game_dir)?;
-    let lmb_meta_cache_dir = {
-        let lmb_path = root.join("lmb.toml");
-        if lmb_path.is_file() {
-            fs::read_to_string(&lmb_path)
-                .ok()
-                .map(|text| larp_settings_core::toml::LmbDoc::parse(&text))
-                .and_then(|doc| {
-                    doc.get("meta", "cache_dir")
-                        .and_then(larp_settings_core::toml::LmbValue::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                })
-        } else {
-            None
-        }
-    };
+    let lmb_doc = crate::lmb_settings::load_doc(root).unwrap_or_default();
+    let lmb_meta_cache_dir = lmb_doc
+        .get("meta", "cache_dir")
+        .and_then(larp_settings_core::toml::LmbValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let effective_cache_raw = lmb_meta_cache_dir.unwrap_or_else(|| paths.cache_dir.clone());
     if !effective_cache_raw.as_os_str().is_empty() {
         config::validate_path("cacheDir", &effective_cache_raw)?;
@@ -1240,9 +1275,21 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         if paths.data_dir.is_absolute() {
             child.env("LARP_DATA_DIR", &paths.data_dir);
         }
+        let (logical_cores, ram_mib) = current_hw_cores_and_ram();
+        if crate::lmb_settings::is_low_memory_for_ram(&lmb_doc, ram_mib) {
+            child
+                .env("LARP_LOW_MEMORY", "1")
+                .env("LARP_HOST_RAM_FLOOR_MB", "512");
+        }
+        if launch.subrender_workers == 0 && should_default_subrender_workers_8(logical_cores) {
+            child.env("LARP_SUBRENDER_WORKERS", "8");
+        } else if launch.subrender_workers > 0 {
+            child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+        }
         if launch.prepare_mode != "balanced"
             || std::env::var_os(USER_WARP_ENV).is_some_and(|v| v == "1")
         {
+            apply_lmb_overrides(&mut child, &lmb_doc);
             return Ok(child);
         }
     } else {
@@ -1435,7 +1482,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         apply_unmanaged_user_launch_env(&mut child, config);
     }
     if launch.subrender_workers == 0 {
-        child.env_remove("LARP_SUBRENDER_WORKERS");
+        let (logical_cores, _) = current_hw_cores_and_ram();
+        if !(kind == Kind::Shaders && should_default_subrender_workers_8(logical_cores)) {
+            child.env_remove("LARP_SUBRENDER_WORKERS");
+        }
     } else {
         child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
     }
@@ -1586,6 +1636,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
     }
     if kind == Kind::Shaders {
+        apply_lmb_overrides(&mut child, &lmb_doc);
         return Ok(child);
     }
 
@@ -3673,6 +3724,134 @@ mod tests {
         assert!(!should_allow_mimalloc_large_pages(0));
         assert!(!should_allow_mimalloc_large_pages(16_384));
         assert!(should_allow_mimalloc_large_pages(32_768));
+
+        // Low-memory emits LARP_LOW_MEMORY=1 & LARP_HOST_RAM_FLOOR_MB=512, respecting [overrides].
+        let mut low_doc = larp_settings_core::toml::LmbDoc::new();
+        low_doc.set("graphics", "low_memory", "on");
+        let (cmd_low, _) = prepare_play_command_with_ram(
+            &config,
+            &root,
+            &base,
+            &hw_3070,
+            &low_doc,
+            &crate::mods::ModLaunchPlan::Vanilla,
+            32_768,
+        )
+        .unwrap();
+        let low_envs: std::collections::HashMap<_, _> = cmd_low
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(low_envs.get("LARP_LOW_MEMORY").map(String::as_str), Some("1"));
+        assert_eq!(
+            low_envs.get("LARP_HOST_RAM_FLOOR_MB").map(String::as_str),
+            Some("512")
+        );
+
+        let mut override_doc = low_doc.clone();
+        override_doc.set("overrides", "LARP_HOST_RAM_FLOOR_MB", "1024");
+        let (cmd_ovr, _) = prepare_play_command_with_ram(
+            &config,
+            &root,
+            &base,
+            &hw_3070,
+            &override_doc,
+            &crate::mods::ModLaunchPlan::Vanilla,
+            32_768,
+        )
+        .unwrap();
+        let ovr_envs: std::collections::HashMap<_, _> = cmd_ovr
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(
+            ovr_envs.get("LARP_HOST_RAM_FLOOR_MB").map(String::as_str),
+            Some("1024")
+        );
+
+        let mut off_doc = larp_settings_core::toml::LmbDoc::new();
+        off_doc.set("graphics", "low_memory", "off");
+        let (cmd_off, _) = prepare_play_command_with_ram(
+            &config,
+            &root,
+            &base,
+            &hw_3070,
+            &off_doc,
+            &crate::mods::ModLaunchPlan::Vanilla,
+            8_192,
+        )
+        .unwrap();
+        let off_envs: std::collections::HashMap<_, _> = cmd_off
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert!(!off_envs.contains_key("LARP_LOW_MEMORY"));
+        assert!(!off_envs.contains_key("LARP_HOST_RAM_FLOOR_MB"));
+    }
+
+    #[test]
+    fn shaders_prepare_reads_lmb_low_memory_and_core_count_before_early_return() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("port");
+        let game = temp.path().join("game");
+        let data = temp.path().join("data");
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(root.join("DukkanGamesEngine.exe"), b"exe").unwrap();
+        fs::write(game.join(GAME_EXE), b"game").unwrap();
+        fs::write(
+            root.join("lmb.toml"),
+            "[graphics]\nlow_memory = \"on\"\n",
+        )
+        .unwrap();
+
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("DukkanGamesEngine.exe"),
+                data_dir: data,
+                cache_dir: cache,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.prepare_mode = "full".into();
+
+        TEST_HW_OVERRIDE.with(|cell| cell.set(Some((12, 32_768))));
+        let cmd_12 = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        TEST_HW_OVERRIDE.with(|cell| cell.set(None));
+        let envs_12: std::collections::HashMap<_, _> = cmd_12
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs_12.get("LARP_LOW_MEMORY").map(String::as_str), Some("1"));
+        assert_eq!(
+            envs_12.get("LARP_HOST_RAM_FLOOR_MB").map(String::as_str),
+            Some("512")
+        );
+        assert_eq!(
+            envs_12.get("LARP_SUBRENDER_WORKERS").map(String::as_str),
+            Some("8")
+        );
+
+        // 8-core CPU with low_memory = "off" and 32 GB RAM must omit both.
+        fs::write(
+            root.join("lmb.toml"),
+            "[graphics]\nlow_memory = \"off\"\n",
+        )
+        .unwrap();
+        TEST_HW_OVERRIDE.with(|cell| cell.set(Some((8, 32_768))));
+        let cmd_8 = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        TEST_HW_OVERRIDE.with(|cell| cell.set(None));
+        let envs_8: std::collections::HashMap<_, _> = cmd_8
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert!(!envs_8.contains_key("LARP_LOW_MEMORY"));
+        assert!(!envs_8.contains_key("LARP_HOST_RAM_FLOOR_MB"));
+        assert!(!envs_8.contains_key("LARP_SUBRENDER_WORKERS"));
     }
 
     #[test]

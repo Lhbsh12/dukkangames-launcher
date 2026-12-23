@@ -318,6 +318,8 @@ pub struct UserProfile {
     pub active_profile: Option<String>,
     pub launcher: ProfileLauncherSettings,
     pub settings_ini: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lmb_toml: Option<String>,
     pub menu_style_ini: Option<String>,
     pub bindings_ini: Option<String>,
     pub app_prefs: Option<ProfileAppPrefs>,
@@ -341,6 +343,7 @@ impl Default for UserProfile {
             active_profile: None,
             launcher: ProfileLauncherSettings::default(),
             settings_ini: None,
+            lmb_toml: None,
             menu_style_ini: None,
             bindings_ini: None,
             app_prefs: None,
@@ -670,6 +673,7 @@ fn canonical_optimized_profile(
             ..ProfileLauncherSettings::default()
         },
         settings_ini: Some(settings_ini),
+        lmb_toml: None,
         menu_style_ini: None,
         bindings_ini: None,
         app_prefs: None,
@@ -689,6 +693,7 @@ fn matches_canonical_profile(existing: &UserProfile, canonical: &UserProfile) ->
         && existing.active_profile == canonical.active_profile
         && existing.launcher == canonical.launcher
         && existing.settings_ini == canonical.settings_ini
+        && existing.lmb_toml == canonical.lmb_toml
         && existing.menu_style_ini == canonical.menu_style_ini
         && existing.bindings_ini == canonical.bindings_ini
         && existing.app_prefs == canonical.app_prefs
@@ -848,12 +853,28 @@ fn capture_profile(
     created_at: String,
     include_keybinds: bool,
 ) -> UserProfile {
+    capture_profile_with_port_root(base, config, id, name, created_at, include_keybinds, None)
+}
+
+fn capture_profile_with_port_root(
+    base: &Path,
+    config: &Config,
+    id: String,
+    name: String,
+    created_at: String,
+    include_keybinds: bool,
+    port_root: Option<&Path>,
+) -> UserProfile {
     let data_dir = &config.paths.data_dir;
     let settings_ini = if !data_dir.as_os_str().is_empty() {
         read_optional_utf8(&settings::path(data_dir)).map(|text| filter_settings_ini(&text))
     } else {
         None
     };
+    let lmb_toml = port_root.and_then(|root| {
+        let path = crate::lmb_settings::lmb_toml_path(root);
+        read_optional_utf8(&path)
+    });
     let bindings_ini = if include_keybinds {
         let bindings_path = bindings::resolve_path_with_data(
             &config.paths.bindings,
@@ -881,6 +902,7 @@ fn capture_profile(
         active_profile: None,
         launcher,
         settings_ini,
+        lmb_toml,
         menu_style_ini: None,
         bindings_ini,
         app_prefs: None,
@@ -963,6 +985,17 @@ pub fn save_profile(
     id_opt: Option<&str>,
     include_keybinds: bool,
 ) -> Result<UserProfile> {
+    save_profile_with_port_root(base, config, name, id_opt, include_keybinds, None)
+}
+
+pub fn save_profile_with_port_root(
+    base: &Path,
+    config: &Config,
+    name: &str,
+    id_opt: Option<&str>,
+    include_keybinds: bool,
+    port_root: Option<&Path>,
+) -> Result<UserProfile> {
     let trimmed_name = name.trim();
     ensure!(!trimmed_name.is_empty(), "Profile name cannot be empty");
     let id = match id_opt {
@@ -984,7 +1017,15 @@ pub fn save_profile(
     } else {
         now_timestamp()
     };
-    let profile = capture_profile(base, config, id, trimmed_name.to_owned(), created_at, include_keybinds);
+    let profile = capture_profile_with_port_root(
+        base,
+        config,
+        id,
+        trimmed_name.to_owned(),
+        created_at,
+        include_keybinds,
+        port_root,
+    );
     write_profile_file(&path, &profile)?;
     Ok(profile)
 }
@@ -994,11 +1035,92 @@ enum ActiveProfileUpdate<'a> {
     Restore(Option<String>),
 }
 
+fn migrate_profile_to_lmb_doc(
+    existing_lmb: Option<&str>,
+    profile: &UserProfile,
+) -> Option<larp_settings_core::toml::LmbDoc> {
+    use larp_settings_core::{
+        registry::{RAW_BLOCK_REGISTRY, REGISTRY},
+        toml::{LmbDoc, migrate_in_place},
+    };
+
+    if let Some(raw_toml) = &profile.lmb_toml {
+        let mut doc = LmbDoc::parse(raw_toml);
+        migrate_in_place(&mut doc);
+        return Some(doc);
+    }
+
+    let ini_text = profile.settings_ini.as_deref()?;
+    let sanitized = filter_settings_ini(ini_text);
+    let (_, sections) = parse_ini_sections(&sanitized);
+    let mut doc = existing_lmb.map(LmbDoc::parse).unwrap_or_default();
+
+    for (sec, entries) in sections {
+        for (raw_key, raw_val) in entries {
+            let key_low = raw_key.trim().to_ascii_lowercase();
+            let val = raw_val.trim();
+            if key_low.is_empty() || val.is_empty() || is_forbidden_settings_key(&key_low) {
+                continue;
+            }
+            if RAW_BLOCK_REGISTRY.iter().any(|r| r.key == key_low) {
+                doc.set("raw_block", &key_low, val);
+            } else if let Some(def) = REGISTRY.iter().find(|d| d.key == key_low) {
+                doc.set(def.section, def.key, val);
+            } else if sec == "untested" {
+                doc.set("raw_block", &key_low, val);
+            } else {
+                doc.set("graphics", &key_low, val);
+            }
+        }
+    }
+
+    if let Some(console) = &profile.launcher.console
+        && matches!(console.as_str(), "series-x" | "series-s")
+    {
+        doc.set("meta", "console", console.as_str());
+    }
+    if let Some(res) = &profile.launcher.resolution
+        && !res.is_empty()
+    {
+        let mapped = if res.eq_ignore_ascii_case("default") {
+            "match_monitor"
+        } else {
+            res.as_str()
+        };
+        doc.set("display", "resolution", mapped);
+    }
+    if let Some(preset) = &profile.launcher.dlss_preset
+        && !preset.is_empty()
+    {
+        doc.set("graphics", "dlss_preset", preset.as_str());
+    }
+    if doc.get("graphics", "fg_backend").is_none()
+        && doc.get("graphics", "frame_generator").is_none()
+        && let Some(fg) = &profile.launcher.frame_generator
+        && !fg.is_empty()
+    {
+        doc.set("graphics", "frame_generator", fg.as_str());
+    }
+
+    migrate_in_place(&mut doc);
+    Some(doc)
+}
+
 fn apply_snapshot(
     base: &Path,
     config: &Config,
     profile: &UserProfile,
     active_update: ActiveProfileUpdate<'_>,
+) -> Result<ProfileApplyResult> {
+    apply_snapshot_with_port_root(base, config, profile, active_update, None)
+}
+
+fn apply_snapshot_with_port_root(
+    base: &Path,
+    config: &Config,
+    profile: &UserProfile,
+    active_update: ActiveProfileUpdate<'_>,
+    port_root: Option<&Path>,
 ) -> Result<ProfileApplyResult> {
     let mut live = Config::load(base).unwrap_or_else(|_| config.clone());
     profile.launcher.merge_into(&mut live);
@@ -1028,6 +1150,17 @@ fn apply_snapshot(
         warnings.push("Data directory is not configured; skipped writing INI files.".into());
     }
 
+    if let Some(root) = port_root {
+        let lmb_target = crate::lmb_settings::lmb_toml_path(root);
+        let existing_lmb = read_optional_utf8(&lmb_target);
+        if let Some(doc) = migrate_profile_to_lmb_doc(existing_lmb.as_deref(), profile) {
+            let payload = doc.to_toml();
+            if let Err(err) = atomic_write_bytes(&lmb_target, payload.as_bytes()) {
+                warnings.push(format!("Could not write lmb.toml: {err}"));
+            }
+        }
+    }
+
     let mut applied_keybinds = false;
     if profile.include_keybinds
         && let Some(bindings_text) = &profile.bindings_ini
@@ -1052,24 +1185,40 @@ fn apply_snapshot(
 }
 
 pub fn apply_profile(base: &Path, config: &Config, id: &str) -> Result<ProfileApplyResult> {
+    apply_profile_with_port_root(base, config, id, None)
+}
+
+pub fn apply_profile_with_port_root(
+    base: &Path,
+    config: &Config,
+    id: &str,
+    port_root: Option<&Path>,
+) -> Result<ProfileApplyResult> {
     let valid_id = validate_user_slug(id)?;
     let path = profile_path(base, &valid_id);
     ensure!(path.is_file(), "Profile '{valid_id}' was not found");
     let target = read_profile_file(&path)?;
 
     let live = Config::load(base).unwrap_or_else(|_| config.clone());
-    let mut undo = capture_profile(
+    let mut undo = capture_profile_with_port_root(
         base,
         &live,
         UNDO_SNAPSHOT_ID.into(),
         "Before last profile switch".into(),
         now_timestamp(),
         true,
+        port_root,
     );
     undo.active_profile = live.active_profile.clone();
     write_profile_file(&profile_path(base, UNDO_SNAPSHOT_ID), &undo)?;
 
-    apply_snapshot(base, &live, &target, ActiveProfileUpdate::Set(&target.id))
+    apply_snapshot_with_port_root(
+        base,
+        &live,
+        &target,
+        ActiveProfileUpdate::Set(&target.id),
+        port_root,
+    )
 }
 
 pub fn rename_profile(base: &Path, id: &str, new_name: &str) -> Result<UserProfile> {
@@ -1112,14 +1261,23 @@ pub fn delete_profile(base: &Path, config: &Config, id: &str) -> Result<()> {
 }
 
 pub fn undo_last_switch(base: &Path, config: &Config) -> Result<ProfileApplyResult> {
+    undo_last_switch_with_port_root(base, config, None)
+}
+
+pub fn undo_last_switch_with_port_root(
+    base: &Path,
+    config: &Config,
+    port_root: Option<&Path>,
+) -> Result<ProfileApplyResult> {
     let undo_path = profile_path(base, UNDO_SNAPSHOT_ID);
     ensure!(undo_path.is_file(), "No previous profile switch to undo");
     let snapshot = read_profile_file(&undo_path)?;
-    apply_snapshot(
+    apply_snapshot_with_port_root(
         base,
         config,
         &snapshot,
         ActiveProfileUpdate::Restore(snapshot.active_profile.clone()),
+        port_root,
     )
 }
 
@@ -1697,5 +1855,120 @@ frame_rate = 90
         assert!(merged.contains("frame_rate = 90"));
         assert!(!merged.contains("stale_flag"));
         assert!(!merged.contains("another_stale"));
+    }
+
+    #[test]
+    fn with_port_root_round_trips_lmb_toml_and_migrates_legacy_settings_ini() {
+        let tmp = TempDir::new("lmb-toml-profiles");
+        let base = tmp.path();
+        let port_root = base.join("port");
+        fs::create_dir_all(&port_root).unwrap();
+        let cfg = setup_config(base);
+
+        let initial_toml = "[meta]\nconsole = \"series-s\"\n\n[display]\nframe_rate = 40\n\n[graphics]\nupscaler = \"dlss\"\nupscaler_mode = \"perf\"\nstream_budget = 2304\nvram_limit = \"90\"\n\n[raw_block]\nbvh_quality = \"low\"\nasync_compute_enabled = false\n\n[ui]\nperf_overlay = \"mini\"\n";
+        fs::write(port_root.join("lmb.toml"), initial_toml).unwrap();
+
+        let saved = save_profile_with_port_root(
+            base,
+            &cfg,
+            "6GB Profile",
+            None,
+            false,
+            Some(&port_root),
+        )
+        .unwrap();
+        assert!(saved.lmb_toml.is_some());
+
+        // Overwrite lmb.toml with different settings, then apply saved profile
+        let other_toml = "[meta]\nconsole = \"series-x\"\n\n[display]\nframe_rate = 60\n\n[graphics]\nupscaler_mode = \"native\"\nstream_budget = 0\n\n[ui]\nperf_overlay = \"medium\"\n";
+        fs::write(port_root.join("lmb.toml"), other_toml).unwrap();
+
+        apply_profile_with_port_root(base, &cfg, &saved.id, Some(&port_root)).unwrap();
+        let restored_doc = crate::lmb_settings::load_doc(&port_root).unwrap();
+        assert_eq!(
+            restored_doc.get("meta", "console").and_then(|v| v.as_str()),
+            Some("series-s")
+        );
+        assert_eq!(
+            restored_doc
+                .get("graphics", "stream_budget")
+                .and_then(|v| v.scalar_text())
+                .as_deref(),
+            Some("2304")
+        );
+        assert_eq!(
+            restored_doc
+                .get("raw_block", "bvh_quality")
+                .and_then(|v| v.scalar_text())
+                .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            restored_doc
+                .get("ui", "perf_overlay")
+                .and_then(|v| v.scalar_text())
+                .as_deref(),
+            Some("mini")
+        );
+
+        // Undo restores the pre-switch lmb.toml
+        let after_apply_cfg = Config::load(base).unwrap();
+        undo_last_switch_with_port_root(base, &after_apply_cfg, Some(&port_root)).unwrap();
+        let undone_doc = crate::lmb_settings::load_doc(&port_root).unwrap();
+        assert_eq!(
+            undone_doc.get("meta", "console").and_then(|v| v.as_str()),
+            Some("series-x")
+        );
+        assert_eq!(
+            undone_doc
+                .get("ui", "perf_overlay")
+                .and_then(|v| v.scalar_text())
+                .as_deref(),
+            Some("medium")
+        );
+
+        // Legacy profile (lmb_toml = None, settings_ini = Some) migrates cleanly into lmb.toml
+        let _ = list_profiles(base, &cfg).unwrap();
+        apply_profile_with_port_root(base, &cfg, OPTIMIZED_RTX_20_30_ID, Some(&port_root)).unwrap();
+        let migrated_doc = crate::lmb_settings::load_doc(&port_root).unwrap();
+        assert_eq!(
+            migrated_doc
+                .get("graphics", "fg_backend")
+                .and_then(|v| v.as_str()),
+            Some("xess")
+        );
+        assert_eq!(
+            migrated_doc
+                .get("graphics", "fg_multiplier")
+                .and_then(|v| v.as_str()),
+            Some("2x")
+        );
+        assert_eq!(
+            migrated_doc
+                .get("graphics", "latency_mode")
+                .and_then(|v| v.as_str()),
+            Some("reflex_boost")
+        );
+        assert_eq!(
+            migrated_doc
+                .get("raw_block", "bvh_quality")
+                .and_then(|v| v.scalar_text())
+                .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            migrated_doc
+                .get("raw_block", "async_compute_enabled")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        // Existing [ui] key is preserved across legacy migration
+        assert_eq!(
+            migrated_doc
+                .get("ui", "perf_overlay")
+                .and_then(|v| v.scalar_text())
+                .as_deref(),
+            Some("medium")
+        );
     }
 }

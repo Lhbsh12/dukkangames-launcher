@@ -19,7 +19,7 @@ interface SetupUpdateProgress {
 }
 
 const POPOVER_ID = 'dukkan-update-popover'
-const CURRENT_VERSION = '3.0.2'
+const CURRENT_VERSION = '3.0.3'
 
 const esc = (v: string): string =>
   v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] ?? c))

@@ -385,7 +385,7 @@ pub fn load_port_receipt_for_machine(
 /// Resolves the newest Ed25519-signed activation across Setup cache, Port AppData receipt, and
 /// optional portable install-dir receipt, performing anti-downgrade atomic heals so an older
 /// valid receipt never overwrites a newer one. Returns `(None, Some(prefix))` if only an older
-/// pre-Ed25519 cache exists so Step 3 prompts for a 1-second same-PC refresh.
+/// pre-Ed25519 cache exists so Step 2 prompts for a 1-second same-PC refresh.
 pub fn resolve_verified_activation_with_portable(
     setup_cache_path: &Path,
     port_receipt_path: &Path,

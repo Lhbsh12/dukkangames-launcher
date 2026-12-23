@@ -3,7 +3,7 @@ export const overhaulAr = {
     brand: {
       title: 'دكّان الألعاب',
       subtitle: 'إصدار فايس سيتي',
-      version: 'v3.0.2',
+      version: 'v3.0.3',
     },
     nav: {
       play: 'العب',
@@ -26,7 +26,7 @@ export const overhaulAr = {
       customLabel: 'مخصص',
       ultra_low_6gb: {
         name: 'منخفض جداً · 6 GB',
-        desc: 'وضع توفير VRAM فائق (تخفيض القوام بمستويين وتوليد الإطارات 2x) لكروت 6 GB.',
+        desc: '6 GB · 40 FPS · FG 2x · 1080p — ضبط آمن لذاكرة بطاقات 6 GB.',
       },
       low_spec_8gb: {
         name: 'مواصفات اقتصادية · 8 GB',
@@ -46,7 +46,7 @@ export const overhaulAr = {
       },
       high_end_pc: {
         name: 'حاسوب فائق',
-        desc: 'أقصى جودة بصرية للأجهزة القوية ذات المساحة الكافية في VRAM.',
+        desc: 'أقصى جودة بصرية (يتطلب 16 GB VRAM أو أكثر — اختيار يدوي).',
       },
       custom: {
         name: 'مخصص (يدوي)',

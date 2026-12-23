@@ -190,22 +190,7 @@ struct GitHubRelease {
     #[serde(default)]
     draft: bool,
     #[serde(default)]
-    published_at: Option<String>,
-    #[serde(default)]
     assets: Vec<GitHubAsset>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelReleaseInfo {
-    pub channel: String,
-    pub current_version: String,
-    pub target_tag: String,
-    pub target_version: String,
-    pub available: bool,
-    pub requires_shader_prep: bool,
-    pub summary: String,
-    pub published_at: Option<String>,
 }
 
 fn is_experimental_tag(tag: &str) -> bool {
@@ -837,73 +822,6 @@ pub fn check_for_base(base: &Path) -> Result<UpdateInfo> {
         require_new_cache_headroom,
     ));
     Ok(info)
-}
-
-pub fn check_channel_release_for_base(base: &Path, channel: &str) -> Result<ChannelReleaseInfo> {
-    ensure!(!REPO.is_empty(), "This build has no DukkanGames Port update repository configured.");
-    let norm = channel.trim().to_ascii_lowercase();
-    let (target_tag, target_version, summary, published_at) = match norm.as_str() {
-        "experimental" => {
-            let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
-            let releases = fetch_releases_list(REPO, false, &url)?;
-            let rel = select_latest_experimental_release(&releases)
-                .context("No published experimental release found")?;
-            let tag = rel.tag_name.trim().to_owned();
-            let ver = tag.trim_start_matches(['v', 'V']).to_owned();
-            let sum = rel
-                .name
-                .clone()
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| tag.clone());
-            (tag, ver, sum, rel.published_at.clone())
-        }
-        "stable" => {
-            let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-            let info = match check_release_url(REPO, CURRENT_VERSION, &url, false, UPDATE_PUBLIC_KEY) {
-                Ok(info) => info,
-                Err(api_err) => {
-                    check_via_web_redirect(REPO, CURRENT_VERSION, UPDATE_PUBLIC_KEY).or(Err(api_err))?
-                }
-            };
-            let ver = info.latest_version.trim().trim_start_matches(['v', 'V']).to_owned();
-            let tag = format!("v{ver}");
-            let sum = if info.release_name.trim().is_empty() {
-                tag.clone()
-            } else {
-                info.release_name
-            };
-            (tag, ver, sum, None)
-        }
-        other => bail!("Unknown update channel: {other}"),
-    };
-
-    let (cache_dir_name, receipt_name) = if norm == "experimental" {
-        ("cache-v08", "shader-prep-receipt-v08.json")
-    } else {
-        ("cache-v06", "shader-prep-receipt.json")
-    };
-    let cache_dir = base.join(cache_dir_name);
-    let receipt_file = base.join(receipt_name);
-    let cache_non_empty = cache_dir.is_dir()
-        && fs::read_dir(&cache_dir)
-            .ok()
-            .is_some_and(|mut it| it.next().is_some());
-    let requires_shader_prep = !(cache_non_empty && receipt_file.is_file());
-    let available = !CURRENT_VERSION
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .eq_ignore_ascii_case(&target_version);
-
-    Ok(ChannelReleaseInfo {
-        channel: norm,
-        current_version: CURRENT_VERSION.to_owned(),
-        target_tag,
-        target_version,
-        available,
-        requires_shader_prep,
-        summary,
-        published_at,
-    })
 }
 
 /// Only the configured DukkanGames Port fork repository can supply an update.
@@ -4141,7 +4059,6 @@ mod tests {
             html_url: String::new(),
             prerelease,
             draft,
-            published_at: None,
             assets: Vec::new(),
         };
         let releases = vec![

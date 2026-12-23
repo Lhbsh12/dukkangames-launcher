@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::settings::{self, DEFAULT, SETTINGS};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
+pub const ENGINE_SUBDIR_NAME: &str = "DukkanGames Engine";
 pub const WEBVIEW_USER_DATA_DIR: &str = "webview-v3";
 pub const SUPPORTED_THEME_PRESETS: &[&str] = &["dukkan", "vice-dusk", "leonida-keys", "jason-lucia"];
 
@@ -375,18 +376,18 @@ impl Config {
             })
             .unwrap_or_default();
         let base_engine_dir = base.join("engine");
-        let sibling_port = game_dir.parent().map(|p| p.join("DukkanGames Port"));
+        let sibling_engine = sibling_engine_dir_for_game(&game_dir);
         let larp_exe = [
-            Some(base),
+            sibling_engine.as_deref(),
             Some(base_engine_dir.as_path()),
+            Some(base),
             beside,
             cwd.as_deref(),
-            sibling_port.as_deref(),
             Some(game_dir.as_path()),
         ]
             .into_iter()
             .flatten()
-            .filter(|dir| !dir.as_os_str().is_empty())
+            .filter(|dir| !dir.as_os_str().is_empty() && !is_legacy_port_dir(dir))
             .flat_map(|dir| {
                 [
                     dir.join("DukkanGamesEngine.exe"),
@@ -774,6 +775,182 @@ pub fn resolve_v07_cache_dir(raw: &Path) -> PathBuf {
 /// Compatibility alias until remaining callers switch to `resolve_v07_cache_dir`.
 pub fn resolve_v06_cache_dir(raw: &Path) -> PathBuf {
     resolve_v07_cache_dir(raw)
+}
+
+/// Returns `true` when `dir` is a legacy `DukkanGames Port` installation containing
+/// `DukkanGamesPort.exe` (or legacy launcher binaries), which v3 leaves intact for safe rollback.
+pub fn is_legacy_port_dir(dir: &Path) -> bool {
+    ["DukkanGamesPort.exe", "larp-launcher.exe", "DukkanPort.exe"]
+        .iter()
+        .any(|name| dir.join(name).is_file())
+}
+
+/// Derives `<GTA 6 Main Folder>\DukkanGames Engine` outside `Game Files` from `game_dir`.
+pub fn sibling_engine_dir_for_game(game_dir: &Path) -> Option<PathBuf> {
+    if game_dir.as_os_str().is_empty() || !game_dir.is_absolute() {
+        return None;
+    }
+    let parent = game_dir.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(parent.join(ENGINE_SUBDIR_NAME))
+}
+
+pub fn is_ntfs_volume(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
+        use windows::core::PCWSTR;
+
+        let Some(std::path::Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        let mut root = prefix.as_os_str().to_os_string();
+        root.push("\\");
+        let wide: Vec<u16> = root.encode_wide().chain(Some(0)).collect();
+        let mut fs_buf = vec![0u16; 64];
+        if unsafe {
+            GetVolumeInformationW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                None,
+                None,
+                Some(&mut fs_buf),
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let fs_name = String::from_utf16_lossy(&fs_buf);
+        fs_name.trim_end_matches('\0').trim().eq_ignore_ascii_case("NTFS")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Testable helper selecting `<GTA 6 Main Folder>\DukkanGames Engine` whenever the sibling folder
+/// passes reparse and volume/writability checks, falling back to `<base>\engine`.
+pub fn preferred_engine_dir_with_probe<F>(base: &Path, game_dir: &Path, is_eligible: F) -> PathBuf
+where
+    F: FnOnce(&Path) -> bool,
+{
+    if let Some(sibling) = sibling_engine_dir_for_game(game_dir)
+        && !crate::storage::has_reparse_component(&sibling)
+        && (sibling.join(crate::engine_mgr::ENGINE_EXE_NAME).is_file() || is_eligible(&sibling))
+    {
+        return sibling;
+    }
+    base.join("engine")
+}
+
+/// Selects the recommended install location for `DukkanGamesEngine.exe`, its graphics runtimes,
+/// mods vault, and shader cache: `<GTA 6 Main Folder>\DukkanGames Engine` (outside `Game Files`,
+/// on the customer's game NTFS SSD), falling back to `<base>\engine` if unavailable.
+pub fn preferred_engine_dir(base: &Path, game_dir: &Path) -> PathBuf {
+    use crate::preflight::DriveMediaProvider;
+    preferred_engine_dir_with_probe(base, game_dir, |sibling| {
+        let Some(parent) = sibling.parent() else {
+            return false;
+        };
+        if !is_ntfs_volume(parent) {
+            return false;
+        }
+        if crate::preflight::OsSystemProvider.drive_media_kind(parent)
+            == crate::preflight::DriveMediaKind::Hdd
+        {
+            return false;
+        }
+        if fs::create_dir_all(sibling).is_err() {
+            return false;
+        }
+        crate::installer::probe_dir_writable(sibling)
+    })
+}
+
+/// Normalizes a filesystem path into a case-insensitive Windows comparison key.
+pub fn norm_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    clean
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Resolves the active runtime root (`lmb.toml`, runtimes, mods vault) consistently across all
+/// read-only commands, keeping legacy `DukkanGames Port\` folders untouched for rollback.
+pub fn resolve_runtime_root(base: &Path, config: &Config) -> PathBuf {
+    if !config.paths.larp_exe.as_os_str().is_empty()
+        && let Ok(dir) = crate::process::runtime_dir(&config.paths.larp_exe)
+        && (!is_legacy_port_dir(&dir)
+            || crate::engine_mgr::is_v3_compatible_engine(&config.paths.larp_exe))
+    {
+        return dir;
+    }
+    if let Some(sibling) = sibling_engine_dir_for_game(&config.paths.game_dir)
+        && sibling.is_dir()
+        && !crate::storage::has_reparse_component(&sibling)
+    {
+        return sibling;
+    }
+    let base_engine = base.join("engine");
+    if base_engine.join(crate::engine_mgr::ENGINE_EXE_NAME).is_file() {
+        return base_engine;
+    }
+    base.to_path_buf()
+}
+
+/// Resolves the authoritative v3 runtime root for mutating/install operations (runtimes,
+/// `lmb.toml`, Arabic mod, onboarding). Before `DukkanGamesEngine.exe` is downloaded, this
+/// proactively selects `<GTA 6 Main Folder>\DukkanGames Engine` when eligible so runtimes and
+/// settings are never split across `%LOCALAPPDATA%\DukkanGames\Port` and `DukkanGames Engine`.
+pub fn resolve_runtime_root_for_write(base: &Path, config: &Config) -> PathBuf {
+    if !config.paths.larp_exe.as_os_str().is_empty()
+        && let Ok(dir) = crate::process::runtime_dir(&config.paths.larp_exe)
+        && (!is_legacy_port_dir(&dir)
+            || crate::engine_mgr::is_v3_compatible_engine(&config.paths.larp_exe))
+    {
+        return dir;
+    }
+    if !config.paths.game_dir.as_os_str().is_empty() {
+        let preferred = preferred_engine_dir(base, &config.paths.game_dir);
+        if preferred != base.join("engine") {
+            return preferred;
+        }
+    }
+    resolve_runtime_root(base, config)
+}
+
+/// Testable helper for [`resolve_runtime_root_for_write`] using a caller-supplied eligibility probe.
+pub fn resolve_runtime_root_for_write_with_probe<F>(
+    base: &Path,
+    config: &Config,
+    is_eligible: F,
+) -> PathBuf
+where
+    F: FnOnce(&Path) -> bool,
+{
+    if !config.paths.larp_exe.as_os_str().is_empty()
+        && let Ok(dir) = crate::process::runtime_dir(&config.paths.larp_exe)
+        && (!is_legacy_port_dir(&dir)
+            || crate::engine_mgr::is_v3_compatible_engine(&config.paths.larp_exe))
+    {
+        return dir;
+    }
+    if !config.paths.game_dir.as_os_str().is_empty() {
+        let preferred = preferred_engine_dir_with_probe(base, &config.paths.game_dir, is_eligible);
+        if preferred != base.join("engine") {
+            return preferred;
+        }
+    }
+    resolve_runtime_root(base, config)
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
@@ -1590,5 +1767,59 @@ mod tests {
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.auto_tune_mode, "custom");
         assert_eq!(loaded.hardware_tier, "");
+    }
+
+    #[test]
+    fn sibling_engine_dir_places_engine_outside_game_files_and_skips_legacy_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("appdata-port");
+        let gta = tmp.path().join("GTA 6");
+        let game = gta.join("Game Files");
+        let legacy = gta.join("DukkanGames Port");
+        let engine_dir = gta.join(ENGINE_SUBDIR_NAME);
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("DukkanGamesPort.exe"), b"MZ-legacy").unwrap();
+        fs::write(legacy.join("DukkanGamesEngine.exe"), b"MZ-legacy-eng").unwrap();
+
+        assert_eq!(sibling_engine_dir_for_game(&game), Some(engine_dir.clone()));
+        assert!(is_legacy_port_dir(&legacy));
+        assert!(!is_legacy_port_dir(&engine_dir));
+
+        // Eligible game SSD picks <GTA 6>\DukkanGames Engine; ineligible falls back to <base>\engine.
+        assert_eq!(
+            preferred_engine_dir_with_probe(&base, &game, |_| true),
+            engine_dir
+        );
+        assert_eq!(
+            preferred_engine_dir_with_probe(&base, &game, |_| false),
+            base.join("engine")
+        );
+
+        // Runtime root refuses legacy non-v3 engine inside DukkanGames Port and prefers DukkanGames Engine.
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+        cfg.paths.larp_exe = legacy.join("DukkanGamesEngine.exe");
+        // Even before DukkanGames Engine exists on disk, write operations target the sibling engine dir.
+        assert_eq!(
+            resolve_runtime_root_for_write_with_probe(&base, &cfg, |_| true),
+            engine_dir
+        );
+        // Empty larp_exe on a fresh install also targets sibling engine dir before engine download.
+        let mut fresh_cfg = Config::initial(&base);
+        fresh_cfg.paths.game_dir = cfg.paths.game_dir.clone();
+        fresh_cfg.paths.larp_exe = PathBuf::new();
+        assert_eq!(
+            resolve_runtime_root_for_write_with_probe(&base, &fresh_cfg, |_| true),
+            engine_dir
+        );
+        assert_eq!(
+            resolve_runtime_root_for_write_with_probe(&base, &fresh_cfg, |_| false),
+            base
+        );
+
+        fs::create_dir_all(&engine_dir).unwrap();
+        assert_eq!(resolve_runtime_root(&base, &cfg), engine_dir);
     }
 }

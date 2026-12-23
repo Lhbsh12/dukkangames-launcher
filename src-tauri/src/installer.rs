@@ -950,55 +950,283 @@ fn find_launcher_executable(install_dir: &Path, extracted: &[PathBuf]) -> PathBu
     install_dir.join("DukkanGamesPort.exe")
 }
 
+fn is_legacy_port_exe_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "dukkangamesport.exe" | "larp-launcher.exe" | "dukkanport.exe"
+    )
+}
+
+fn normalize_shortcut_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').replace('/', "\\");
+    trimmed
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&trimmed)
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Returns `true` when an existing `Grand Theft Auto VI.lnk` target should be rewritten
+/// to the current launcher executable (empty, missing on disk, legacy port binary, or an older
+/// `DukkanGamesLauncher.exe` in a different install directory).
+/// Valid unrelated custom user shortcuts are preserved.
+pub fn should_repair_shortcut_target(
+    target_path: &str,
+    target_exists: bool,
+    current_exe: &Path,
+) -> bool {
+    let trimmed = target_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let basename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    if is_legacy_port_exe_name(basename) {
+        return true;
+    }
+    let norm_target = normalize_shortcut_path(trimmed);
+    let norm_current = normalize_shortcut_path(&current_exe.to_string_lossy());
+    if basename.eq_ignore_ascii_case("dukkangameslauncher.exe") && norm_target != norm_current {
+        return true;
+    }
+    if norm_target == norm_current {
+        return !target_exists;
+    }
+    !target_exists
+}
+
+#[cfg(windows)]
+struct ComGuard {
+    should_uninit: bool,
+}
+
+#[cfg(windows)]
+impl ComGuard {
+    fn init() -> Result<Self> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // SAFETY: Initializes COM on the current thread and only balances successful init calls.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self { should_uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self { should_uninit: false })
+        } else {
+            Err(anyhow!("CoInitializeEx failed: 0x{:08x}", hr.0 as u32))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired with a successful CoInitializeEx on this thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn known_folder_path(folder_id: &windows::core::GUID) -> Result<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    // SAFETY: Frees the returned CoTaskMem buffer unconditionally after decoding UTF-16.
+    unsafe {
+        let ptr = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0), None)
+            .context("Resolving Windows Shell known folder path")?;
+        let text = ptr.to_string();
+        CoTaskMemFree(Some(ptr.0.cast()));
+        Ok(PathBuf::from(text?))
+    }
+}
+
+#[cfg(windows)]
+fn has_unexpanded_env_token(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            break;
+        };
+        let token = &after[..end];
+        if !token.is_empty()
+            && !token.contains(['\\', '/', ' ', '\t'])
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'(' | b')' | b'-' | b'.'))
+        {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+#[cfg(windows)]
+fn expand_env_vars_wide(raw: &str) -> (String, bool) {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows::core::PCWSTR;
+    if !raw.contains('%') {
+        return (raw.to_owned(), true);
+    }
+    let wide = to_wide_null(std::ffi::OsStr::new(raw));
+    // SAFETY: Passing valid null-terminated UTF-16 input and sized output slice.
+    let needed = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), None) };
+    if needed == 0 {
+        return (raw.to_owned(), false);
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
+    if written == 0 || written > needed {
+        return (raw.to_owned(), false);
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let expanded = String::from_utf16_lossy(&buf[..end]);
+    let ok = !has_unexpanded_env_token(&expanded);
+    (expanded, ok)
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn write_windows_shortcut_unicode(
+    lnk_path: &Path,
+    target_exe: &Path,
+    args: &str,
+    work_dir: &Path,
+    description: &str,
+    icon_path: &Path,
+) -> Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    if let Some(parent) = lnk_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Creating shortcut parent directory {}", parent.display()))?;
+    }
+    let clean_target = strip_verbatim_prefix(target_exe);
+    let clean_work = strip_verbatim_prefix(work_dir);
+    let clean_icon = strip_verbatim_prefix(icon_path);
+    let lnk_w = to_wide_null(lnk_path.as_os_str());
+    let target_w = to_wide_null(clean_target.as_os_str());
+    let args_w = to_wide_null(std::ffi::OsStr::new(args));
+    let work_w = to_wide_null(clean_work.as_os_str());
+    let desc_w = to_wide_null(std::ffi::OsStr::new(description));
+    let icon_w = to_wide_null(clean_icon.as_os_str());
+
+    // SAFETY: COM is initialized via ComGuard in the caller and all UTF-16 buffers outlive COM calls.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .context("Creating ShellLink COM object")?;
+        link.SetPath(PCWSTR(target_w.as_ptr()))
+            .context("Setting shortcut TargetPath")?;
+        link.SetArguments(PCWSTR(args_w.as_ptr()))
+            .context("Setting shortcut Arguments")?;
+        link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()))
+            .context("Setting shortcut WorkingDirectory")?;
+        link.SetDescription(PCWSTR(desc_w.as_ptr()))
+            .context("Setting shortcut Description")?;
+        link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0)
+            .context("Setting shortcut IconLocation")?;
+        let persist: IPersistFile = link
+            .cast()
+            .context("Querying IPersistFile on ShellLink")?;
+        persist
+            .Save(PCWSTR(lnk_w.as_ptr()), true)
+            .with_context(|| format!("Saving shortcut {}", lnk_path.display()))?;
+    }
+    ensure!(
+        lnk_path.is_file(),
+        "Shortcut was not created: {}",
+        lnk_path.display()
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_windows_shortcut_target_unicode(lnk_path: &Path) -> Result<String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    let lnk_w = to_wide_null(lnk_path.as_os_str());
+    let mut path_buf = vec![0u16; 32_768];
+    // SAFETY: COM is initialized via ComGuard in the caller and buffers outlive COM calls.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .context("Creating ShellLink COM object")?;
+        let persist: IPersistFile = link
+            .cast()
+            .context("Querying IPersistFile on ShellLink")?;
+        persist
+            .Load(PCWSTR(lnk_w.as_ptr()), STGM_READ)
+            .with_context(|| format!("Loading shortcut {}", lnk_path.display()))?;
+        link.GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .with_context(|| format!("Reading TargetPath from {}", lnk_path.display()))?;
+    }
+    let end = path_buf.iter().position(|&c| c == 0).unwrap_or(path_buf.len());
+    Ok(String::from_utf16_lossy(&path_buf[..end]))
+}
+
 #[cfg(windows)]
 pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs};
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let target_str = launcher_exe.to_string_lossy().into_owned();
-    let work_dir = launcher_exe
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let _com = ComGuard::init()?;
+    let work_dir = launcher_exe.parent().unwrap_or_else(|| Path::new("."));
+    let mut created = Vec::new();
+    let mut targets = Vec::new();
 
-    // Use Windows Shell SpecialFolders so OneDrive-redirected Desktops (default on Windows 11)
-    // and localized Start Menu folders receive the visible DukkanGames Port icon!
-    let ps_script = concat!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
-        "$ErrorActionPreference='Stop';",
-        "$w = New-Object -ComObject WScript.Shell;",
-        "$desk = $w.SpecialFolders('Desktop');",
-        "$progs = $w.SpecialFolders('Programs');",
-        "$paths = @();",
-        "if ($desk) { $paths += (Join-Path $desk 'DukkanGames Launcher.lnk'); $oldD = Join-Path $desk 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldD) { Remove-Item -LiteralPath $oldD -Force -ErrorAction SilentlyContinue } };",
-        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'DukkanGames Launcher.lnk'); $oldS = Join-Path $dir 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldS) { Remove-Item -LiteralPath $oldS -Force -ErrorAction SilentlyContinue } };",
-        "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'DukkanGames Launcher'; $s.IconLocation = ($env:DKN_TARGET + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
+    if let Ok(desk) = known_folder_path(&FOLDERID_Desktop) {
+        let old_d = desk.join("Dukkan Port.lnk");
+        if old_d.is_file() {
+            let _ = fs::remove_file(old_d);
+        }
+        targets.push(desk.join("DukkanGames Launcher.lnk"));
+    }
+    if let Ok(progs) = known_folder_path(&FOLDERID_Programs) {
+        let dir = progs.join("Dukkan Games");
+        fs::create_dir_all(&dir)?;
+        let old_s = dir.join("Dukkan Port.lnk");
+        if old_s.is_file() {
+            let _ = fs::remove_file(old_s);
+        }
+        targets.push(dir.join("DukkanGames Launcher.lnk"));
+    }
+    ensure!(
+        !targets.is_empty(),
+        "Could not resolve Desktop or Start Menu folders"
     );
 
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_script,
-        ])
-        .env("DKN_TARGET", &target_str)
-        .env("DKN_WORKDIR", &work_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .context("Creating Windows shortcuts")?;
-
-    let mut created = Vec::new();
-    if output.status.success() {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).exists() {
-                created.push(trimmed.to_owned());
-            }
-        }
+    for lnk in targets {
+        write_windows_shortcut_unicode(
+            &lnk,
+            launcher_exe,
+            "",
+            work_dir,
+            "DukkanGames Launcher",
+            launcher_exe,
+        )?;
+        created.push(lnk.to_string_lossy().into_owned());
     }
     Ok(created)
 }
@@ -1027,63 +1255,258 @@ pub fn ensure_game_icon_extracted(dest_dir: &Path) -> Result<PathBuf> {
     Ok(icon_path)
 }
 
-/// Creates a OneDrive-aware `Grand Theft Auto VI.lnk` quick-play shortcut on Desktop and Start Menu.
+/// Creates a OneDrive- and Unicode-safe `Grand Theft Auto VI.lnk` quick-play shortcut on Desktop and Start Menu.
 #[cfg(windows)]
 pub fn create_gta_quickplay_shortcut(launcher_exe: &Path, icon_path: &Path) -> Result<Vec<String>> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs};
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let target_str = launcher_exe.to_string_lossy().into_owned();
-    let work_dir = launcher_exe
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let icon_str = icon_path.to_string_lossy().into_owned();
-
-    let ps_script = concat!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
-        "$ErrorActionPreference='Stop';",
-        "$w = New-Object -ComObject WScript.Shell;",
-        "$desk = $w.SpecialFolders('Desktop');",
-        "$progs = $w.SpecialFolders('Programs');",
-        "$paths = @();",
-        "if ($desk) { $paths += (Join-Path $desk 'Grand Theft Auto VI.lnk') };",
-        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'Grand Theft Auto VI.lnk') };",
-        "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.Arguments = $env:DKN_ARGS; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'Grand Theft Auto VI'; $s.IconLocation = ($env:DKN_ICON + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
+    let _com = ComGuard::init()?;
+    let work_dir = launcher_exe.parent().unwrap_or_else(|| Path::new("."));
+    let effective_icon = if icon_path.is_file() { icon_path } else { launcher_exe };
+    let mut targets = Vec::new();
+    if let Ok(desk) = known_folder_path(&FOLDERID_Desktop) {
+        targets.push(desk.join("Grand Theft Auto VI.lnk"));
+    }
+    if let Ok(progs) = known_folder_path(&FOLDERID_Programs) {
+        let dir = progs.join("Dukkan Games");
+        fs::create_dir_all(&dir)?;
+        targets.push(dir.join("Grand Theft Auto VI.lnk"));
+    }
+    ensure!(
+        !targets.is_empty(),
+        "Could not resolve Desktop or Start Menu folders"
     );
 
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_script,
-        ])
-        .env("DKN_TARGET", &target_str)
-        .env("DKN_WORKDIR", &work_dir)
-        .env("DKN_ICON", &icon_str)
-        .env("DKN_ARGS", "--quick-play")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .context("Creating Grand Theft Auto VI quick-play shortcuts")?;
-
     let mut created = Vec::new();
-    if output.status.success() {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).exists() {
-                created.push(trimmed.to_owned());
-            }
-        }
+    for lnk in targets {
+        write_windows_shortcut_unicode(
+            &lnk,
+            launcher_exe,
+            "--quick-play",
+            work_dir,
+            "Grand Theft Auto VI",
+            effective_icon,
+        )?;
+        created.push(lnk.to_string_lossy().into_owned());
     }
     Ok(created)
 }
 
 #[cfg(not(windows))]
 pub fn create_gta_quickplay_shortcut(_launcher_exe: &Path, _icon_path: &Path) -> Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
+#[cfg(windows)]
+fn ensure_gta_quickplay_shortcut_in_dirs(
+    desktop_override: Option<&Path>,
+    programs_override: Option<&Path>,
+    launcher_exe: &Path,
+    icon_path: &Path,
+) -> Result<Vec<String>> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs};
+
+    let _com = ComGuard::init()?;
+    let work_dir = launcher_exe.parent().unwrap_or_else(|| Path::new("."));
+    let effective_icon = if icon_path.is_file() { icon_path } else { launcher_exe };
+
+    let desk = match desktop_override {
+        Some(p) => p.to_path_buf(),
+        None => known_folder_path(&FOLDERID_Desktop)
+            .context("Desktop KnownFolder resolved to an invalid path")?,
+    };
+    ensure!(
+        desk.is_dir(),
+        "Desktop directory missing or invalid: {}",
+        desk.display()
+    );
+    let progs = match programs_override {
+        Some(p) => Some(p.to_path_buf()),
+        None => known_folder_path(&FOLDERID_Programs).ok(),
+    };
+
+    let should_rewrite = |lnk: &Path| -> bool {
+        if !lnk.is_file() {
+            return true;
+        }
+        match read_windows_shortcut_target_unicode(lnk) {
+            Ok(raw_target) => {
+                let (expanded, expand_ok) = expand_env_vars_wide(&raw_target);
+                let clean = expanded.trim().trim_matches('"');
+                let exists = if expand_ok {
+                    !clean.is_empty() && Path::new(clean).is_file()
+                } else {
+                    // Guard against clobbering a custom shortcut when %VAR% failed or stayed unexpanded.
+                    // Legacy port binaries and empty targets are still repaired by should_repair_shortcut_target.
+                    true
+                };
+                should_repair_shortcut_target(&expanded, exists, launcher_exe)
+            }
+            // Only self-heal unreadable shortcuts when corrupt/0-byte; avoid clobbering
+            // a valid custom shortcut during a transient lock or permission error.
+            Err(_) => fs::metadata(lnk).is_ok_and(|m| m.len() == 0),
+        }
+    };
+
+    let mut confirmed = Vec::new();
+    let desk_lnk = desk.join("Grand Theft Auto VI.lnk");
+    if should_rewrite(&desk_lnk) {
+        write_windows_shortcut_unicode(
+            &desk_lnk,
+            launcher_exe,
+            "--quick-play",
+            work_dir,
+            "Grand Theft Auto VI",
+            effective_icon,
+        )?;
+    }
+    ensure!(
+        desk_lnk.is_file(),
+        "Desktop shortcut was not created: {}",
+        desk_lnk.display()
+    );
+    confirmed.push(desk_lnk.to_string_lossy().into_owned());
+
+    if let Some(progs_dir) = progs
+        && progs_dir.is_dir()
+    {
+        let sm_dir = progs_dir.join("Dukkan Games");
+        fs::create_dir_all(&sm_dir)?;
+        let sm_lnk = sm_dir.join("Grand Theft Auto VI.lnk");
+        if should_rewrite(&sm_lnk) {
+            write_windows_shortcut_unicode(
+                &sm_lnk,
+                launcher_exe,
+                "--quick-play",
+                work_dir,
+                "Grand Theft Auto VI",
+                effective_icon,
+            )?;
+        }
+        if sm_lnk.is_file() {
+            confirmed.push(sm_lnk.to_string_lossy().into_owned());
+        }
+
+        // Legacy top-level Start Menu shortcut: rewrite only if already present & repairable.
+        let top_lnk = progs_dir.join("Grand Theft Auto VI.lnk");
+        if top_lnk.is_file() && should_rewrite(&top_lnk) {
+            write_windows_shortcut_unicode(
+                &top_lnk,
+                launcher_exe,
+                "--quick-play",
+                work_dir,
+                "Grand Theft Auto VI",
+                effective_icon,
+            )?;
+            confirmed.push(top_lnk.to_string_lossy().into_owned());
+        }
+    }
+
+    Ok(confirmed)
+}
+
+/// Idempotently ensures `Grand Theft Auto VI.lnk` exists on Desktop and in Start Menu
+/// (`Dukkan Games`), creating missing shortcuts and repairing empty/broken/legacy targets
+/// while preserving valid custom user shortcuts.
+/// Uses native Unicode `IShellLinkW` / `IPersistFile` / `SHGetKnownFolderPath` so
+/// OneDrive-redirected and non-ASCII/Arabic Windows profiles work reliably.
+#[cfg(windows)]
+pub fn ensure_gta_quickplay_shortcut(launcher_exe: &Path, icon_path: &Path) -> Result<Vec<String>> {
+    ensure_gta_quickplay_shortcut_in_dirs(None, None, launcher_exe, icon_path)
+}
+
+#[cfg(not(windows))]
+pub fn ensure_gta_quickplay_shortcut(_launcher_exe: &Path, _icon_path: &Path) -> Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
+#[cfg(windows)]
+fn shortcut_targets_launcher_exe(lnk: &Path) -> bool {
+    if !lnk.is_file() || has_reparse_component_local(lnk) {
+        return false;
+    }
+    let Ok(raw_target) = read_windows_shortcut_target_unicode(lnk) else {
+        return false;
+    };
+    let (expanded, _) = expand_env_vars_wide(&raw_target);
+    let clean = expanded.trim().trim_matches('"');
+    let basename = clean.rsplit(['\\', '/']).next().unwrap_or(clean);
+    basename.eq_ignore_ascii_case("DukkanGamesLauncher.exe")
+}
+
+#[cfg(windows)]
+pub(crate) fn restore_previous_port_shortcuts_in_dirs(
+    desktop_override: Option<&Path>,
+    programs_override: Option<&Path>,
+    port_exe: &Path,
+    icon_path: &Path,
+) -> Result<Vec<String>> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs};
+
+    ensure!(
+        port_exe.is_file() && !has_reparse_component_local(port_exe),
+        "Previous port executable is missing or unsafe: {}",
+        port_exe.display()
+    );
+    let _com = ComGuard::init()?;
+    let work_dir = port_exe.parent().unwrap_or_else(|| Path::new("."));
+    let effective_icon = if icon_path.is_file() { icon_path } else { port_exe };
+    let mut targets = Vec::new();
+    let desk = match desktop_override {
+        Some(p) => Ok(p.to_path_buf()),
+        None => known_folder_path(&FOLDERID_Desktop),
+    };
+    if let Ok(d) = desk
+        && d.is_dir()
+    {
+        targets.push(d.join("Grand Theft Auto VI.lnk"));
+    }
+    let progs = match programs_override {
+        Some(p) => Some(p.to_path_buf()),
+        None => known_folder_path(&FOLDERID_Programs).ok(),
+    };
+    if let Some(p) = progs
+        && p.is_dir()
+    {
+        let dir = p.join("Dukkan Games");
+        fs::create_dir_all(&dir)?;
+        targets.push(dir.join("Grand Theft Auto VI.lnk"));
+
+        // Rewrite an existing top-level Start Menu shortcut only when it targets
+        // DukkanGamesLauncher.exe so unrelated custom user shortcuts stay untouched.
+        let top_lnk = p.join("Grand Theft Auto VI.lnk");
+        if top_lnk.is_file() && shortcut_targets_launcher_exe(&top_lnk) {
+            targets.push(top_lnk);
+        }
+    }
+    ensure!(
+        !targets.is_empty(),
+        "Could not resolve Desktop or Start Menu folders"
+    );
+    let mut restored = Vec::new();
+    for lnk in targets {
+        write_windows_shortcut_unicode(
+            &lnk,
+            port_exe,
+            "",
+            work_dir,
+            "Grand Theft Auto VI (DukkanGames Port)",
+            effective_icon,
+        )?;
+        restored.push(lnk.to_string_lossy().into_owned());
+    }
+    Ok(restored)
+}
+
+/// Rewrites Desktop and Start Menu `Grand Theft Auto VI.lnk` shortcuts to launch an intact
+/// rolled-back `DukkanGamesPort.exe` installation cleanly via Unicode COM.
+#[cfg(windows)]
+pub fn restore_previous_port_shortcuts(port_exe: &Path, icon_path: &Path) -> Result<Vec<String>> {
+    restore_previous_port_shortcuts_in_dirs(None, None, port_exe, icon_path)
+}
+
+#[cfg(not(windows))]
+pub fn restore_previous_port_shortcuts(_port_exe: &Path, _icon_path: &Path) -> Result<Vec<String>> {
     Ok(Vec::new())
 }
 
@@ -1564,7 +1987,7 @@ where
                 );
                 ensure!(
                     canon.is_dir() && has_port_marker(&canon),
-                    "--migrate-from missing valid Port marker (DukkanGamesPort.exe or launcher-config.json)"
+                    "--migrate-from missing valid Port marker (DukkanGamesPort.exe, launcher-config.json, bridge-prefs.json, or lmb.toml)"
                 );
                 parsed.migrate_from = Some(canon);
             }
@@ -2635,5 +3058,227 @@ mod tests {
     fn setup_latest_download_url_points_to_setup_installer() {
         assert!(SETUP_LATEST_DOWNLOAD_URL.ends_with("/DukkanGamesLauncher-Setup.exe"));
         assert_eq!(SETUP_LATEST_DOWNLOAD_URL, LAUNCHER_SELF_UPDATE_URL);
+    }
+
+    #[test]
+    fn should_repair_shortcut_target_handles_all_cases() {
+        let current = Path::new(r"C:\Users\Player\AppData\Local\DukkanGamesLauncher\DukkanGamesLauncher.exe");
+        assert!(should_repair_shortcut_target("", false, current));
+        assert!(should_repair_shortcut_target("   ", true, current));
+        assert!(should_repair_shortcut_target(r"C:\Old\Missing.exe", false, current));
+        assert!(should_repair_shortcut_target(r"G:\GTA 6\DukkanGames Port\DukkanGamesPort.exe", true, current));
+        assert!(should_repair_shortcut_target(r"G:\GTA 6\DukkanGames Port\larp-launcher.exe", true, current));
+        assert!(should_repair_shortcut_target(r"G:\GTA 6\DukkanPort.exe", true, current));
+        assert!(should_repair_shortcut_target(r"C:\Program Files\OldDukkan\DukkanGamesLauncher.exe", false, current));
+        assert!(should_repair_shortcut_target(r"C:\Program Files\OldDukkan\DukkanGamesLauncher.exe", true, current));
+        assert!(should_repair_shortcut_target(&current.to_string_lossy(), false, current));
+        assert!(!should_repair_shortcut_target(&current.to_string_lossy(), true, current));
+        assert!(!should_repair_shortcut_target(r"C:\WINDOWS\System32\cmd.exe", true, current));
+        assert!(!should_repair_shortcut_target(r#""C:\WINDOWS\System32\cmd.exe""#, true, current));
+        assert!(should_repair_shortcut_target(r#""G:\GTA 6\DukkanGames Port\DukkanGamesPort.exe""#, true, current));
+        assert!(!should_repair_shortcut_target(r"\\?\C:\Users\Player\AppData\Local\DukkanGamesLauncher\DukkanGamesLauncher.exe", true, current));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_gta_quickplay_shortcut_in_dirs_roundtrips_arabic_path_and_propagates_errors() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+        use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+        use windows::core::{Interface, PCWSTR};
+
+        let _com = ComGuard::init().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let arabic_root = temp.path().join("سطح المكتب تجريبي");
+        let desk = arabic_root.join("Desktop");
+        let progs = arabic_root.join("Programs");
+        let app_dir = arabic_root.join("App");
+        fs::create_dir_all(&desk).unwrap();
+        fs::create_dir_all(&progs).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let exe = app_dir.join("DukkanGamesLauncher.exe");
+        let legacy_exe = app_dir.join("DukkanGamesPort.exe");
+        fs::write(&exe, b"MZ-test").unwrap();
+        fs::write(&legacy_exe, b"MZ-legacy").unwrap();
+        let icon = ensure_game_icon_extracted(&app_dir).unwrap();
+
+        let read_lnk = |lnk: &Path| -> (String, String, String, String) {
+            let lnk_w = to_wide_null(lnk.as_os_str());
+            let mut t_buf = vec![0u16; 4096];
+            let mut a_buf = vec![0u16; 4096];
+            let mut i_buf = vec![0u16; 4096];
+            let mut d_buf = vec![0u16; 4096];
+            let mut idx = 0i32;
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                let persist: IPersistFile = link.cast().unwrap();
+                persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READ).unwrap();
+                link.GetPath(&mut t_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).unwrap();
+                link.GetArguments(&mut a_buf).unwrap();
+                link.GetIconLocation(&mut i_buf, &mut idx).unwrap();
+                link.GetDescription(&mut d_buf).unwrap();
+            }
+            let s = |b: &[u16]| {
+                let e = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                String::from_utf16_lossy(&b[..e])
+            };
+            (s(&t_buf), s(&a_buf), s(&i_buf), s(&d_buf))
+        };
+
+        // 1. Creates missing Desktop & Start Menu shortcuts (not top-level Start Menu).
+        let created = ensure_gta_quickplay_shortcut_in_dirs(Some(&desk), Some(&progs), &exe, &icon).unwrap();
+        let desk_lnk = desk.join("Grand Theft Auto VI.lnk");
+        let sm_lnk = progs.join("Dukkan Games").join("Grand Theft Auto VI.lnk");
+        let top_lnk = progs.join("Grand Theft Auto VI.lnk");
+        assert!(desk_lnk.is_file());
+        assert!(sm_lnk.is_file());
+        assert!(!top_lnk.exists());
+        assert_eq!(created.len(), 2);
+
+        let (t, a, i, d) = read_lnk(&desk_lnk);
+        assert_eq!(t.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        assert_eq!(a, "--quick-play");
+        assert_eq!(i.to_lowercase(), icon.to_string_lossy().to_lowercase());
+        assert_eq!(d, "Grand Theft Auto VI");
+
+        // 2. Preserves valid custom user shortcut on Desktop AND top-level Start Menu.
+        let system_cmd = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join("System32")
+            .join("cmd.exe");
+        write_windows_shortcut_unicode(&desk_lnk, &system_cmd, "/k", &app_dir, "Custom", &system_cmd).unwrap();
+        write_windows_shortcut_unicode(&top_lnk, &system_cmd, "/k", &app_dir, "CustomTop", &system_cmd).unwrap();
+        let preserved = ensure_gta_quickplay_shortcut_in_dirs(Some(&desk), Some(&progs), &exe, &icon).unwrap();
+        assert_eq!(preserved.len(), 2);
+        assert_eq!(read_lnk(&desk_lnk).0.to_lowercase(), system_cmd.to_string_lossy().to_lowercase());
+        assert_eq!(read_lnk(&top_lnk).0.to_lowercase(), system_cmd.to_string_lossy().to_lowercase());
+
+        // 2b. Verbatim \\?\ prefix is stripped cleanly and %WINDIR% / unexpanded %VAR% custom shortcuts are preserved.
+        let env_target = Path::new(r"%WINDIR%\System32\cmd.exe");
+        write_windows_shortcut_unicode(&desk_lnk, env_target, "/k", &app_dir, "CustomEnv", env_target).unwrap();
+        let _ = ensure_gta_quickplay_shortcut_in_dirs(Some(&desk), Some(&progs), &exe, &icon).unwrap();
+        assert_eq!(read_lnk(&desk_lnk).0.to_ascii_lowercase(), r"%windir%\system32\cmd.exe");
+
+        let unset_env_target = Path::new(r"%DKN_NONEXISTENT_CUSTOM_DIR%\MyGame.exe");
+        write_windows_shortcut_unicode(&desk_lnk, unset_env_target, "/k", &app_dir, "CustomUnsetEnv", unset_env_target).unwrap();
+        let saved_unset_raw = read_lnk(&desk_lnk).0.to_ascii_lowercase();
+        assert!(saved_unset_raw.contains(r"%dkn_nonexistent_custom_dir%\mygame.exe"), "unexpected raw target: {saved_unset_raw}");
+        let _ = ensure_gta_quickplay_shortcut_in_dirs(Some(&desk), Some(&progs), &exe, &icon).unwrap();
+        assert_eq!(read_lnk(&desk_lnk).0.to_ascii_lowercase(), saved_unset_raw);
+        assert!(!expand_env_vars_wide(r"%DKN_NONEXISTENT_CUSTOM_DIR%\MyGame.exe").1);
+        assert!(expand_env_vars_wide(r"%WINDIR%\System32\cmd.exe").1);
+        assert!(expand_env_vars_wide(r"C:\Apps\100% Real\game.exe").1);
+
+        let unset_env_legacy = Path::new(r"%DKN_NONEXISTENT_CUSTOM_DIR%\DukkanGamesPort.exe");
+        write_windows_shortcut_unicode(&desk_lnk, unset_env_legacy, "", &app_dir, "LegacyUnsetEnv", unset_env_legacy).unwrap();
+        let _ = ensure_gta_quickplay_shortcut_in_dirs(Some(&desk), Some(&progs), &exe, &icon).unwrap();
+        assert_eq!(read_lnk(&desk_lnk).0.to_lowercase(), exe.to_string_lossy().to_lowercase());
+
+        let verbatim_exe = PathBuf::from(format!(r"\\?\{}", exe.to_string_lossy()));
+        write_windows_shortcut_unicode(&desk_lnk, &verbatim_exe, "--quick-play", &app_dir, "Grand Theft Auto VI", &icon).unwrap();
+        assert!(!read_lnk(&desk_lnk).0.starts_with(r"\\?\"));
+
+        // 3. Repairs stale legacy DukkanGamesPort.exe shortcuts on both Desktop and top-level Start Menu.
+        write_windows_shortcut_unicode(&desk_lnk, &legacy_exe, "", &app_dir, "Legacy", &legacy_exe).unwrap();
+        write_windows_shortcut_unicode(&top_lnk, &legacy_exe, "", &app_dir, "LegacyTop", &legacy_exe).unwrap();
+        let repaired = ensure_gta_quickplay_shortcut_in_dirs(Some(&desk), Some(&progs), &exe, &icon).unwrap();
+        assert_eq!(repaired.len(), 3);
+        assert_eq!(read_lnk(&desk_lnk).0.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        assert_eq!(read_lnk(&top_lnk).0.to_lowercase(), exe.to_string_lossy().to_lowercase());
+
+        // 4. Propagates missing Desktop directory as Err.
+        let missing_desk = arabic_root.join("does-not-exist-desktop");
+        let err = ensure_gta_quickplay_shortcut_in_dirs(Some(&missing_desk), Some(&progs), &exe, &icon)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Desktop directory missing or invalid"), "unexpected err: {err}");
+
+        // 5. restore_previous_port_shortcuts_in_dirs repoints Desktop + Start Menu shortcuts
+        // (including the existing top-level Start Menu shortcut pointing to DukkanGamesLauncher.exe)
+        // cleanly back to DukkanGamesPort.exe with empty arguments.
+        let restored = restore_previous_port_shortcuts_in_dirs(
+            Some(&desk),
+            Some(&progs),
+            &legacy_exe,
+            &icon,
+        )
+        .unwrap();
+        assert_eq!(restored.len(), 3);
+        let (rt, ra, ri, _rd) = read_lnk(&desk_lnk);
+        assert_eq!(rt.to_lowercase(), legacy_exe.to_string_lossy().to_lowercase());
+        assert_eq!(ra, "");
+        assert_eq!(ri.to_lowercase(), icon.to_string_lossy().to_lowercase());
+        let (smt, sma, _, _) = read_lnk(&sm_lnk);
+        assert_eq!(smt.to_lowercase(), legacy_exe.to_string_lossy().to_lowercase());
+        assert_eq!(sma, "");
+        let (topt, topa, _, _) = read_lnk(&top_lnk);
+        assert_eq!(topt.to_lowercase(), legacy_exe.to_string_lossy().to_lowercase());
+        assert_eq!(topa, "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_previous_port_shortcuts_rewrites_launcher_top_level_and_preserves_custom() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+        use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+        use windows::core::{Interface, PCWSTR};
+
+        let _com = ComGuard::init().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let desk = temp.path().join("Desktop");
+        let progs = temp.path().join("Programs");
+        let app_dir = temp.path().join("App");
+        fs::create_dir_all(&desk).unwrap();
+        fs::create_dir_all(&progs).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let launcher_exe = app_dir.join("DukkanGamesLauncher.exe");
+        let port_exe = app_dir.join("DukkanGamesPort.exe");
+        fs::write(&launcher_exe, b"MZ-v3").unwrap();
+        fs::write(&port_exe, b"MZ-legacy").unwrap();
+        let icon = ensure_game_icon_extracted(&app_dir).unwrap();
+
+        let read_lnk = |lnk: &Path| -> (String, String) {
+            let lnk_w = to_wide_null(lnk.as_os_str());
+            let mut t_buf = vec![0u16; 4096];
+            let mut a_buf = vec![0u16; 4096];
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                let persist: IPersistFile = link.cast().unwrap();
+                persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READ).unwrap();
+                link.GetPath(&mut t_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).unwrap();
+                link.GetArguments(&mut a_buf).unwrap();
+            }
+            let s = |b: &[u16]| {
+                let e = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                String::from_utf16_lossy(&b[..e])
+            };
+            (s(&t_buf), s(&a_buf))
+        };
+
+        let top_lnk = progs.join("Grand Theft Auto VI.lnk");
+
+        // 1. When top-level Start Menu shortcut does not exist, rollback does not create it.
+        let r1 = restore_previous_port_shortcuts_in_dirs(Some(&desk), Some(&progs), &port_exe, &icon).unwrap();
+        assert_eq!(r1.len(), 2);
+        assert!(!top_lnk.exists());
+
+        // 2. When top-level Start Menu shortcut targets DukkanGamesLauncher.exe, rollback rewrites it.
+        write_windows_shortcut_unicode(&top_lnk, &launcher_exe, "--quick-play", &app_dir, "GTA VI", &icon).unwrap();
+        let r2 = restore_previous_port_shortcuts_in_dirs(Some(&desk), Some(&progs), &port_exe, &icon).unwrap();
+        assert_eq!(r2.len(), 3);
+        let (t2, a2) = read_lnk(&top_lnk);
+        assert_eq!(t2.to_lowercase(), port_exe.to_string_lossy().to_lowercase());
+        assert_eq!(a2, "");
+
+        // 3. When top-level Start Menu shortcut targets an unrelated custom executable, rollback preserves it.
+        let system_cmd = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join("System32")
+            .join("cmd.exe");
+        write_windows_shortcut_unicode(&top_lnk, &system_cmd, "/k echo custom", &app_dir, "Custom", &system_cmd).unwrap();
+        let r3 = restore_previous_port_shortcuts_in_dirs(Some(&desk), Some(&progs), &port_exe, &icon).unwrap();
+        assert_eq!(r3.len(), 2);
+        let (t3, a3) = read_lnk(&top_lnk);
+        assert_eq!(t3.to_lowercase(), system_cmd.to_string_lossy().to_lowercase());
+        assert_eq!(a3, "/k echo custom");
     }
 }

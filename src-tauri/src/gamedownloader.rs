@@ -2257,8 +2257,8 @@ where
                     host_used: sanitize_host_label(&last_host_used),
                     quarantined_files,
                     deficit_bytes: None,
-                    message_en: "Download authorization was rejected (HTTP 401). Click Back, paste your DKN code on Step 3, and click Activate to refresh your PC license.".to_owned(),
-                    message_ar: "تم رفض تصريح التحميل من الخادم (401). اضغط «رجوع» وأعد لصق كود التفعيل DKN في الخطوة 3 لتحديث ترخيص جهازك ثم أعد المحاولة.".to_owned(),
+                    message_en: "Download authorization was rejected (HTTP 401). Click Back, paste your DKN code on Step 2, and click Activate to refresh your PC license.".to_owned(),
+                    message_ar: "تم رفض تصريح التحميل من الخادم (401). اضغط «رجوع» وأعد لصق كود التفعيل DKN في الخطوة 2 لتحديث ترخيص جهازك ثم أعد المحاولة.".to_owned(),
                 }),
                 ChunkTransferError::DiskCheckFailed(detail) => Ok(DownloadOutcome {
                     status: "failed".to_owned(),
@@ -2843,8 +2843,8 @@ where
         }
     } else if auth_failed {
         (
-            "Download authorization was rejected (HTTP 401). Click Back, paste your DKN code on Step 3, and click Activate to refresh your PC license.".to_owned(),
-            "تم رفض تصريح التحميل من الخادم (401). اضغط «رجوع» وأعد لصق كود التفعيل DKN في الخطوة 3 لتحديث ترخيص جهازك ثم أعد المحاولة.".to_owned(),
+            "Download authorization was rejected (HTTP 401). Click Back, paste your DKN code on Step 2, and click Activate to refresh your PC license.".to_owned(),
+            "تم رفض تصريح التحميل من الخادم (401). اضغط «رجوع» وأعد لصق كود التفعيل DKN في الخطوة 2 لتحديث ترخيص جهازك ثم أعد المحاولة.".to_owned(),
         )
     } else if let Some(deficit) = disk_full_deficit {
         let deficit_gb = format_gb(deficit).max(0.01);

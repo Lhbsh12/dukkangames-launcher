@@ -3,7 +3,7 @@ export const overhaulEn = {
     brand: {
       title: 'DukkanGames',
       subtitle: 'Vice City Edition',
-      version: 'v3.0.2',
+      version: 'v3.0.3',
     },
     nav: {
       play: 'Play',
@@ -26,7 +26,7 @@ export const overhaulEn = {
       customLabel: 'Custom',
       ultra_low_6gb: {
         name: 'Ultra-Low · 6 GB',
-        desc: 'Extra-safe VRAM mode (textures 2 levels down, FG 2x) for 6 GB GPUs.',
+        desc: '6 GB · 40 FPS · FG 2x · 1080p — Extra-safe VRAM tuning for 6 GB GPUs.',
       },
       low_spec_8gb: {
         name: 'Low-Spec · 8 GB',
@@ -46,7 +46,7 @@ export const overhaulEn = {
       },
       high_end_pc: {
         name: 'High-End PC',
-        desc: 'Maximum visual fidelity for enthusiast PCs with plenty of VRAM headroom.',
+        desc: 'Maximum visual fidelity (requires >= 16 GB VRAM — manual opt-in).',
       },
       custom: {
         name: 'Custom (Manual)',

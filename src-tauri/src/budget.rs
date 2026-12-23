@@ -29,7 +29,7 @@ const TITLE_COPIES_FED_HEAP_OVERHEAD: i64 = 84; // 0.84 GB (~654 MiB title copie
 const RT_BVH_POOL_OVERHEAD: i64 = 16; // 0.16 GB (~162 MiB hardware RT BVH/pools when bvh_quality != "off")
 
 #[derive(Debug, PartialEq, Serialize)]
-pub(crate) struct Segment {
+pub struct Segment {
     pub id: &'static str,
     #[serde(rename = "labelKey")]
     label_key: &'static str,
@@ -38,19 +38,19 @@ pub(crate) struct Segment {
 }
 
 #[derive(Debug, PartialEq, Serialize)]
-pub(crate) struct Reason {
+pub struct Reason {
     key: &'static str,
     params: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
-pub(crate) struct TrimAction {
+pub struct TrimAction {
     pub key: &'static str,
     pub value: &'static str,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
-pub(crate) struct ConfigFit {
+pub struct ConfigFit {
     pub verdict: &'static str,
     pub estimated_gb: f32,
     pub budget_gb: f32,
@@ -106,6 +106,16 @@ fn output_cost(output: &str) -> u64 {
 }
 
 fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
+    measure_with_lmb_overrides(hw, config, values, None, None)
+}
+
+fn measure_with_lmb_overrides(
+    hw: &Hardware,
+    config: &Config,
+    values: &Values,
+    stream_budget_mib: Option<u64>,
+    vram_limit_pct: Option<u64>,
+) -> ConfigFit {
     let opt = &config.launch;
     let value = |key: &str| values.get(key).map_or("default", String::as_str);
     let x = opt.console == "series-x";
@@ -223,10 +233,22 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
         _ => 0,
     };
     add("texture_detail", "Texture detail", tex_saving, "feature");
+    if let Some(sb_mib) = stream_budget_mib
+        && sb_mib > 2_880
+    {
+        let excess = (((sb_mib - 2_880) * 100) + 512) / 1_024;
+        add(
+            "stream_budget",
+            "Texture streaming budget",
+            excess as i64,
+            "feature",
+        );
+    }
 
     let estimate = estimate as u64;
     let total = (hw.vram_bytes.unwrap_or_default() * 100 + 536_870_912) / 1_073_741_824;
-    let static_budget = (total * 88 + 50) / 100;
+    let budget_pct = vram_limit_pct.unwrap_or(88);
+    let static_budget = (total * budget_pct + 50) / 100;
     let (budget, dxgi_pressure) = match hw.vram_budget_bytes {
         Some(dxgi_bytes) if dxgi_bytes > 0 => {
             let dxgi_budget = (dxgi_bytes * 100 + 536_870_912) / 1_073_741_824;
@@ -358,6 +380,241 @@ pub(crate) fn evaluate_config_fit(hw: &Hardware, config: &Config, settings: &Val
         trim_actions: actions,
         ..fit
     }
+}
+
+fn lmb_to_eval_inputs(
+    config: &Config,
+    doc: &larp_settings_core::toml::LmbDoc,
+) -> (Config, Values, Option<u64>, Option<u64>) {
+    use larp_settings_core::toml::{LmbValue, migrate_in_place};
+
+    let mut migrated = doc.clone();
+    migrate_in_place(&mut migrated);
+
+    let mut effective = config.clone();
+    if let Some(console) = migrated
+        .get("meta", "console")
+        .and_then(LmbValue::as_str)
+        .filter(|s| matches!(*s, "series-x" | "series-s"))
+    {
+        effective.launch.console = console.to_owned();
+    }
+    if let Some(res) = migrated
+        .get("display", "resolution")
+        .and_then(LmbValue::scalar_text)
+        .filter(|s| !s.is_empty() && !matches!(s.as_str(), "match_monitor" | "default"))
+    {
+        effective.launch.resolution = res;
+    }
+    if let Some(preset) = migrated
+        .get("graphics", "dlss_preset")
+        .and_then(LmbValue::scalar_text)
+        .filter(|s| !s.is_empty() && s != "default")
+    {
+        effective.launch.dlss_preset = preset;
+    }
+
+    let mut values = Values::new();
+    if let Some(up) = migrated
+        .get("graphics", "upscaler")
+        .and_then(LmbValue::scalar_text)
+    {
+        let rr_on = migrated
+            .get("graphics", "ray_reconstruction")
+            .and_then(LmbValue::as_bool)
+            .unwrap_or(false);
+        if up == "dlss" && rr_on {
+            values.insert("upscaler".into(), "dlss-rr".into());
+        } else {
+            values.insert("upscaler".into(), up);
+        }
+    }
+    if let Some(rr) = migrated
+        .get("graphics", "ray_reconstruction")
+        .and_then(LmbValue::as_bool)
+    {
+        values.insert("ray_reconstruction".into(), if rr { "on" } else { "off" }.into());
+    }
+    if let Some(mode) = migrated
+        .get("graphics", "upscaler_mode")
+        .and_then(LmbValue::scalar_text)
+    {
+        values.insert("upscaler_mode".into(), mode);
+    }
+    let fg_backend = migrated
+        .get("graphics", "fg_backend")
+        .and_then(LmbValue::scalar_text)
+        .unwrap_or_else(|| "auto".into());
+    let fg_gen_mapped = match fg_backend.trim().to_ascii_lowercase().as_str() {
+        "dlss_streamline" | "dlss_ngx" => "dlss",
+        "xess" => "xess",
+        "fsr" => "fsr",
+        "mvfg" => "mvfg",
+        "off" => "off",
+        _ => "auto",
+    };
+    effective.launch.frame_generator = fg_gen_mapped.into();
+    values.insert("frame_generator".into(), fg_gen_mapped.into());
+    let fg_mult = if fg_gen_mapped == "off" {
+        "off".to_owned()
+    } else {
+        migrated
+            .get("graphics", "fg_multiplier")
+            .and_then(LmbValue::scalar_text)
+            .unwrap_or_else(|| "off".into())
+    };
+    values.insert("frame_generation".into(), fg_mult);
+    if let Some(latency) = migrated
+        .get("graphics", "latency_mode")
+        .and_then(LmbValue::scalar_text)
+    {
+        values.insert(
+            "frame_warp".into(),
+            if latency.eq_ignore_ascii_case("frame_warp") {
+                "on"
+            } else {
+                "off"
+            }
+            .into(),
+        );
+    }
+    if let Some(tex) = migrated
+        .get("graphics", "texture_detail")
+        .and_then(LmbValue::scalar_text)
+    {
+        values.insert("texture_detail".into(), tex);
+    }
+    if let Some(bvh) = migrated
+        .get("raw_block", "bvh_quality")
+        .and_then(LmbValue::scalar_text)
+    {
+        values.insert("bvh_quality".into(), bvh);
+    }
+
+    let stream_budget_mib = migrated
+        .get("graphics", "stream_budget")
+        .and_then(LmbValue::scalar_text)
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(config.launch.stream_budget);
+    let vram_limit_pct = migrated
+        .get("graphics", "vram_limit")
+        .and_then(LmbValue::scalar_text)
+        .and_then(|s| s.trim().trim_end_matches('%').parse::<u64>().ok())
+        .filter(|pct| (50..=95).contains(pct));
+
+    (effective, values, stream_budget_mib, vram_limit_pct)
+}
+
+pub fn evaluate_config_fit_from_lmb(
+    config: &Config,
+    hw: &Hardware,
+    doc: &larp_settings_core::toml::LmbDoc,
+) -> ConfigFit {
+    let (effective, values, stream_budget_mib, vram_limit_pct) = lmb_to_eval_inputs(config, doc);
+    let fit = measure_with_lmb_overrides(hw, &effective, &values, stream_budget_mib, vram_limit_pct);
+    if fit.verdict == "fits" {
+        return fit;
+    }
+    let mut next = effective.clone();
+    let mut next_values = values.clone();
+    let mut actions = Vec::new();
+    let mut updated = None;
+    for (key, value) in [
+        ("ray_reconstruction", "off"),
+        ("frame_warp", "off"),
+        ("dlssInt8", "off"),
+        ("dlssPreset", "default"),
+        ("frame_generation", "off"),
+        ("upscaler_mode", "performance"),
+        ("console", "series-s"),
+    ] {
+        let current = updated.as_ref().unwrap_or(&fit);
+        if current.verdict == "fits" {
+            break;
+        }
+        if current.verdict != "over" && !matches!(key, "dlssInt8" | "dlssPreset") {
+            continue;
+        }
+        if !current.flagged_controls.contains(&key) {
+            continue;
+        }
+        match key {
+            "console" => next.launch.console = value.into(),
+            "dlssInt8" => next.launch.dlss_int8 = value.into(),
+            "dlssPreset" => next.launch.dlss_preset = value.into(),
+            "ray_reconstruction" => {
+                if next_values.get("upscaler").map(String::as_str) == Some("dlss-rr") {
+                    next_values.insert("upscaler".into(), "dlss".into());
+                }
+                next_values.insert(key.into(), value.into());
+            }
+            _ => {
+                next_values.insert(key.into(), value.into());
+            }
+        }
+        actions.push(TrimAction { key, value });
+        updated = Some(measure_with_lmb_overrides(
+            hw,
+            &next,
+            &next_values,
+            stream_budget_mib,
+            vram_limit_pct,
+        ));
+    }
+    ConfigFit {
+        trim_actions: actions,
+        ..fit
+    }
+}
+
+pub(crate) fn format_diagnostics_triage_from_lmb(
+    hw: &Hardware,
+    config: &Config,
+    doc: &larp_settings_core::toml::LmbDoc,
+) -> String {
+    let (effective, values, stream_budget_mib, vram_limit_pct) = lmb_to_eval_inputs(config, doc);
+    let fit = evaluate_config_fit_from_lmb(config, hw, doc);
+    let opt = &effective.launch;
+    let mut active = Vec::new();
+    for segment in &fit.segments {
+        let key = segment.id;
+        let val_str = match key {
+            "console" => opt.console.as_str(),
+            "resolution" => opt.resolution.as_str(),
+            "stream_budget" => {
+                if let Some(sb) = stream_budget_mib {
+                    active.push(format!("stream_budget={sb}"));
+                }
+                continue;
+            }
+            _ => values.get(key).map_or("default", String::as_str),
+        };
+        active.push(match val_str {
+            "on" => key.to_owned(),
+            value => format!("{key}={value}"),
+        });
+    }
+    if let Some(pct) = vram_limit_pct {
+        active.push(format!("vram_limit={pct}"));
+    }
+    if let Some(bvh) = values.get("bvh_quality") {
+        active.push(format!("bvh_quality={bvh}"));
+    }
+    if fit.flagged_controls.contains(&"dlssPreset") || opt.dlss_preset != "default" {
+        active.push(format!("dlss_preset={}", opt.dlss_preset));
+    }
+    if fit.flagged_controls.contains(&"dlssInt8") {
+        active.push(format!("dlss_int8={}", opt.dlss_int8));
+    }
+    format!(
+        "Config fit: {} (est. {} / {} GB usable on {} GB {}; active: {})",
+        fit.verdict,
+        fit.estimated_gb,
+        fit.budget_gb,
+        fit.total_vram_gb,
+        fit.arch,
+        active.join(", ")
+    )
 }
 
 /// Builds the neutral `Config fit:` triage line appended to copied diagnostics.
@@ -519,5 +776,44 @@ mod tests {
         assert_eq!(after.verdict, "tight");
         assert_eq!(after.nonlocal_spill_gb, 0.0);
         assert!(after.trim_actions.is_empty());
+    }
+
+    #[test]
+    fn ultra_low_6gb_lmb_fits_on_6144_mib_card_and_honors_lmb_knobs() {
+        let mut hw = adapter("NVIDIA GeForce RTX 2060", 6.0);
+        hw.vendor_id = Some(0x10DE);
+        let config = Config::default();
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::lmb_settings::apply_preset(dir.path(), "ultra_low_6gb", &hw, false).unwrap();
+        let doc = crate::lmb_settings::load_doc(dir.path()).unwrap();
+
+        let fit = evaluate_config_fit_from_lmb(&config, &hw, &doc);
+        assert_eq!(fit.verdict, "fits", "{fit:?}");
+        assert_eq!(fit.budget_gb, 5.4, "vram_limit=90 on 6 GB -> 5.40 GB");
+        assert_eq!(fit.estimated_gb, 4.49);
+        assert!(!fit.flagged_controls.contains(&"dlssPreset"));
+
+        // Lowering vram_limit to 80% + raising stream_budget to 3600 pushes 6 GB card over/tight
+        let mut tight_doc = doc.clone();
+        tight_doc.set("graphics", "vram_limit", "80");
+        tight_doc.set("graphics", "stream_budget", larp_settings_core::toml::LmbValue::Int(3600));
+        let tight_fit = evaluate_config_fit_from_lmb(&config, &hw, &tight_doc);
+        assert_eq!(tight_fit.budget_gb, 4.8);
+        assert_eq!(tight_fit.verdict, "over", "{tight_fit:?}");
+
+        // Turning off bvh_quality removes rt_bvh (0.16 GB)
+        let mut no_bvh = doc.clone();
+        no_bvh.set("raw_block", "bvh_quality", "off");
+        let no_bvh_fit = evaluate_config_fit_from_lmb(&config, &hw, &no_bvh);
+        assert!(!no_bvh_fit.segments.iter().any(|s| s.id == "rt_bvh"));
+        assert!((no_bvh_fit.estimated_gb - 4.33).abs() < 0.01);
+
+        // dlss_preset = "m" triggers compute warning on Turing
+        let mut preset_m = doc;
+        preset_m.set("graphics", "dlss_preset", "m");
+        let preset_m_fit = evaluate_config_fit_from_lmb(&config, &hw, &preset_m);
+        assert_eq!(preset_m_fit.verdict, "tight");
+        assert!(preset_m_fit.flagged_controls.contains(&"dlssPreset"));
     }
 }

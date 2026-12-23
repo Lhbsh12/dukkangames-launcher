@@ -47,7 +47,7 @@ const PLAY_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="cur
 const STOP_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`
 
 const TIER_LABELS: Record<LmbPresetId, { en: string; ar: string }> = {
-  ultra_low_6gb: { en: 'Ultra-Low · 6 GB', ar: `منخفض جداً · ${bdi('6 GB')}` },
+  ultra_low_6gb: { en: 'Ultra-Low · 6 GB · 40 FPS · FG 2x · 1080p', ar: `منخفض جداً · ${bdi('6 GB · 40 FPS · FG 2x · 1080p')}` },
   low_spec_8gb: { en: 'Low-Spec · 8 GB', ar: `مواصفات اقتصادية · ${bdi('8 GB')}` },
   series_s: { en: 'Xbox Series S', ar: bdi('Xbox Series S') },
   series_x: { en: 'Xbox Series X', ar: bdi('Xbox Series X') },
@@ -615,16 +615,16 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
           >
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <h2 id="playWhatsNewTitle" style="margin:0;font-size:1.15rem;font-weight:800;">
-                ${isAr ? `ما الجديد في ${bdi('v3.0.2')}` : "What's New in v3.0.2"}
+                ${isAr ? `ما الجديد في ${bdi('v3.0.3')}` : "What's New in v3.0.3"}
               </h2>
-              <span class="vc-badge vc-badge-accent">${bdi('v3.0.2')}</span>
+              <span class="vc-badge vc-badge-accent">${bdi('v3.0.3')}</span>
             </div>
             <ul style="margin:0;padding-inline-start:18px;display:flex;flex-direction:column;gap:6px;font-size:0.86rem;line-height:1.45;color:var(--fg-muted,#dbe4f3);">
-              <li>${isAr ? `محرك ${bdi('v1.0.1')} النظيف مع حماية من التقطيع وتوزيع إضاءة رباعي تلقائي على معالجات ${bdi('12+')} مساراً.` : 'Clean Engine v1.0.1 with stutter guard and automatic 4-way lighting split on 12+ thread CPUs.'}</li>
-              <li>${isAr ? `قائمتا ${bdi('MangoMenu')} و ${bdi('VISE Menu')} مدمجتان للعمل دون إنترنت (بصفر تأثير عند الإيقاف) مع إصلاح الترحيل التلقائي.` : 'Offline built-in MangoMenu + VISE Menu (zero overhead when off) with automatic relocation fix.'}</li>
-              <li>${isAr ? `تطابق أداء كامل مع المحرك الأصلي ${bdi('LMB v0.8.1')} عند تفعيل وضع الأداء النظيف.` : 'Exact stock LMB v0.8.1 performance parity in Clean Mode.'}</li>
-              <li>${isAr ? `إعداد منخفض جداً لبطاقات ${bdi('6 GB')} (${bdi('Ultra Low-Spec')}) لإطارات أكثر ثباتاً.` : 'Tuned 6 GB Ultra Low-Spec preset for tighter VRAM cards.'}</li>
-              <li>${esc(isAr ? 'تعريب مدمج وآمن ومعزول (ترجمة فقط أو تعريب كامل) مع اختيار الخط.' : 'Safe isolated built-in Arabic (Subtitles / Full) with font selection.')}</li>
+              <li>${isAr ? `محرك ${bdi('v1.0.2')} النظيف المبني على ${bdi('lmb v0.8.1')} مع حماية التقطيع وتوزيع إضاءة رباعي تلقائي وتطابق أداء كامل في وضع الأداء النظيف.` : 'Clean Engine v1.0.2 on lmb v0.8.1 with stutter guard, automatic 4-way lighting split, and full Clean Mode performance parity.'}</li>
+              <li>${isAr ? `ضبط محسن لبطاقات ${bdi('6 GB')} (${bdi('Ultra-Low · 6 GB')} مع ${bdi('XeSS FG 2x')} لـ ${bdi('RTX 20/30')} وخيارات ${bdi('Off/2x/3x/4x')} لـ ${bdi('RTX 40/50')}).` : 'Tuned 6 GB Ultra-Low preset (2304 MiB FG stream cap, XeSS FG 2x on RTX 20/30, hardware FG Off/2x/3x/4x on RTX 40/50).'}</li>
+              <li>${isAr ? `تثبيت المشغّل في أي مكان تختاره بينما تُحفظ ملفات المحرك وكاش المظللات (${bdi('~6–8 GB')}) في مجلد ${bdi('DukkanGames Engine')} داخل مجلد ${bdi('GTA 6')} وخارج ${bdi('Game Files')}.` : 'Install the launcher anywhere while the engine & ~6–8 GB shader cache live cleanly in GTA 6\\DukkanGames Engine (outside Game Files).'}</li>
+              <li>${isAr ? `رجوع فوري وآمن بضغطة واحدة إلى الإصدار السابق (${bdi('v0.8.x / v0.9.x')}) من تبويب النظام والحفظ مع حفظ تلقائي لتقدمك.` : 'Safe 1-click Rollback to your previous port (v0.8.x / v0.9.x) in System & Saves with automatic save backup.'}</li>
+              <li>${isAr ? `قائمتا ${bdi('MangoMenu')} و ${bdi('VISE Menu')} مدمجتان دون إنترنت + تعريب مدمج وآمن (ترجمة فقط أو تعريب كامل).` : 'Offline built-in MangoMenu + VISE Menu (zero overhead when off) plus always-ready built-in Arabic (Subtitles / Full).'}</li>
               <li><strong>${esc(isAr ? 'تجميع المظللات (Shaders) إلزامي عند أول تشغيل ولا يمكن تخطيه.' : 'MANDATORY shader compilation on first launch (cannot be skipped).')}</strong></li>
             </ul>
             <div class="vc-banner is-ok" style="font-size:0.83rem;line-height:1.4;padding:8px 11px;">

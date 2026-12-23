@@ -2819,10 +2819,7 @@ pub fn mod_catalog_open_source(url: String) -> Reply<()> {
             host.eq_ignore_ascii_case("github.com"),
             "Only github.com source URLs are allowed"
         );
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", parsed.as_str()])
-            .spawn()
-            .context("Opening source URL in browser")?;
+        crate::open_external_url_safe(parsed.as_str()).map_err(|err| anyhow::anyhow!(err))?;
         Ok(())
     })())
 }

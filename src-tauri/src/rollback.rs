@@ -1,0 +1,915 @@
+//! Safe 1-click rollback from DukkanGames Launcher v3 back to an intact previous
+//! `DukkanGamesPort.exe` (`v0.8.x` / `v0.9.x-exp`) installation.
+//!
+//! Hard safety guarantees:
+//! - Refuses any symlink or NTFS junction/reparse point.
+//! - NEVER deletes or overwrites `Game Files\`, `data\`, `SavesVault`, `Game Files\bindings.ini`,
+//!   `pre-v3-backup\`, `classic-backup\`, or `cache-v08\` (allowing instant return to v3 too).
+//! - Always backs up current saves into a timestamped `.zip` before modifying any port config,
+//!   and ensures the rolled-back `launcher-config.json` points to the newest saves folder so
+//!   newer v3 progress is never masked by older saves.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    activation::atomic_write_bytes,
+    config::Config,
+    engine_mgr::{ENGINE_EXE_NAME, ENGINE_META_FILE, parse_engine_meta},
+    pcsetup, storage, updater,
+};
+
+const PORT_EXE_NAME: &str = "DukkanGamesPort.exe";
+const GTA_SHORTCUT_MARKER: &str = "gta-shortcut-ensured.v1";
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviousPortRollbackStatus {
+    pub available: bool,
+    pub port_dir: Option<String>,
+    pub port_exe: Option<String>,
+    pub source_version: Option<String>,
+    pub has_pre_v3_backup: bool,
+    pub has_classic_backup: bool,
+    pub has_legacy_cache: bool,
+    pub legacy_cache_name: Option<String>,
+    pub engine_present: bool,
+    pub engine_intact: bool,
+    pub active_data_dir: String,
+    pub reason: Option<String>,
+    pub reason_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RollbackOptions {
+    pub restore_shortcuts: bool,
+    pub launch_now: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackResult {
+    pub ok: bool,
+    pub port_dir: String,
+    pub port_exe: String,
+    pub source_version: Option<String>,
+    pub saves_backup_zip: Option<String>,
+    pub restored_files: Vec<String>,
+    pub shortcuts_restored: Vec<String>,
+    pub launched: bool,
+    pub warnings: Vec<String>,
+}
+
+fn read_json_strip_bom(path: &Path) -> Option<serde_json::Value> {
+    let raw = fs::read(path).ok()?;
+    let stripped = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    serde_json::from_slice(stripped).ok()
+}
+
+fn clean_display_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+fn norm_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    clean_display_path(&resolved)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn dir_non_empty(dir: &Path) -> bool {
+    dir.is_dir()
+        && !storage::has_reparse_component(dir)
+        && fs::read_dir(dir)
+            .ok()
+            .is_some_and(|mut it| it.next().is_some())
+}
+
+/// Returns `true` when `dir` carries a v3 `engine-meta.json` declaring `cache-v08`,
+/// indicating the engine binary in `dir` belongs to v3 rather than a legacy `v0.8.x`/`v0.9.x` port.
+fn is_v3_engine_meta_present(dir: &Path) -> bool {
+    let meta_path = dir.join(ENGINE_META_FILE);
+    if !meta_path.is_file() || storage::is_reparse_point(&meta_path) {
+        return false;
+    }
+    fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| parse_engine_meta(&raw).ok())
+        .is_some_and(|meta| meta.cache_dir.trim().eq_ignore_ascii_case("cache-v08"))
+}
+
+fn detect_legacy_cache(base: &Path, port_dir: Option<&Path>) -> (bool, Option<String>) {
+    let mut dirs_to_check: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(pd) = port_dir {
+        for name in ["cache-v07", "cache-v06", "cache"] {
+            dirs_to_check.push((name, pd.join(name)));
+        }
+    }
+    for name in ["cache-v07", "cache-v06", "cache"] {
+        dirs_to_check.push((name, base.join(name)));
+    }
+    for (name, path) in dirs_to_check {
+        if dir_non_empty(&path) {
+            return (true, Some(name.to_owned()));
+        }
+    }
+    let backup_cfg = base.join("pre-v3-backup").join("launcher-config.json");
+    if let Some(val) = read_json_strip_bom(&backup_cfg)
+        && let Some(raw_cache) = val
+            .get("paths")
+            .and_then(|p| p.get("cacheDir"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let p = Path::new(raw_cache);
+        let leaf = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cache");
+        if !leaf.eq_ignore_ascii_case("cache-v08") && dir_non_empty(p) {
+            return (true, Some(leaf.to_owned()));
+        }
+    }
+    (false, None)
+}
+
+fn collect_previous_port_candidates(base: &Path, config: &Config) -> (Vec<PathBuf>, Option<String>) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut source_version: Option<String> = None;
+
+    if let Some(rec) = read_json_strip_bom(&base.join("migration-receipt.json")) {
+        if let Some(v) = rec["sourceVersion"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            source_version = Some(v.to_owned());
+        }
+        if let Some(sd) = rec["sourceDir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            candidates.push(PathBuf::from(sd));
+        }
+    }
+
+    for prefs_path in [
+        base.join("pre-v3-backup").join("bridge-prefs.json"),
+        base.join("bridge-prefs.migrated.json"),
+        base.join("bridge-prefs.json"),
+    ] {
+        if let Some(val) = read_json_strip_bom(&prefs_path) {
+            if source_version.is_none()
+                && let Some(v) = val["from_version"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                source_version = Some(v.to_owned());
+            }
+            if let Some(sd) = val["port_install_dir"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                candidates.push(PathBuf::from(sd));
+            }
+        }
+    }
+
+    if !config.paths.game_dir.as_os_str().is_empty()
+        && let Some(parent) = config.paths.game_dir.parent()
+    {
+        candidates.push(parent.join("DukkanGames Port"));
+    }
+
+    candidates.push(base.to_path_buf());
+
+    let mut unique = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for cand in candidates {
+        if cand.as_os_str().is_empty()
+            || !cand.is_dir()
+            || storage::has_reparse_component(&cand)
+        {
+            continue;
+        }
+        let key = norm_key(&cand);
+        if seen.insert(key) {
+            unique.push(cand);
+        }
+    }
+    (unique, source_version)
+}
+
+/// Inspects the machine (read-only) for an intact previous `DukkanGamesPort.exe` installation.
+pub fn inspect_previous_port_rollback(base: &Path, config: &Config) -> PreviousPortRollbackStatus {
+    let has_pre_v3_backup = base.join("pre-v3-backup").is_dir();
+    let has_classic_backup = base.join("classic-backup").is_dir();
+    let active_data_dir = if !config.paths.data_dir.as_os_str().is_empty() {
+        clean_display_path(&config.paths.data_dir)
+    } else {
+        clean_display_path(&base.join("data"))
+    };
+
+    let (candidates, mut source_version) = collect_previous_port_candidates(base, config);
+    let mut fallback_incomplete: Option<(PathBuf, PathBuf, bool, bool)> = None;
+
+    for dir in candidates {
+        let port_exe = dir.join(PORT_EXE_NAME);
+        if !port_exe.is_file() || storage::is_reparse_point(&port_exe) {
+            continue;
+        }
+        let engine_exe = dir.join(ENGINE_EXE_NAME);
+        let engine_present = engine_exe.is_file() && !storage::is_reparse_point(&engine_exe);
+        let engine_intact = engine_present && !is_v3_engine_meta_present(&dir);
+
+        if engine_intact {
+            if source_version.is_none() {
+                source_version = updater::installed_build_id(&port_exe)
+                    .or_else(|| updater::installed_build_id(&engine_exe));
+            }
+            let (has_legacy_cache, legacy_cache_name) = detect_legacy_cache(base, Some(&dir));
+            return PreviousPortRollbackStatus {
+                available: true,
+                port_dir: Some(clean_display_path(&dir)),
+                port_exe: Some(clean_display_path(&port_exe)),
+                source_version,
+                has_pre_v3_backup,
+                has_classic_backup,
+                has_legacy_cache,
+                legacy_cache_name,
+                engine_present,
+                engine_intact,
+                active_data_dir,
+                reason: None,
+                reason_code: None,
+            };
+        }
+        if fallback_incomplete.is_none() {
+            fallback_incomplete = Some((dir, port_exe, engine_present, engine_intact));
+        }
+    }
+
+    if let Some((dir, port_exe, engine_present, engine_intact)) = fallback_incomplete {
+        let (has_legacy_cache, legacy_cache_name) = detect_legacy_cache(base, Some(&dir));
+        let (reason, reason_code) = if !engine_present {
+            (
+                "Previous DukkanGamesPort.exe was found, but its companion DukkanGamesEngine.exe is missing.",
+                "engine_missing",
+            )
+        } else {
+            (
+                "The companion engine beside DukkanGamesPort.exe belongs to v3 (cache-v08); use a clean previous port release to avoid mixing versions.",
+                "engine_v3_mixed",
+            )
+        };
+        return PreviousPortRollbackStatus {
+            available: false,
+            port_dir: Some(clean_display_path(&dir)),
+            port_exe: Some(clean_display_path(&port_exe)),
+            source_version,
+            has_pre_v3_backup,
+            has_classic_backup,
+            has_legacy_cache,
+            legacy_cache_name,
+            engine_present,
+            engine_intact,
+            active_data_dir,
+            reason: Some(reason.to_owned()),
+            reason_code: Some(reason_code.to_owned()),
+        };
+    }
+
+    let (has_legacy_cache, legacy_cache_name) = detect_legacy_cache(base, None);
+    PreviousPortRollbackStatus {
+        available: false,
+        port_dir: None,
+        port_exe: None,
+        source_version,
+        has_pre_v3_backup,
+        has_classic_backup,
+        has_legacy_cache,
+        legacy_cache_name,
+        engine_present: false,
+        engine_intact: false,
+        active_data_dir,
+        reason: Some(
+            "No previous DukkanGamesPort.exe installation was found on disk (fresh v3 install or previous folder was removed)."
+                .to_owned(),
+        ),
+        reason_code: Some("not_found".to_owned()),
+    }
+}
+
+fn newest_file_mtime(dir: &Path, depth: usize) -> Option<SystemTime> {
+    if depth > 6 || !dir.is_dir() || storage::has_reparse_component(dir) {
+        return None;
+    }
+    let mut best: Option<SystemTime> = None;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if storage::is_reparse_point(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let cand = if meta.is_dir() {
+            newest_file_mtime(&path, depth + 1)
+        } else if meta.is_file() {
+            meta.modified().ok()
+        } else {
+            None
+        };
+        if let Some(t) = cand
+            && best.is_none_or(|cur| t > cur)
+        {
+            best = Some(t);
+        }
+    }
+    best
+}
+
+fn choose_active_saves_dir(base: &Path, config: &Config, port_dir: &Path) -> PathBuf {
+    let candidates = [
+        config.paths.data_dir.clone(),
+        base.join("data"),
+        port_dir.join("data"),
+        config.paths.game_dir.join("data"),
+    ];
+    let mut best: Option<(PathBuf, Option<SystemTime>)> = None;
+    let mut seen = std::collections::HashSet::new();
+    for dir in candidates {
+        if dir.as_os_str().is_empty()
+            || !dir.is_dir()
+            || storage::has_reparse_component(&dir)
+            || !pcsetup::has_saved_game_data(&dir)
+        {
+            continue;
+        }
+        if !seen.insert(norm_key(&dir)) {
+            continue;
+        }
+        let mtime = newest_file_mtime(&dir.join("7952987A").join("saves"), 0)
+            .or_else(|| newest_file_mtime(&dir, 0));
+        match &best {
+            None => best = Some((dir, mtime)),
+            Some((_, best_time)) => {
+                if mtime.is_some_and(|t| best_time.is_none_or(|bt| t > bt)) {
+                    best = Some((dir, mtime));
+                }
+            }
+        }
+    }
+    if let Some((dir, _)) = best {
+        return dir;
+    }
+    if !config.paths.data_dir.as_os_str().is_empty() {
+        config.paths.data_dir.clone()
+    } else {
+        base.join("data")
+    }
+}
+
+fn copy_if_missing_safe(src: &Path, dst: &Path) -> Result<bool> {
+    if !src.is_file() || storage::is_reparse_point(src) || dst.exists() {
+        return Ok(false);
+    }
+    ensure!(
+        !storage::has_reparse_component(dst),
+        "Refusing reparse point target {}",
+        dst.display()
+    );
+    let bytes = fs::read(src).with_context(|| format!("Reading {}", src.display()))?;
+    atomic_write_bytes(dst, &bytes).with_context(|| format!("Writing {}", dst.display()))?;
+    Ok(true)
+}
+
+fn update_port_launcher_config_safely(
+    base: &Path,
+    config: &Config,
+    port_dir: &Path,
+    latest_data_dir: &Path,
+) -> Result<Option<String>> {
+    let dest_cfg = port_dir.join("launcher-config.json");
+    let backup_cfg = base.join("pre-v3-backup").join("launcher-config.json");
+    let same_dir_as_v3 = norm_key(port_dir) == norm_key(base);
+
+    // If DukkanGamesPort.exe lives directly in v3's own %LOCALAPPDATA%\DukkanGames\Port folder,
+    // snapshot v3's live launcher-config.json first so returning to v3 later preserves v3 settings.
+    if same_dir_as_v3 && dest_cfg.is_file() && !storage::is_reparse_point(&dest_cfg) {
+        let v3_backup = base.join("v3-config-backup.json");
+        if !storage::has_reparse_component(&v3_backup) {
+            if let Ok(raw) = fs::read(&dest_cfg) {
+                let _ = atomic_write_bytes(&v3_backup, &raw);
+            }
+        }
+    }
+
+    // When port_dir is a separate legacy folder (e.g. <GTA 6>\DukkanGames Port), preserve its
+    // live launcher-config.json if valid and only fall back to pre-v3-backup when absent.
+    // When port_dir == base, restore from pre-v3-backup if present so legacy cacheDir/options
+    // come back cleanly while preserving onboardingCompleted=true for seamless return to v3.
+    let (mut val, source_label) = if !same_dir_as_v3
+        && dest_cfg.is_file()
+        && !storage::is_reparse_point(&dest_cfg)
+        && let Some(v) = read_json_strip_bom(&dest_cfg).filter(|v| v.is_object())
+    {
+        (v, "launcher-config.json (updated)")
+    } else if backup_cfg.is_file()
+        && !storage::is_reparse_point(&backup_cfg)
+        && let Some(v) = read_json_strip_bom(&backup_cfg).filter(|v| v.is_object())
+    {
+        (v, "launcher-config.json (pre-v3-backup)")
+    } else if dest_cfg.is_file()
+        && !storage::is_reparse_point(&dest_cfg)
+        && let Some(v) = read_json_strip_bom(&dest_cfg).filter(|v| v.is_object())
+    {
+        (v, "launcher-config.json (updated)")
+    } else {
+        (serde_json::json!({ "paths": {} }), "launcher-config.json (created)")
+    };
+
+    let Some(obj) = val.as_object_mut() else {
+        return Ok(None);
+    };
+    if same_dir_as_v3 && config.onboarding_completed {
+        // Legacy DukkanGamesPort.exe ignores unknown fields via #[serde(default)],
+        // while keeping onboardingCompleted=true avoids forcing the v3 wizard on return.
+        obj.insert("onboardingCompleted".to_owned(), serde_json::Value::Bool(true));
+    }
+    let paths_val = obj.entry("paths").or_insert_with(|| serde_json::json!({}));
+    if let Some(paths_obj) = paths_val.as_object_mut() {
+        let engine_exe = port_dir.join(ENGINE_EXE_NAME);
+        if engine_exe.is_file() {
+            paths_obj.insert(
+                "larpExe".to_owned(),
+                serde_json::Value::String(clean_display_path(&engine_exe)),
+            );
+        }
+        if !config.paths.game_dir.as_os_str().is_empty()
+            && config.paths.game_dir.join(crate::config::GAME_EXE).is_file()
+        {
+            paths_obj.insert(
+                "gameDir".to_owned(),
+                serde_json::Value::String(clean_display_path(&config.paths.game_dir)),
+            );
+        }
+        // Always ensure newer saves are never masked by an older or empty dataDir.
+        let latest_has_saves = pcsetup::has_saved_game_data(latest_data_dir);
+        let existing_data = paths_obj
+            .get("dataDir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let existing_matches_latest = existing_data
+            .as_ref()
+            .is_some_and(|p| norm_key(p) == norm_key(latest_data_dir));
+        if latest_has_saves && !existing_matches_latest {
+            paths_obj.insert(
+                "dataDir".to_owned(),
+                serde_json::Value::String(clean_display_path(latest_data_dir)),
+            );
+        } else if existing_data.is_none() && !latest_data_dir.as_os_str().is_empty() {
+            paths_obj.insert(
+                "dataDir".to_owned(),
+                serde_json::Value::String(clean_display_path(latest_data_dir)),
+            );
+        }
+    }
+
+    let mut encoded = serde_json::to_vec_pretty(&val)?;
+    encoded.push(b'\n');
+    atomic_write_bytes(&dest_cfg, &encoded)?;
+    Ok(Some(source_label.to_owned()))
+}
+
+pub fn execute_previous_port_rollback_with<FShort, FSpawn>(
+    base: &Path,
+    config: &Config,
+    opts: &RollbackOptions,
+    restore_shortcuts_fn: FShort,
+    spawn_port_fn: FSpawn,
+) -> Result<RollbackResult>
+where
+    FShort: FnOnce(&Path, &Path) -> Result<Vec<String>>,
+    FSpawn: FnOnce(&Path, &Path) -> Result<()>,
+{
+    ensure!(
+        !storage::has_reparse_component(base),
+        "Refusing rollback with reparse point in base directory"
+    );
+    let status = inspect_previous_port_rollback(base, config);
+    if !status.available {
+        bail!(
+            "{}",
+            status
+                .reason
+                .unwrap_or_else(|| "No intact previous DukkanGamesPort.exe installation found.".to_owned())
+        );
+    }
+    let port_dir = PathBuf::from(
+        status
+            .port_dir
+            .as_deref()
+            .context("Missing previous port directory")?,
+    );
+    let port_exe = PathBuf::from(
+        status
+            .port_exe
+            .as_deref()
+            .context("Missing previous port executable")?,
+    );
+    ensure!(
+        !storage::has_reparse_component(&port_dir) && !storage::is_reparse_point(&port_exe),
+        "Refusing rollback through reparse point or symlink"
+    );
+    ensure!(
+        port_exe.is_file() && port_dir.join(ENGINE_EXE_NAME).is_file(),
+        "Previous port binaries are missing"
+    );
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut restored_files: Vec<String> = Vec::new();
+
+    // 1. Protect latest saves FIRST (mirror to SavesVault + timestamped ZIP backup).
+    let latest_data_dir = choose_active_saves_dir(base, config, &port_dir);
+    let mut saves_backup_zip = None;
+    if pcsetup::has_saved_game_data(&latest_data_dir) {
+        if let Err(err) = pcsetup::sync_saves_to_vault(&latest_data_dir) {
+            warnings.push(format!("SavesVault sync note: {err:#}"));
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let backup_zip = base
+            .join("save-backups")
+            .join(format!("pre-rollback-{ts}.zip"));
+        pcsetup::backup_saves_zip(&latest_data_dir, &backup_zip)
+            .context("Backing up your current saves before rollback")?;
+        saves_backup_zip = Some(clean_display_path(&backup_zip));
+    }
+
+    // 2. Restore pre-v3 config safely without overwriting newer saves or Game Files\bindings.ini.
+    if let Some(label) =
+        update_port_launcher_config_safely(base, config, &port_dir, &latest_data_dir)?
+    {
+        restored_files.push(label);
+    }
+
+    let backup_dir = base.join("pre-v3-backup");
+    if backup_dir.is_dir() && !storage::has_reparse_component(&backup_dir) {
+        for fname in [
+            "bindings.ini",
+            "controls.ini",
+            "shader-prep-receipt.json",
+            "shader-prep-receipt-v07.json",
+        ] {
+            if copy_if_missing_safe(&backup_dir.join(fname), &port_dir.join(fname))? {
+                restored_files.push(fname.to_owned());
+            }
+        }
+    }
+
+    if copy_if_missing_safe(
+        &base.join("activation-receipt.json"),
+        &port_dir.join("activation-receipt.json"),
+    )? {
+        restored_files.push("activation-receipt.json".to_owned());
+    }
+
+    // 3. Optionally repoint Desktop & Start Menu shortcuts back to DukkanGamesPort.exe.
+    let shortcuts_restored = if opts.restore_shortcuts {
+        let icon = crate::installer::ensure_game_icon_extracted(base).unwrap_or_else(|_| port_exe.clone());
+        match restore_shortcuts_fn(&port_exe, &icon) {
+            Ok(list) => {
+                // Prevent a later v3 boot from silently overwriting the user's rolled-back shortcut.
+                if !list.is_empty() {
+                    let _ = atomic_write_bytes(&base.join(GTA_SHORTCUT_MARKER), b"1\n");
+                }
+                list
+            }
+            Err(err) => {
+                warnings.push(format!("Shortcut update note: {err:#}"));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    // 4. Optionally spawn DukkanGamesPort.exe with a clean environment.
+    let launched = if opts.launch_now {
+        spawn_port_fn(&port_exe, &port_dir)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(RollbackResult {
+        ok: true,
+        port_dir: clean_display_path(&port_dir),
+        port_exe: clean_display_path(&port_exe),
+        source_version: status.source_version,
+        saves_backup_zip,
+        restored_files,
+        shortcuts_restored,
+        launched,
+        warnings,
+    })
+}
+
+/// Spawns the previous `DukkanGamesPort.exe` cleanly without inheriting any `LARP_*` env vars.
+pub fn spawn_previous_port_clean(port_exe: &Path, port_dir: &Path) -> Result<()> {
+    let mut cmd = std::process::Command::new(port_exe);
+    cmd.current_dir(port_dir);
+    for (key, _) in std::env::vars_os() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("LARP_")
+            || upper.starts_with("VISE_")
+            || upper.starts_with("MIMALLOC_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.spawn()
+        .with_context(|| format!("Launching {}", port_exe.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_game_dir(root: &Path) -> PathBuf {
+        let game = root.join("GTA 6").join("Game Files");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(crate::config::GAME_EXE), b"MZ-game").unwrap();
+        fs::write(game.join("bindings.ini"), b"[keys]\njump = Space\n").unwrap();
+        game
+    }
+
+    fn seed_legacy_port(dir: &Path) {
+        fs::create_dir_all(dir.join("cache-v06")).unwrap();
+        fs::write(dir.join("cache-v06/shaders.bin"), b"warm-v06").unwrap();
+        fs::write(dir.join(PORT_EXE_NAME), b"MZ-legacy-port").unwrap();
+        fs::write(dir.join(ENGINE_EXE_NAME), b"MZ-legacy-engine").unwrap();
+    }
+
+    #[test]
+    fn inspect_detects_sibling_legacy_port_and_rejects_v3_overwritten_engine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("appdata-port");
+        fs::create_dir_all(&base).unwrap();
+        let game = seed_game_dir(tmp.path());
+        let legacy = tmp.path().join("GTA 6").join("DukkanGames Port");
+
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+
+        // Fresh v3 install -> unavailable.
+        let none = inspect_previous_port_rollback(&base, &cfg);
+        assert!(!none.available);
+        assert!(none.port_exe.is_none());
+
+        // Intact sibling legacy port -> available with warm cache-v06.
+        seed_legacy_port(&legacy);
+        let ok = inspect_previous_port_rollback(&base, &cfg);
+        assert!(ok.available);
+        assert!(ok.engine_present && ok.engine_intact);
+        assert!(ok.has_legacy_cache);
+        assert_eq!(ok.legacy_cache_name.as_deref(), Some("cache-v06"));
+        assert_eq!(
+            norm_key(Path::new(ok.port_dir.as_deref().unwrap())),
+            norm_key(&legacy)
+        );
+
+        // If engine-meta.json with cache_dir=cache-v08 sits beside DukkanGamesPort.exe, refuse mixing.
+        fs::write(
+            legacy.join(ENGINE_META_FILE),
+            r#"{"version":"1.0.2","cache_dir":"cache-v08","sha256":"abcd"}"#,
+        )
+        .unwrap();
+        let mixed = inspect_previous_port_rollback(&base, &cfg);
+        assert!(!mixed.available);
+        assert!(mixed.engine_present);
+        assert!(!mixed.engine_intact);
+        assert!(mixed.reason.as_deref().unwrap().contains("cache-v08"));
+    }
+
+    #[test]
+    fn execute_rollback_backs_up_newer_saves_preserves_game_bindings_and_restores_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("v3-base");
+        let v3_saves = base.join("data").join("7952987A").join("saves").join("slot1");
+        let pre_v3 = base.join("pre-v3-backup");
+        let v3_cache = base.join("cache-v08");
+        fs::create_dir_all(&v3_saves).unwrap();
+        fs::create_dir_all(&pre_v3).unwrap();
+        fs::create_dir_all(&v3_cache).unwrap();
+
+        fs::write(v3_saves.join("save.dat"), b"newest-v3-progress").unwrap();
+        fs::write(v3_cache.join("keep.bin"), b"keep-v08").unwrap();
+        fs::write(base.join("activation-receipt.json"), br#"{"ok":true}"#).unwrap();
+
+        let game = seed_game_dir(tmp.path());
+        let legacy = tmp.path().join("GTA 6").join("DukkanGames Port");
+        seed_legacy_port(&legacy);
+
+        fs::write(
+            pre_v3.join("launcher-config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "paths": {
+                    "dataDir": legacy.join("empty-old-data").to_string_lossy(),
+                    "cacheDir": legacy.join("cache-v06").to_string_lossy()
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(pre_v3.join("shader-prep-receipt.json"), br#"{"classic":1}"#).unwrap();
+        fs::write(
+            base.join("migration-receipt.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "sourceVersion": "v0.8.0-dukkangames.7",
+                "sourceDir": legacy.to_string_lossy(),
+                "migratedAt": "123",
+                "itemsMigrated": ["pre-v3-backup"],
+                "warnings": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game.clone();
+        cfg.paths.data_dir = base.join("data");
+
+        let mut shortcut_target = None;
+        let mut spawned_exe = None;
+        let res = execute_previous_port_rollback_with(
+            &base,
+            &cfg,
+            &RollbackOptions {
+                restore_shortcuts: true,
+                launch_now: true,
+            },
+            |exe, _icon| {
+                shortcut_target = Some(exe.to_path_buf());
+                Ok(vec!["Desktop\\Grand Theft Auto VI.lnk".to_owned()])
+            },
+            |exe, _dir| {
+                spawned_exe = Some(exe.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(res.ok);
+        assert!(res.launched);
+        assert_eq!(res.source_version.as_deref(), Some("v0.8.0-dukkangames.7"));
+        assert!(res.saves_backup_zip.as_deref().is_some_and(|p| Path::new(p).is_file()));
+        assert_eq!(shortcut_target.as_deref(), Some(legacy.join(PORT_EXE_NAME).as_path()));
+        assert_eq!(spawned_exe.as_deref(), Some(legacy.join(PORT_EXE_NAME).as_path()));
+
+        // Restored launcher-config.json must point to newer v3 saves (not empty old dataDir) and legacy engine!
+        let restored_cfg = read_json_strip_bom(&legacy.join("launcher-config.json")).unwrap();
+        assert_eq!(
+            norm_key(Path::new(restored_cfg["paths"]["dataDir"].as_str().unwrap())),
+            norm_key(&base.join("data"))
+        );
+        assert_eq!(
+            norm_key(Path::new(restored_cfg["paths"]["larpExe"].as_str().unwrap())),
+            norm_key(&legacy.join(ENGINE_EXE_NAME))
+        );
+        assert_eq!(
+            norm_key(Path::new(restored_cfg["paths"]["gameDir"].as_str().unwrap())),
+            norm_key(&game)
+        );
+        assert!(legacy.join("shader-prep-receipt.json").is_file());
+        assert!(legacy.join("activation-receipt.json").is_file());
+
+        // Protected assets untouched!
+        assert_eq!(fs::read(game.join("bindings.ini")).unwrap(), b"[keys]\njump = Space\n");
+        assert_eq!(fs::read(v3_saves.join("save.dat")).unwrap(), b"newest-v3-progress");
+        assert_eq!(fs::read(v3_cache.join("keep.bin")).unwrap(), b"keep-v08");
+        assert!(pre_v3.is_dir());
+        assert!(base.join(GTA_SHORTCUT_MARKER).is_file());
+    }
+
+    #[test]
+    fn choose_active_saves_dir_picks_newest_mtime_across_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("v3-base");
+        let port = tmp.path().join("GTA 6").join("DukkanGames Port");
+        let old_saves = base.join("data").join("7952987A").join("saves").join("slot1");
+        let new_saves = port.join("data").join("7952987A").join("saves").join("slot1");
+        fs::create_dir_all(&old_saves).unwrap();
+        fs::create_dir_all(&new_saves).unwrap();
+        fs::write(old_saves.join("save.dat"), b"older").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        fs::write(new_saves.join("save.dat"), b"newer").unwrap();
+
+        let mut cfg = Config::initial(&base);
+        cfg.paths.data_dir = base.join("data");
+        let chosen = choose_active_saves_dir(&base, &cfg, &port);
+        assert_eq!(norm_key(&chosen), norm_key(&port.join("data")));
+    }
+
+    #[test]
+    fn rollback_in_place_base_dir_snapshots_v3_config_and_keeps_onboarding_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("appdata-port");
+        fs::create_dir_all(base.join("pre-v3-backup")).unwrap();
+        let game = seed_game_dir(tmp.path());
+        seed_legacy_port(&base);
+
+        let mut v3_cfg = Config::initial(&base);
+        v3_cfg.paths.game_dir = game.clone();
+        v3_cfg.onboarding_completed = true;
+        v3_cfg.save(&base).unwrap();
+
+        fs::write(
+            base.join("pre-v3-backup").join("launcher-config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "paths": { "cacheDir": base.join("cache-v06").to_string_lossy() }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res = execute_previous_port_rollback_with(
+            &base,
+            &v3_cfg,
+            &RollbackOptions {
+                restore_shortcuts: false,
+                launch_now: false,
+            },
+            |_, _| Ok(Vec::new()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(res.ok);
+        assert!(base.join("v3-config-backup.json").is_file());
+        let restored = read_json_strip_bom(&base.join("launcher-config.json")).unwrap();
+        assert_eq!(restored["onboardingCompleted"].as_bool(), Some(true));
+        assert_eq!(
+            norm_key(Path::new(restored["paths"]["larpExe"].as_str().unwrap())),
+            norm_key(&base.join(ENGINE_EXE_NAME))
+        );
+    }
+
+    #[test]
+    fn rollback_preserves_existing_separate_port_config_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("v3-base");
+        fs::create_dir_all(base.join("pre-v3-backup")).unwrap();
+        let game = seed_game_dir(tmp.path());
+        let legacy = tmp.path().join("GTA 6").join("DukkanGames Port");
+        seed_legacy_port(&legacy);
+
+        fs::write(
+            base.join("pre-v3-backup").join("launcher-config.json"),
+            br#"{"customFlag":"from-old-backup","paths":{}}"#,
+        )
+        .unwrap();
+        fs::write(
+            legacy.join("launcher-config.json"),
+            br#"{"customFlag":"user-live-edit","paths":{}}"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+        let res = execute_previous_port_rollback_with(
+            &base,
+            &cfg,
+            &RollbackOptions {
+                restore_shortcuts: false,
+                launch_now: false,
+            },
+            |_, _| Ok(Vec::new()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(res.ok);
+        let live = read_json_strip_bom(&legacy.join("launcher-config.json")).unwrap();
+        assert_eq!(live["customFlag"].as_str(), Some("user-live-edit"));
+    }
+}

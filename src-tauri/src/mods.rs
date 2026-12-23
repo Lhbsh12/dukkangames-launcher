@@ -48,8 +48,17 @@ pub struct ModRow {
 }
 
 pub(crate) fn resolve_mods_runtime_root(config: &Config) -> Result<PathBuf> {
+    let base = crate::installer::default_port_install_dir();
     if config.paths.larp_exe.as_os_str().is_empty() {
-        return Ok(crate::installer::default_port_install_dir());
+        return Ok(crate::config::resolve_runtime_root_for_write(&base, config));
+    }
+    if let Ok(dir) = process::runtime_dir(&config.paths.larp_exe) {
+        if !crate::config::is_legacy_port_dir(&dir)
+            || crate::engine_mgr::is_v3_compatible_engine(&config.paths.larp_exe)
+        {
+            return Ok(dir);
+        }
+        return Ok(crate::config::resolve_runtime_root_for_write(&base, config));
     }
     process::runtime_dir(&config.paths.larp_exe)
 }
@@ -1373,12 +1382,6 @@ fn reconcile_best_effort_with_presets(dir: &Path, presets: Option<&Path>) {
     }
 }
 
-fn reconcile_best_effort(config: &Config, dir: &Path) {
-    if let Ok(presets) = standard_mods_dir(config) {
-        let _ = crate::mod_catalog::reconcile_engines(dir, &presets);
-    }
-}
-
 fn snapshot(dir: PathBuf) -> Result<ModList> {
     let mods = larp_modman::list(&dir)
         .with_context(|| format!("Reading {}", dir.display()))?
@@ -1531,11 +1534,10 @@ pub fn mods_set_all_off(
     mods_set_all_off_inner_with_presets(config, presets, off)
 }
 
-fn mods_enable_inner(config: Config, name: String) -> Reply<ModList> {
+fn mods_enable_inner_with_presets(config: Config, presets: PathBuf, name: String) -> Reply<ModList> {
     reply((|| {
         ensure_not_engine_managed(&name)?;
         let dir = mods_dir(&config)?;
-        let presets = standard_mods_dir(&config)?;
         let was_all_off = larp_modman::is_all_off(&dir);
         if was_all_off {
             larp_modman::set_all_off(&dir, false)?;
@@ -1595,30 +1597,40 @@ fn mods_enable_inner(config: Config, name: String) -> Reply<ModList> {
                 resolve_active_arabic_mode(&port_root, &dir),
             );
         }
-        reconcile_best_effort(&config, &dir);
+        reconcile_best_effort_with_presets(&dir, Some(&presets));
         relocate_builtin_root_plugins(&dir)
             .context("Relocating legacy built-in menus into plugins")?;
         snapshot(dir)
     })())
 }
 
+#[cfg(test)]
+fn mods_enable_inner(config: Config, name: String) -> Reply<ModList> {
+    let presets = match standard_mods_dir(&config) {
+        Ok(p) => p,
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    mods_enable_inner_with_presets(config, presets, name)
+}
+
 #[tauri::command]
 pub fn mods_enable(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     name: String,
 ) -> Reply<ModList> {
     let _op_guard = acquire_mutation_guard(&state)?;
-    mods_enable_inner(config, name)
+    let presets = reply(resolve_standard_mods_dir_for_app(&app, &config))?;
+    mods_enable_inner_with_presets(config, presets, name)
 }
 
-fn mods_enable_many_inner(config: Config, names: Vec<String>) -> Reply<ModList> {
+fn mods_enable_many_inner_with_presets(config: Config, presets: PathBuf, names: Vec<String>) -> Reply<ModList> {
     reply((|| {
         for name in &names {
             ensure_not_engine_managed(name)?;
         }
         let dir = mods_dir(&config)?;
-        let presets = standard_mods_dir(&config)?;
         let was_all_off = larp_modman::is_all_off(&dir);
         if was_all_off {
             larp_modman::set_all_off(&dir, false)?;
@@ -1704,27 +1716,38 @@ fn mods_enable_many_inner(config: Config, names: Vec<String>) -> Reply<ModList> 
                 );
             }
         }
-        reconcile_best_effort(&config, &dir);
+        reconcile_best_effort_with_presets(&dir, Some(&presets));
         relocate_builtin_root_plugins(&dir)
             .context("Relocating legacy built-in menus into plugins")?;
         snapshot(dir)
     })())
 }
 
+#[cfg(test)]
+fn mods_enable_many_inner(config: Config, names: Vec<String>) -> Reply<ModList> {
+    let presets = match standard_mods_dir(&config) {
+        Ok(p) => p,
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    mods_enable_many_inner_with_presets(config, presets, names)
+}
+
 #[tauri::command]
 pub fn mods_enable_many(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     names: Vec<String>,
 ) -> Reply<ModList> {
     let _op_guard = acquire_mutation_guard(&state)?;
-    mods_enable_many_inner(config, names)
+    let presets = reply(resolve_standard_mods_dir_for_app(&app, &config))?;
+    mods_enable_many_inner_with_presets(config, presets, names)
 }
 
 #[tauri::command]
-pub fn mods_standard_available(config: Config) -> Reply<Vec<String>> {
+pub fn mods_standard_available(app: tauri::AppHandle, config: Config) -> Reply<Vec<String>> {
     reply((|| {
-        let presets = standard_mods_dir(&config)?;
+        let presets = resolve_standard_mods_dir_for_app(&app, &config)?;
         if !presets.is_dir() {
             return Ok(Vec::new());
         }
@@ -1743,10 +1766,9 @@ pub fn mods_standard_available(config: Config) -> Reply<Vec<String>> {
     })())
 }
 
-fn mods_restore_standard_mod_inner(config: Config, name: String) -> Reply<ModList> {
+fn mods_restore_standard_mod_inner_with_presets(config: Config, presets: PathBuf, name: String) -> Reply<ModList> {
     reply((|| {
         let dir = mods_dir(&config)?;
-        let presets = standard_mods_dir(&config)?;
         let Some(payload) = find_standard_payload(&presets, &name)? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1813,41 +1835,60 @@ fn mods_restore_standard_mod_inner(config: Config, name: String) -> Reply<ModLis
             &dir,
             resolve_active_arabic_mode(&port_root, &dir),
         );
-        reconcile_best_effort(&config, &dir);
+        reconcile_best_effort_with_presets(&dir, Some(&presets));
         snapshot(dir)
     })())
 }
 
+#[cfg(test)]
+fn mods_restore_standard_mod_inner(config: Config, name: String) -> Reply<ModList> {
+    let presets = match standard_mods_dir(&config) {
+        Ok(p) => p,
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    mods_restore_standard_mod_inner_with_presets(config, presets, name)
+}
+
 #[tauri::command]
 pub fn mods_restore_standard_mod(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     name: String,
 ) -> Reply<ModList> {
     let _op_guard = acquire_mutation_guard(&state)?;
-    mods_restore_standard_mod_inner(config, name)
+    let presets = reply(resolve_standard_mods_dir_for_app(&app, &config))?;
+    mods_restore_standard_mod_inner_with_presets(config, presets, name)
 }
 
-fn mods_disable_inner(config: Config, name: String) -> Reply<ModList> {
-    reply(change(&config, |dir| {
+fn mods_disable_inner_with_presets(config: Config, presets: Option<&Path>, name: String) -> Reply<ModList> {
+    reply(change_with_presets(&config, presets, |dir| {
         ensure_not_engine_managed(&name)?;
         larp_modman::disable(dir, &name)?;
         stash_companions_on_disable(dir, &name)
     }))
 }
 
+#[cfg(test)]
+fn mods_disable_inner(config: Config, name: String) -> Reply<ModList> {
+    let presets = standard_mods_dir(&config).ok();
+    mods_disable_inner_with_presets(config, presets.as_deref(), name)
+}
+
 #[tauri::command]
 pub fn mods_disable(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     name: String,
 ) -> Reply<ModList> {
     let _op_guard = acquire_mutation_guard(&state)?;
-    mods_disable_inner(config, name)
+    let presets = resolve_standard_mods_dir_for_app(&app, &config).ok();
+    mods_disable_inner_with_presets(config, presets.as_deref(), name)
 }
 
-fn mods_disable_many_inner(config: Config, names: Vec<String>) -> Reply<ModList> {
-    reply(change(&config, |dir| {
+fn mods_disable_many_inner_with_presets(config: Config, presets: Option<&Path>, names: Vec<String>) -> Reply<ModList> {
+    reply(change_with_presets(&config, presets, |dir| {
         let existing = larp_modman::list(dir)?;
         for name in &names {
             ensure_not_engine_managed(name)?;
@@ -1863,36 +1904,53 @@ fn mods_disable_many_inner(config: Config, names: Vec<String>) -> Reply<ModList>
     }))
 }
 
+#[cfg(test)]
+fn mods_disable_many_inner(config: Config, names: Vec<String>) -> Reply<ModList> {
+    let presets = standard_mods_dir(&config).ok();
+    mods_disable_many_inner_with_presets(config, presets.as_deref(), names)
+}
+
 #[tauri::command]
 pub fn mods_disable_many(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     names: Vec<String>,
 ) -> Reply<ModList> {
     let _op_guard = acquire_mutation_guard(&state)?;
-    mods_disable_many_inner(config, names)
+    let presets = resolve_standard_mods_dir_for_app(&app, &config).ok();
+    mods_disable_many_inner_with_presets(config, presets.as_deref(), names)
 }
 
-fn mods_remove_inner(config: Config, name: String) -> Reply<ModList> {
-    reply(change(&config, |dir| {
+fn mods_remove_inner_with_presets(config: Config, presets: Option<&Path>, name: String) -> Reply<ModList> {
+    reply(change_with_presets(&config, presets, |dir| {
         ensure_not_engine_managed(&name)?;
         larp_modman::remove(dir, &name)?;
         stash_companions_on_disable(dir, &name)
     }))
 }
 
+#[cfg(test)]
+fn mods_remove_inner(config: Config, name: String) -> Reply<ModList> {
+    let presets = standard_mods_dir(&config).ok();
+    mods_remove_inner_with_presets(config, presets.as_deref(), name)
+}
+
 #[tauri::command]
 pub fn mods_remove(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     name: String,
 ) -> Reply<ModList> {
     let _op_guard = acquire_mutation_guard(&state)?;
-    mods_remove_inner(config, name)
+    let presets = resolve_standard_mods_dir_for_app(&app, &config).ok();
+    mods_remove_inner_with_presets(config, presets.as_deref(), name)
 }
 
-fn mods_remove_with_dependents_inner(
+fn mods_remove_with_dependents_inner_with_presets(
     config: Config,
+    presets: PathBuf,
     name: String,
     dependents: Vec<String>,
 ) -> Reply<ModList> {
@@ -1902,7 +1960,6 @@ fn mods_remove_with_dependents_inner(
             ensure_not_engine_managed(dep)?;
         }
         let dir = mods_dir(&config)?;
-        let presets = standard_mods_dir(&config)?;
         let existing = larp_modman::list(&dir)?;
         let mut disabled_deps: Vec<String> = Vec::new();
         let mut stashed_deps: Vec<String> = Vec::new();
@@ -1961,24 +2018,39 @@ fn mods_remove_with_dependents_inner(
             return Err(anyhow::Error::new(err).context(ctx));
         }
         stash_companions_on_disable(&dir, &name)?;
-        reconcile_best_effort(&config, &dir);
+        reconcile_best_effort_with_presets(&dir, Some(&presets));
         snapshot(dir)
     })())
 }
 
+#[cfg(test)]
+fn mods_remove_with_dependents_inner(
+    config: Config,
+    name: String,
+    dependents: Vec<String>,
+) -> Reply<ModList> {
+    let presets = match standard_mods_dir(&config) {
+        Ok(p) => p,
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    mods_remove_with_dependents_inner_with_presets(config, presets, name, dependents)
+}
+
 #[tauri::command]
 pub fn mods_remove_with_dependents(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     name: String,
     dependents: Vec<String>,
 ) -> Reply<ModList> {
     let _op_guard = acquire_mutation_guard(&state)?;
-    mods_remove_with_dependents_inner(config, name, dependents)
+    let presets = reply(resolve_standard_mods_dir_for_app(&app, &config))?;
+    mods_remove_with_dependents_inner_with_presets(config, presets, name, dependents)
 }
 
-fn mods_add_inner(config: Config, source: PathBuf, overwrite: bool) -> Reply<ModList> {
-    reply(change(&config, |dir| {
+fn mods_add_inner_with_presets(config: Config, presets: Option<&Path>, source: PathBuf, overwrite: bool) -> Reply<ModList> {
+    reply(change_with_presets(&config, presets, |dir| {
         let was_all_off = larp_modman::is_all_off(dir);
         if was_all_off {
             larp_modman::set_all_off(dir, false)?;
@@ -2002,15 +2074,23 @@ fn mods_add_inner(config: Config, source: PathBuf, overwrite: bool) -> Reply<Mod
     }))
 }
 
+#[cfg(test)]
+fn mods_add_inner(config: Config, source: PathBuf, overwrite: bool) -> Reply<ModList> {
+    let presets = standard_mods_dir(&config).ok();
+    mods_add_inner_with_presets(config, presets.as_deref(), source, overwrite)
+}
+
 #[tauri::command]
 pub fn mods_add(
+    app: tauri::AppHandle,
     state: State<'_, crate::Launcher>,
     config: Config,
     source: PathBuf,
     overwrite: bool,
 ) -> Reply<ModList> {
     let _op_guard = acquire_mutation_guard(&state)?;
-    mods_add_inner(config, source, overwrite)
+    let presets = resolve_standard_mods_dir_for_app(&app, &config).ok();
+    mods_add_inner_with_presets(config, presets.as_deref(), source, overwrite)
 }
 
 fn add_zip_package(dir: &Path, archive_path: &Path, overwrite: bool) -> std::io::Result<()> {

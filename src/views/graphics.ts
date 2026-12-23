@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import {
   allowedFrameGenChoices,
   allowedResolutions,
@@ -10,7 +11,17 @@ import {
   monitorMaxLabel,
 } from '../hardware-caps'
 import { getLang, t } from '../i18n/index'
-import { currentFit, renderCompactFitMeter } from '../vram-fit'
+import {
+  computeTrimPlan,
+  currentFit,
+  dismissFitWarning,
+  fetchLmbConfigFit,
+  getLastFitTrim,
+  renderCompactFitMeter,
+  renderFitHint,
+  setLastFitTrim,
+} from '../vram-fit'
+import type { ConfigFit } from '../budget'
 import type {
   Config,
   Hardware,
@@ -21,7 +32,10 @@ import type {
   LmbSettingMetaDto,
   LmbStateDto,
   LmbValuePatch,
+  ProfileApplyResult,
+  ProfileListResult,
   ShellViewContext,
+  UserProfile,
   Values,
 } from '../types'
 
@@ -216,6 +230,14 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
   let toastTone: 'ok' | 'warn' | 'danger' | '' = ''
   let toastTimer: number | undefined
   let advancedBuiltForKeyCount = -1
+  let fitSeq = 0
+  let latestFit: ConfigFit | null = null
+  let profilesState: ProfileListResult = { profiles: [], activeProfile: null, hasUndoSnapshot: false }
+  let selectedProfileId = ''
+  let profileBusy = false
+  let profileActionMode: 'none' | 'save' | 'rename' | 'delete' = 'none'
+  let profileNameDraft = ''
+  let profileIncludeKeybinds = true
 
   // Build skeleton ONCE on mount (zero full-container innerHTML rewrites on edits).
   container.innerHTML = `
@@ -235,6 +257,28 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
         <div data-el="vram-meter"></div>
       </div>
       <div class="vc-toast-host" aria-live="polite"><div data-el="toast" class="vc-toast" hidden role="status"></div></div>
+
+      <section class="vc-card" data-el="profiles-card">
+        <div class="vc-card-head">
+          <div>
+            <h3 class="vc-card-title" data-el="profiles-title"></h3>
+            <p class="vc-card-sub" data-el="profiles-sub"></p>
+          </div>
+          <span class="vc-badge vc-badge-accent" data-el="profiles-active-badge" hidden></span>
+        </div>
+        <div class="gfx-profiles-bar" data-el="profiles-bar">
+          <select class="gfx-profile-select" data-el="profile-select"></select>
+          <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" data-el="profile-apply-btn"></button>
+          <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-el="profile-save-btn"></button>
+          <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-el="profile-update-btn"></button>
+          <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-el="profile-rename-btn"></button>
+          <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-el="profile-delete-btn"></button>
+          <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-el="profile-undo-btn"></button>
+          <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-el="profile-export-btn"></button>
+          <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-el="profile-import-btn"></button>
+        </div>
+        <div data-el="profile-inline-slot"></div>
+      </section>
 
       <section class="vc-card">
         <div class="vc-card-head">
@@ -302,6 +346,19 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
     tabBar: q<HTMLElement>('tab-bar'),
     rawWarning: q<HTMLElement>('raw-warning'),
     rowList: q<HTMLElement>('row-list'),
+    profilesTitle: q<HTMLElement>('profiles-title'),
+    profilesSub: q<HTMLElement>('profiles-sub'),
+    profilesActiveBadge: q<HTMLElement>('profiles-active-badge'),
+    profileSelect: q<HTMLSelectElement>('profile-select'),
+    profileApplyBtn: q<HTMLButtonElement>('profile-apply-btn'),
+    profileSaveBtn: q<HTMLButtonElement>('profile-save-btn'),
+    profileUpdateBtn: q<HTMLButtonElement>('profile-update-btn'),
+    profileRenameBtn: q<HTMLButtonElement>('profile-rename-btn'),
+    profileDeleteBtn: q<HTMLButtonElement>('profile-delete-btn'),
+    profileUndoBtn: q<HTMLButtonElement>('profile-undo-btn'),
+    profileExportBtn: q<HTMLButtonElement>('profile-export-btn'),
+    profileImportBtn: q<HTMLButtonElement>('profile-import-btn'),
+    profileInlineSlot: q<HTMLElement>('profile-inline-slot'),
   }
 
   const essSlots = {
@@ -715,7 +772,7 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
     if (fgMultDef) {
       const fgBackVal = fgBackDef ? state.values[fullKey(fgBackDef.section, fgBackDef.key)] : undefined
       const useMfg = state.values['graphics.mfg_unlocker'] === 'auto'
-      const allowedFg = allowedFrameGenChoices(hw, fgBackVal, useMfg)
+      const allowedFg = allowedFrameGenChoices(hw, fgBackVal, useMfg, state.pipeline.fgBackend)
       const opts = allowedFg
         .map((val) => `<option value="${esc(val)}">${esc(frameGenLabel(val, hw, fgBackVal, isAr, state.pipeline.fgBackend))}</option>`)
         .join('')
@@ -845,6 +902,11 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
     const activePresetNorm = (state.activePreset ?? '').toLowerCase()
     els.customBadge.hidden = activePresetNorm !== 'custom'
 
+    const lowVramForHighEnd =
+      activePresetNorm === 'high_end_pc' && Boolean(hw?.vramBytes && hw.vramBytes < 15.5 * 1024 ** 3)
+    const highEndWarnHtml = lowVramForHighEnd
+      ? `<div class="vc-banner is-warn" role="alert" style="margin-top:6px">${isAr ? `تحذير: وضع ${bdi('High-End PC')} يتطلب ${bdi('>= 16 GB VRAM')} وقد يسبب تقطيعاً شديداً على بطاقتك الحالية. اختر ${bdi('Series S')} أو ${bdi('Low-Spec')} لأداء مستقر.` : `Warning: High-End PC requires ${bdi('>= 16 GB VRAM')} and may severely stutter on your current GPU. Pick Series S or Low-Spec for smooth gameplay.`}</div>`
+      : ''
     // Preset cards
     els.presetGrid.querySelectorAll<HTMLButtonElement>('[data-preset-id]').forEach((btn) => {
       const id = btn.dataset.presetId ?? ''
@@ -853,8 +915,8 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
       const nameEl = btn.querySelector<HTMLElement>(`[data-preset-name="${CSS.escape(id)}"]`)
       const descEl = btn.querySelector<HTMLElement>(`[data-preset-desc="${CSS.escape(id)}"]`)
       const recEl = btn.querySelector<HTMLElement>(`[data-preset-rec="${CSS.escape(id)}"]`)
-      if (nameEl) nameEl.innerHTML = esc(tierName(id, preset)).replace(/6 GB/g, bdi('6 GB'))
-      if (descEl) descEl.innerHTML = esc(tierDesc(id, preset)).replace(/6 GB/g, bdi('6 GB'))
+      if (nameEl) nameEl.innerHTML = esc(tierName(id, preset)).replace(/(6 GB|16 GB)/g, (m) => bdi(m))
+      if (descEl) descEl.innerHTML = esc(tierDesc(id, preset)).replace(/(6 GB|16 GB)/g, (m) => bdi(m))
       if (recEl) {
         const isRec = id === state.recommendedPreset
         recEl.hidden = !isRec
@@ -862,15 +924,46 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
       }
     })
 
-    // VRAM Fit Meter (adapted from LmbStateDto)
+    // VRAM Fit Meter (immediate local estimate + authoritative lmb_config_fit sync)
     const fitConfig = adaptConfigForVramFit(ctx.config, state, hw)
     const fitValues = adaptLmbValuesForVramFit(state, state.settings)
-    const fit = currentFit(hw, hwPending, true, fitConfig, fitValues)
-    const budgetLabel = isAr ? 'الميزانية المتاحة المقاسة (DXGI)' : 'Measured DXGI Available Budget'
-    const estLabel = isAr ? 'تقدير استهلاك اللعبة (تقديري)' : 'Estimated Game Footprint (Estimate)'
-    els.vramMeter.innerHTML = fit.budget_gb > 0
-      ? `<div class="vc-row-between" style="font-size:12px;opacity:0.85;margin-bottom:4px"><span>${esc(estLabel)}: ${bdi(`${fit.estimated_gb.toFixed(2)} GB`)}</span><span>${esc(budgetLabel)}: ${bdi(`${fit.budget_gb.toFixed(2)} GB`)}</span></div>${renderCompactFitMeter(fit)}`
-      : ''
+    const localFit = currentFit(hw, hwPending, true, fitConfig, fitValues)
+    latestFit = localFit
+    const renderVramFit = (fit: ConfigFit) => {
+      const budgetLabel = isAr ? 'الميزانية المتاحة المقاسة (DXGI)' : 'Measured DXGI Available Budget'
+      const estLabel = isAr ? 'تقدير استهلاك اللعبة (تقديري)' : 'Estimated Game Footprint (Estimate)'
+      els.vramMeter.innerHTML = highEndWarnHtml + (fit.budget_gb > 0
+        ? `<div class="vc-row-between" style="font-size:12px;opacity:0.85;margin-bottom:4px"><span>${esc(estLabel)}: ${bdi(`${fit.estimated_gb.toFixed(2)} GB`)}</span><span>${esc(budgetLabel)}: ${bdi(`${fit.budget_gb.toFixed(2)} GB`)}</span></div>${renderCompactFitMeter(fit)}${renderFitHint(fit)}`
+        : '')
+      els.vramMeter.querySelector<HTMLButtonElement>('[data-action="trim-fit"]')?.addEventListener('click', () => {
+        if (!lmbState || busy) return
+        const plan = computeTrimPlan(hw, fitConfig, fitValues)
+        if (!plan) return
+        const patches = trimMapToLmbPatches(plan.applyLaunch, plan.applySettings)
+        if (patches.length === 0) return
+        setLastFitTrim(plan.undo)
+        void applyPatches(patches)
+      })
+      els.vramMeter.querySelector<HTMLButtonElement>('[data-action="undo-fit"]')?.addEventListener('click', () => {
+        if (!lmbState || busy) return
+        const undo = getLastFitTrim()
+        if (!undo) return
+        const patches = trimMapToLmbPatches(undo.undoLaunch, undo.undoSettings)
+        setLastFitTrim(undefined)
+        if (patches.length > 0) void applyPatches(patches)
+      })
+      els.vramMeter.querySelector<HTMLButtonElement>('[data-action="dismiss-fit"]')?.addEventListener('click', () => {
+        dismissFitWarning(hw, fitConfig, fitValues)
+        renderVramFit(latestFit ?? localFit)
+      })
+    }
+    renderVramFit(localFit)
+    const seq = ++fitSeq
+    void fetchLmbConfigFit(hw, hwPending, true, fitConfig, fitValues).then((remoteFit) => {
+      if (disposed || seq !== fitSeq) return
+      latestFit = remoteFit
+      renderVramFit(remoteFit)
+    })
 
     // Pipeline effective pills
     const p = state.pipeline
@@ -883,13 +976,13 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
     ].filter(Boolean).join('')
     els.pipelinePills.innerHTML = pillsHtml
 
-    // Patch Essentials hardware-clamped options if needed
+    // Patch Essentials + Advanced hardware-clamped options if needed
     const resDef = findSetting(state.settings, ['display.resolution', 'resolution'])
     if (resDef) {
       const fk = fullKey(resDef.section, resDef.key)
       const allowedRes = allowedResolutions(hw, 'advanced')
       const clampedRes = clampResolution(state.values[fk], allowedRes)
-      essSlots.resolution.querySelectorAll<HTMLSelectElement>(`select[data-ctl-key="${CSS.escape(fk)}"]`).forEach((sel) => {
+      container.querySelectorAll<HTMLSelectElement>(`select[data-ctl-key="${CSS.escape(fk)}"]`).forEach((sel) => {
         if (sel.options.length !== allowedRes.length) {
           sel.innerHTML = allowedRes.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')
         }
@@ -903,7 +996,7 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
       const useMfg = state.values['graphics.mfg_unlocker'] === 'auto'
       const allowedFg = allowedFrameGenChoices(hw, fgBack, useMfg, state.pipeline.fgBackend)
       const clampedFg = clampFrameGen(state.values[fk], allowedFg)
-      essSlots.frame_generation.querySelectorAll<HTMLSelectElement>(`select[data-ctl-key="${CSS.escape(fk)}"]`).forEach((sel) => {
+      container.querySelectorAll<HTMLSelectElement>(`select[data-ctl-key="${CSS.escape(fk)}"]`).forEach((sel) => {
         sel.innerHTML = allowedFg
           .map((val) => `<option value="${esc(val)}">${esc(frameGenLabel(val, hw, fgBack, isAr, state.pipeline.fgBackend))}</option>`)
           .join('')
@@ -973,6 +1066,363 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
   }
 
   // Event listeners for toolbar
+  const trimMapToLmbPatches = (launchPatch: Partial<Config['launch']>, settingsPatch: Values): LmbValuePatch[] => {
+    const patches: LmbValuePatch[] = []
+    if (launchPatch.console !== undefined) patches.push({ section: 'meta', key: 'console', value: launchPatch.console })
+    if (launchPatch.dlssPreset !== undefined) patches.push({ section: 'graphics', key: 'dlss_preset', value: launchPatch.dlssPreset })
+    if (launchPatch.dlssInt8 !== undefined) patches.push({ section: 'graphics', key: 'dlss_int8', value: launchPatch.dlssInt8 })
+    if (settingsPatch.upscaler !== undefined) patches.push({ section: 'graphics', key: 'upscaler', value: settingsPatch.upscaler })
+    if (settingsPatch.upscaler_mode !== undefined) patches.push({ section: 'graphics', key: 'upscaler_mode', value: settingsPatch.upscaler_mode })
+    if (settingsPatch.ray_reconstruction !== undefined) patches.push({ section: 'graphics', key: 'ray_reconstruction', value: settingsPatch.ray_reconstruction })
+    if (settingsPatch.frame_warp !== undefined) patches.push({ section: 'graphics', key: 'frame_warp', value: settingsPatch.frame_warp })
+    if (settingsPatch.frame_generation !== undefined) patches.push({ section: 'graphics', key: 'fg_multiplier', value: settingsPatch.frame_generation })
+    return patches
+  }
+
+  const isBuiltInProfile = (p: UserProfile | undefined): boolean => Boolean(p?.isBuiltIn || p?.readOnly)
+
+  const renderProfilesSection = () => {
+    const isAr = getLang() === 'ar'
+    const list = profilesState.profiles
+    const activeId = profilesState.activeProfile ?? ''
+    const currentId =
+      selectedProfileId && list.some((p) => p.id === selectedProfileId)
+        ? selectedProfileId
+        : activeId && list.some((p) => p.id === activeId)
+          ? activeId
+          : (list[0]?.id ?? '')
+    selectedProfileId = currentId
+    const selected = list.find((p) => p.id === currentId)
+    const activeProf = list.find((p) => p.id === activeId)
+    const locked = isBuiltInProfile(selected)
+    const activeLocked = isBuiltInProfile(activeProf)
+
+    els.profilesTitle.textContent = isAr ? 'الملفات المحفوظة' : 'Saved Profiles'
+    els.profilesSub.textContent = isAr
+      ? 'احفظ أو بدّل أو صدّر توليفة إعداداتك الكاملة (lmb.toml والأزرار) في أي وقت.'
+      : 'Save, apply, undo, or export/import full graphics profiles (.json) anytime.'
+
+    if (activeProf) {
+      els.profilesActiveBadge.hidden = false
+      els.profilesActiveBadge.textContent = isAr ? `النشط: ${activeProf.name}` : `Active: ${activeProf.name}`
+    } else {
+      els.profilesActiveBadge.hidden = true
+      els.profilesActiveBadge.textContent = ''
+    }
+
+    if (list.length === 0) {
+      els.profileSelect.innerHTML = `<option value="">${esc(isAr ? 'لا توجد ملفات محفوظة بعد' : 'No saved profiles yet')}</option>`
+    } else {
+      els.profileSelect.innerHTML = list
+        .map((p) => {
+          const tag = isBuiltInProfile(p) ? (isAr ? ' · مدمج' : ' · Built-in') : ''
+          return `<option value="${esc(p.id)}"${p.id === currentId ? ' selected' : ''}>${esc(p.name + tag)}</option>`
+        })
+        .join('')
+    }
+
+    els.profileApplyBtn.textContent = isAr ? 'تطبيق' : 'Apply'
+    els.profileSaveBtn.textContent = isAr ? 'حفظ جديد' : 'Save New'
+    els.profileUpdateBtn.textContent = isAr ? 'تحديث النشط' : 'Update Current'
+    els.profileRenameBtn.textContent = isAr ? 'إعادة تسمية' : 'Rename'
+    els.profileDeleteBtn.textContent = isAr ? 'حذف' : 'Delete'
+    els.profileUndoBtn.textContent = isAr ? 'تراجع' : 'Undo'
+    els.profileExportBtn.textContent = isAr ? 'تصدير' : 'Export'
+    els.profileImportBtn.textContent = isAr ? 'استيراد' : 'Import'
+
+    els.profileSelect.disabled = profileBusy || list.length === 0
+    els.profileApplyBtn.disabled = profileBusy || !currentId
+    els.profileSaveBtn.disabled = profileBusy
+    els.profileUpdateBtn.disabled = profileBusy || !activeProf || activeLocked
+    els.profileRenameBtn.disabled = profileBusy || !selected || locked
+    els.profileDeleteBtn.disabled = profileBusy || !selected || locked
+    els.profileUndoBtn.disabled = profileBusy || !profilesState.hasUndoSnapshot
+    els.profileExportBtn.disabled = profileBusy || !selected
+    els.profileImportBtn.disabled = profileBusy
+
+    if (profileActionMode === 'save' || profileActionMode === 'rename') {
+      const isRename = profileActionMode === 'rename'
+      els.profileInlineSlot.innerHTML = `
+        <div class="gfx-profile-inline-form" style="margin-top:8px;">
+          <input type="text" class="gfx-search-input" id="gfxProfileNameInput" maxlength="80" placeholder="${esc(isAr ? 'اسم الملف…' : 'Profile name…')}" value="${esc(profileNameDraft)}" style="flex:1 1 200px;" />
+          ${
+            !isRename
+              ? `<label class="vc-toggle" style="font-size:12px;">
+                  <input type="checkbox" id="gfxProfileKeybindsCheck"${profileIncludeKeybinds ? ' checked' : ''} />
+                  <span>${esc(isAr ? 'تضمين الأزرار' : 'Include keybinds')}</span>
+                </label>`
+              : ''
+          }
+          <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="gfxProfileInlineConfirm">${esc(isAr ? 'حفظ' : 'Save')}</button>
+          <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="gfxProfileInlineCancel">${esc(isAr ? 'إلغاء' : 'Cancel')}</button>
+        </div>`
+      const inputEl = els.profileInlineSlot.querySelector<HTMLInputElement>('#gfxProfileNameInput')
+      inputEl?.addEventListener('input', () => {
+        profileNameDraft = inputEl.value
+      })
+      els.profileInlineSlot.querySelector<HTMLInputElement>('#gfxProfileKeybindsCheck')?.addEventListener('change', (e) => {
+        profileIncludeKeybinds = (e.currentTarget as HTMLInputElement).checked
+      })
+      els.profileInlineSlot.querySelector('#gfxProfileInlineCancel')?.addEventListener('click', () => {
+        profileActionMode = 'none'
+        renderProfilesSection()
+      })
+      els.profileInlineSlot.querySelector('#gfxProfileInlineConfirm')?.addEventListener('click', () => {
+        const cleanName = profileNameDraft.trim()
+        if (!cleanName) {
+          showToast(isAr ? 'أدخل اسم الملف أولاً.' : 'Enter a profile name first.', 'warn')
+          return
+        }
+        void (async () => {
+          profileBusy = true
+          renderProfilesSection()
+          try {
+            if (isRename && selected) {
+              await invoke<UserProfile>('rename_profile', { id: selected.id, newName: cleanName })
+              showToast(isAr ? 'تمت إعادة تسمية الملف.' : 'Profile renamed.', 'ok')
+            } else {
+              const saved = await invoke<UserProfile>('save_profile', {
+                name: cleanName,
+                id: null,
+                includeKeybinds: profileIncludeKeybinds,
+              })
+              selectedProfileId = saved.id
+              showToast(isAr ? 'تم حفظ الملف الجديد.' : 'Profile saved.', 'ok')
+            }
+            profileActionMode = 'none'
+            await refreshProfiles()
+          } catch (err) {
+            showToast(String(err), 'danger')
+          } finally {
+            profileBusy = false
+            if (!disposed) renderProfilesSection()
+          }
+        })()
+      })
+    } else if (profileActionMode === 'delete' && selected) {
+      els.profileInlineSlot.innerHTML = `
+        <div class="vc-banner is-danger" style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <span>${isAr ? `تأكيد حذف الملف "${esc(selected.name)}"؟` : `Delete profile "${esc(selected.name)}"? This cannot be undone.`}</span>
+          <div class="vc-row" style="gap:6px;">
+            <button type="button" class="vc-btn vc-btn-danger vc-btn-sm" id="gfxProfileDeleteConfirm">${esc(isAr ? 'تأكيد الحذف' : 'Confirm Delete')}</button>
+            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="gfxProfileInlineCancel">${esc(isAr ? 'إلغاء' : 'Cancel')}</button>
+          </div>
+        </div>`
+      els.profileInlineSlot.querySelector('#gfxProfileInlineCancel')?.addEventListener('click', () => {
+        profileActionMode = 'none'
+        renderProfilesSection()
+      })
+      els.profileInlineSlot.querySelector('#gfxProfileDeleteConfirm')?.addEventListener('click', () => {
+        void (async () => {
+          profileBusy = true
+          renderProfilesSection()
+          try {
+            await invoke('delete_profile', { id: selected.id })
+            if (selectedProfileId === selected.id) selectedProfileId = ''
+            profileActionMode = 'none'
+            await refreshProfiles()
+            showToast(isAr ? 'تم حذف الملف.' : 'Profile deleted.', 'ok')
+          } catch (err) {
+            showToast(String(err), 'danger')
+          } finally {
+            profileBusy = false
+            if (!disposed) renderProfilesSection()
+          }
+        })()
+      })
+    } else {
+      els.profileInlineSlot.innerHTML = ''
+    }
+  }
+
+  const refreshProfiles = async () => {
+    try {
+      const res = await invoke<ProfileListResult>('list_profiles')
+      if (disposed) return
+      profilesState = res
+      if (selectedProfileId && !res.profiles.some((p) => p.id === selectedProfileId)) {
+        selectedProfileId = ''
+      }
+      if (!selectedProfileId && res.activeProfile) {
+        selectedProfileId = res.activeProfile
+      }
+      renderProfilesSection()
+    } catch {
+      // Ignore outside Tauri runtime
+    }
+  }
+
+  const syncAfterProfileApply = async (result: ProfileApplyResult) => {
+    const l = result.profile?.launcher
+    if (l) {
+      const nextLaunch = { ...ctx.config.launch }
+      if (l.console) nextLaunch.console = l.console
+      if (l.resolution) nextLaunch.resolution = l.resolution
+      if (l.dlssPreset) nextLaunch.dlssPreset = l.dlssPreset
+      if (l.rt) nextLaunch.rt = l.rt
+      if (l.frameGenerator && ['auto', 'dlss', 'fsr', 'mvfg', 'ditto', 'xess', 'skodar'].includes(l.frameGenerator)) {
+        nextLaunch.frameGenerator = l.frameGenerator as Config['launch']['frameGenerator']
+      }
+      ctx.setConfig({
+        ...ctx.config,
+        activeProfile: result.profile.id,
+        autoTuneMode: 'profile',
+        launch: nextLaunch,
+      })
+    }
+    const nextLmb = await invoke<LmbStateDto>('lmb_get_state')
+    if (disposed) return
+    lmbState = nextLmb
+    patchState(nextLmb)
+    await refreshProfiles()
+  }
+
+  els.profileSelect.addEventListener('change', () => {
+    selectedProfileId = els.profileSelect.value
+    profileActionMode = 'none'
+    renderProfilesSection()
+  })
+
+  els.profileApplyBtn.addEventListener('click', () => {
+    const id = selectedProfileId || profilesState.activeProfile || ''
+    if (!id || profileBusy) return
+    const isAr = getLang() === 'ar'
+    void (async () => {
+      profileBusy = true
+      renderProfilesSection()
+      try {
+        const res = await invoke<ProfileApplyResult>('apply_profile', { id })
+        await syncAfterProfileApply(res)
+        if (res.warnings?.length) {
+          showToast(res.warnings.join(' · '), 'warn')
+        } else {
+          showToast(isAr ? `تم تطبيق الملف: ${res.profile.name}` : `Applied profile: ${res.profile.name}`, 'ok')
+        }
+      } catch (err) {
+        showToast(String(err), 'danger')
+      } finally {
+        profileBusy = false
+        if (!disposed) renderProfilesSection()
+      }
+    })()
+  })
+
+  els.profileSaveBtn.addEventListener('click', () => {
+    profileActionMode = profileActionMode === 'save' ? 'none' : 'save'
+    profileNameDraft = ''
+    profileIncludeKeybinds = true
+    renderProfilesSection()
+  })
+
+  els.profileUpdateBtn.addEventListener('click', () => {
+    const id = profilesState.activeProfile || ''
+    const existing = profilesState.profiles.find((p) => p.id === id)
+    if (!id || !existing || isBuiltInProfile(existing) || profileBusy) return
+    const isAr = getLang() === 'ar'
+    void (async () => {
+      profileBusy = true
+      renderProfilesSection()
+      try {
+        await invoke<UserProfile>('save_profile', {
+          name: existing.name,
+          id,
+          includeKeybinds: existing.includeKeybinds ?? true,
+        })
+        await refreshProfiles()
+        showToast(isAr ? 'تم تحديث الملف النشط.' : 'Active profile updated.', 'ok')
+      } catch (err) {
+        showToast(String(err), 'danger')
+      } finally {
+        profileBusy = false
+        if (!disposed) renderProfilesSection()
+      }
+    })()
+  })
+
+  els.profileRenameBtn.addEventListener('click', () => {
+    const selected = profilesState.profiles.find((p) => p.id === selectedProfileId)
+    if (!selected || isBuiltInProfile(selected)) return
+    profileActionMode = profileActionMode === 'rename' ? 'none' : 'rename'
+    profileNameDraft = selected.name
+    renderProfilesSection()
+  })
+
+  els.profileDeleteBtn.addEventListener('click', () => {
+    const selected = profilesState.profiles.find((p) => p.id === selectedProfileId)
+    if (!selected || isBuiltInProfile(selected)) return
+    profileActionMode = profileActionMode === 'delete' ? 'none' : 'delete'
+    renderProfilesSection()
+  })
+
+  els.profileUndoBtn.addEventListener('click', () => {
+    if (!profilesState.hasUndoSnapshot || profileBusy) return
+    const isAr = getLang() === 'ar'
+    void (async () => {
+      profileBusy = true
+      renderProfilesSection()
+      try {
+        const res = await invoke<ProfileApplyResult>('undo_last_profile_switch')
+        await syncAfterProfileApply(res)
+        showToast(isAr ? 'تمت استعادة الإعدادات السابقة.' : 'Previous profile restored.', 'ok')
+      } catch (err) {
+        showToast(String(err), 'danger')
+      } finally {
+        profileBusy = false
+        if (!disposed) renderProfilesSection()
+      }
+    })()
+  })
+
+  els.profileExportBtn.addEventListener('click', () => {
+    const selected = profilesState.profiles.find((p) => p.id === selectedProfileId)
+    if (!selected || profileBusy) return
+    const isAr = getLang() === 'ar'
+    void (async () => {
+      const destPath = await save({
+        defaultPath: `${selected.name.replace(/[^\w.-]+/g, '_')}.json`,
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (typeof destPath !== 'string' || !destPath) return
+      profileBusy = true
+      renderProfilesSection()
+      try {
+        await invoke('export_profile', { id: selected.id, destPath })
+        showToast(isAr ? 'تم تصدير الملف بنجاح.' : 'Profile exported.', 'ok')
+      } catch (err) {
+        showToast(String(err), 'danger')
+      } finally {
+        profileBusy = false
+        if (!disposed) renderProfilesSection()
+      }
+    })()
+  })
+
+  els.profileImportBtn.addEventListener('click', () => {
+    if (profileBusy) return
+    const isAr = getLang() === 'ar'
+    void (async () => {
+      const srcPath = await open({
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (typeof srcPath !== 'string' || !srcPath) return
+      profileBusy = true
+      renderProfilesSection()
+      try {
+        const imported = await invoke<UserProfile>('import_profile', { srcPath })
+        selectedProfileId = imported.id
+        await refreshProfiles()
+        showToast(isAr ? `تم استيراد الملف: ${imported.name}` : `Imported profile: ${imported.name}`, 'ok')
+      } catch (err) {
+        showToast(String(err), 'danger')
+      } finally {
+        profileBusy = false
+        if (!disposed) renderProfilesSection()
+      }
+    })()
+  })
+
   els.searchInput.addEventListener('input', () => {
     searchQuery = els.searchInput.value
     patchFilterAndTabVisibility()
@@ -986,18 +1436,28 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
     void resetToRecommendedOrPreset()
   })
 
+  renderProfilesSection()
+
   // Initial load
   void (async () => {
     try {
-      const [hwResult, stateResult] = await Promise.allSettled([
+      const [hwResult, stateResult, profilesResult] = await Promise.allSettled([
         invoke<Hardware>('hardware_info'),
         invoke<LmbStateDto>('lmb_get_state'),
+        invoke<ProfileListResult>('list_profiles'),
       ])
       if (disposed) return
       if (hwResult.status === 'fulfilled') {
         hw = hwResult.value
       }
       hwPending = false
+      if (profilesResult.status === 'fulfilled' && profilesResult.value) {
+        profilesState = profilesResult.value
+        if (!selectedProfileId && profilesState.activeProfile) {
+          selectedProfileId = profilesState.activeProfile
+        }
+        renderProfilesSection()
+      }
       if (stateResult.status === 'fulfilled') {
         lmbState = stateResult.value
         patchState(lmbState)

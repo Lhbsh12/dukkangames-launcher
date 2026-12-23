@@ -1,4 +1,5 @@
-import { evaluateConfigFit, fitSignature, presetAdvice, trimEdits, type ConfigFit } from './budget'
+import { invoke } from '@tauri-apps/api/core'
+import { evaluateConfigFit, fitSignature, normalizeConfigFit, presetAdvice, trimEdits, type ConfigFit } from './budget'
 import { icons } from './controls'
 import { getLang, t } from './i18n'
 import type { Config, Hardware, LaunchOptions, Values } from './types'
@@ -59,6 +60,26 @@ export function currentFit(
     }
   }
   return evaluateConfigFit(hw, config, combinedValues)
+}
+
+export async function fetchLmbConfigFit(
+  hardware: Hardware | undefined,
+  hardwarePending: boolean,
+  settingsLoaded: boolean,
+  config: Config,
+  combinedValues: Values,
+): Promise<ConfigFit> {
+  const local = currentFit(hardware, hardwarePending, settingsLoaded, config, combinedValues)
+  try {
+    const raw = await invoke<unknown>('lmb_config_fit')
+    const normalized = normalizeConfigFit(raw)
+    if (normalized && normalized.budget_gb > 0) {
+      return normalized
+    }
+  } catch {
+    // Graceful fallback to local evaluation when lmb_config_fit is unavailable.
+  }
+  return local
 }
 
 function formatNum(value: number): string {

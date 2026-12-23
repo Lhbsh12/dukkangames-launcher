@@ -40,10 +40,10 @@ const bdi = (v: string): string => `<bdi dir="ltr" class="ltr-isolate">${esc(v)}
 
 const formatBidiTokens = (v: string): string =>
   esc(v).replace(
-    /([A-Za-z0-9][A-Za-z0-9+.\-:_/\\()]*(?:[ \t]+[A-Za-z0-9+.\-:_/\\()]+)*)/g,
+    /([A-Za-z0-9][A-Za-z0-9+.\-:_/\\()%]*(?:[ \t]+[A-Za-z0-9+.\-:_/\\()%]+)*)/g,
     (match) => {
       const trimmed = match.trim()
-      if (!/[A-Za-z]/.test(trimmed) && !/\\/.test(trimmed)) return match
+      if (!/[A-Za-z%\\]/.test(trimmed)) return match
       return `<bdi dir="ltr" class="ltr-isolate">${trimmed}</bdi>`
     },
   )
@@ -68,14 +68,17 @@ const ICON_CLOSE = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" s
 const ICON_ARROW_RIGHT = `<svg class="vc-icon-flip-rtl" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`
 const ICON_ARROW_LEFT = `<svg class="vc-icon-flip-rtl" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>`
 const ICON_PLAY = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>`
+const ICON_AUDIO_ON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`
+const ICON_AUDIO_OFF = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
+const GUIDE_URL = 'https://dukkangames.com/launcher-guide'
 
 const TIERS: Array<{ id: Exclude<LmbPresetId, 'custom'>; en: string; ar: string; descEn: string; descAr: string; memTag?: string }> = [
-  { id: 'ultra_low_6gb', en: 'Ultra-Low', ar: 'منخفض جداً', memTag: '6 GB', descEn: 'Safe 6 GB VRAM · FG 2x · 1080p', descAr: 'ذاكرة 6 GB · توليد الإطارات 2x · 1080p' },
+  { id: 'ultra_low_6gb', en: 'Ultra-Low', ar: 'منخفض جداً', memTag: '6 GB', descEn: '6 GB · 40 FPS · FG 2x · 1080p', descAr: '6 GB · 40 FPS · FG 2x · 1080p' },
   { id: 'low_spec_8gb', en: 'Low-Spec', ar: 'مواصفات اقتصادية', memTag: '8 GB', descEn: 'Safe VRAM · 1080p · Smooth Baseline', descAr: 'حماية الذاكرة · 1080p · أداء مستقر' },
   { id: 'series_s', en: 'Xbox Series S', ar: 'Xbox Series S', descEn: 'Balanced · 1080p · Smart Detail', descAr: 'متوازن · 1080p · تفاصيل ذكية' },
   { id: 'series_x', en: 'Xbox Series X', ar: 'Xbox Series X', descEn: 'Quality · Crisp Reflections & World', descAr: 'جودة عالية · انعكاسات وعالم واضح' },
   { id: 'ps5_pro', en: 'PS5 Pro', ar: 'PS5 Pro', descEn: 'Ultra High · Enhanced RT & Clarity', descAr: 'جودة فائقة · تتبع أشعة ووضوح أعلى' },
-  { id: 'high_end_pc', en: 'High-End PC', ar: 'حاسوب فائق', descEn: 'Maximum Fidelity · Best Visuals', descAr: 'أقصى جودة رسومية وتفاصيل' },
+  { id: 'high_end_pc', en: 'High-End PC', ar: 'حاسوب فائق', descEn: 'Maximum Fidelity · >= 16 GB VRAM', descAr: 'أقصى جودة رسومية · >= 16 GB VRAM' },
 ]
 
 const VALID_TIER_IDS = new Set<string>(TIERS.map((t) => t.id))
@@ -103,6 +106,8 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
   let drives: DriveInfo[] = []
   let selectedRoot = ''
   let targetGameDir = ctx.config.paths.gameDir || ''
+  let targetEngineDir = ''
+  let targetCacheDir = ''
   let manifestTotalBytes = FALLBACK_REQUIRED_BYTES
   let preflight: PreflightReport | null = null
   let existingFolderWarning = ''
@@ -119,6 +124,8 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
 
   let hw: Hardware | null = null
   let existingLmb = false
+  let lmbMismatchHint = false
+  let lmbHighStreamBudget = false
   let optOptimize = true
   let recommendedTier: Exclude<LmbPresetId, 'custom'> = 'low_spec_8gb'
   let selectedTier: Exclude<LmbPresetId, 'custom'> = 'low_spec_8gb'
@@ -137,7 +144,12 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
 
   const canVisitStep = (n: number): boolean => {
     if (n === 1) return true
-    if (n === 2) return activationValid
+    if (n === 2) {
+      return (
+        Boolean(targetGameDir) &&
+        (Boolean(preflight?.canProceed) || existingGameDetected || verifiedExistingOnHdd)
+      )
+    }
     if (n === 3) {
       return (
         activationValid &&
@@ -221,30 +233,43 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
         manifestUrl: MANIFEST_URL,
         fallbackTotalBytes: manifestTotalBytes,
       })
-      pcCheckDone = Boolean(preflight)
+      pcCheckDone = Boolean(preflight?.canProceed || existingGameDetected || verifiedExistingOnHdd)
     } catch (err) {
       preflight = null
-      pcCheckDone = false
+      pcCheckDone = existingGameDetected || verifiedExistingOnHdd
       statusKind = 'err'
       statusMsg = getLang() === 'ar' ? `تعذّر فحص القرص: ${String(err)}` : `Could not check drive: ${String(err)}`
     }
     if (!disposed) render()
   }
 
+  const commitTargetGameDir = async (dir = targetGameDir): Promise<void> => {
+    if (!dir) return
+    targetGameDir = dir
+    if (ctx.config.paths.gameDir !== dir) {
+      ctx.setConfig({ ...ctx.config, paths: { ...ctx.config.paths, gameDir: dir } })
+    }
+    await ctx.saveConfig().catch(() => undefined)
+  }
+
   const selectDriveRoot = async (rootPath: string) => {
     selectedRoot = rootPath
+    preflight = null
+    pcCheckDone = existingGameDetected
     existingFolderWarning = ''
     verifiedExistingOnHdd = false
     statusMsg = ''
     try {
-      const layout = await invoke<{ gameDir?: string }>('derive_target_layout', { selectedPath: rootPath })
+      const layout = await invoke<{ gameDir?: string; engineDir?: string; cacheDir?: string }>('derive_target_layout', { selectedPath: rootPath })
       if (layout?.gameDir) {
         targetGameDir = layout.gameDir
-        ctx.setConfig({ ...ctx.config, paths: { ...ctx.config.paths, gameDir: targetGameDir } })
-        await ctx.saveConfig().catch(() => undefined)
+        targetEngineDir = layout.engineDir ?? ''
+        targetCacheDir = layout.cacheDir ?? ''
       }
     } catch {
       targetGameDir = rootPath
+      targetEngineDir = ''
+      targetCacheDir = ''
     }
     render()
     void refreshPreflight(targetGameDir)
@@ -267,7 +292,17 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       } else if (res.ok) {
         existingGameDetected = true
         dlDone = true
+        pcCheckDone = true
         verifiedExistingOnHdd = res.driveKind === 'hdd'
+        const verifiedDir = res.path || targetGameDir
+        if (verifiedDir && verifiedDir !== targetGameDir) {
+          const layout = await invoke<{ engineDir?: string; cacheDir?: string }>('derive_target_layout', {
+            selectedPath: verifiedDir,
+          }).catch(() => null)
+          targetEngineDir = layout?.engineDir ?? targetEngineDir
+          targetCacheDir = layout?.cacheDir ?? targetCacheDir
+        }
+        await commitTargetGameDir(verifiedDir)
         existingFolderWarning = (isAr ? res.warningAr : res.warningEn) || ''
         statusKind = existingFolderWarning ? 'warn' : 'ok'
         statusMsg = existingFolderWarning || (isAr ? res.messageAr : res.messageEn)
@@ -302,10 +337,11 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           isAr ? 'تعذّر تجهيز محرك اللعبة المعتمد.' : 'Could not verify or install the game engine.',
         )
       }
-      if (eng.exePath !== ctx.config.paths.larpExe) {
+      const nextCacheDir = eng.cacheDir || ctx.config.paths.cacheDir
+      if (eng.exePath !== ctx.config.paths.larpExe || nextCacheDir !== ctx.config.paths.cacheDir) {
         ctx.setConfig({
           ...ctx.config,
-          paths: { ...ctx.config.paths, larpExe: eng.exePath },
+          paths: { ...ctx.config.paths, larpExe: eng.exePath, cacheDir: nextCacheDir },
         })
         await ctx.saveConfig().catch(() => undefined)
       }
@@ -420,7 +456,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     }
   }
 
-  const goToStep = (n: number) => {
+  const goToStep = async (n: number) => {
     if (disposed || busy || prepBusy || n < 1 || n > 4 || n === step) return
     if (!canVisitStep(n)) return
     if (step === 3 && dlRunning && n < 3) {
@@ -429,11 +465,20 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       render()
       return
     }
+    if (step === 1 && n > 1 && targetGameDir) {
+      busy = true
+      try {
+        await commitTargetGameDir(targetGameDir)
+      } finally {
+        busy = false
+      }
+      if (disposed) return
+    }
     showPauseBackConfirm = false
     pendingNavStep = null
     step = n
     statusMsg = ''
-    if (step === 2 && targetGameDir && !preflight) {
+    if (step === 1 && targetGameDir && !preflight) {
       void refreshPreflight(targetGameDir)
     }
     render()
@@ -442,6 +487,9 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
   const finishOnboarding = async (launchNow: boolean) => {
     if (busy || prepBusy) return
     const isAr = getLang() === 'ar'
+    if (targetGameDir && ctx.config.paths.gameDir !== targetGameDir) {
+      await commitTargetGameDir(targetGameDir)
+    }
     if (launchNow && !prepDone) {
       const ok = await prepareEverything()
       if (!ok) {
@@ -457,8 +505,17 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     statusMsg = ''
     render()
     try {
+      if (!launchNow && !existingLmb) {
+        await invoke('lmb_reset_to_recommended').catch(() => undefined)
+        existingLmb = true
+      }
       const shouldApplyOptimize = launchNow && optOptimize
-      const res = await invoke<{ steamWarning?: string | null }>('complete_onboarding', {
+      const res = await invoke<{
+        steamWarning?: string | null
+        config?: typeof ctx.config
+        cacheDir?: string | null
+        larpExe?: string | null
+      }>('complete_onboarding', {
         applyOptimize: shouldApplyOptimize,
         tierId: shouldApplyOptimize ? selectedTier : null,
         overwriteExistingLmb: launchNow && optOptimize,
@@ -472,16 +529,25 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           // Ignore storage quota errors
         }
       }
-      const boot = await invoke<{ config?: typeof ctx.config }>('bootstrap').catch(() => null)
-      if (boot?.config) {
-        ctx.setConfig(boot.config)
+      if (res?.config && res.config.paths) {
+        ctx.setConfig(res.config)
       } else {
-        ctx.setConfig({
-          ...ctx.config,
-          onboardingCompleted: true,
-          hardwareTier: shouldApplyOptimize ? selectedTier : ctx.config.hardwareTier,
-          autoTuneMode: (shouldApplyOptimize ? selectedTier : ctx.config.autoTuneMode) as typeof ctx.config.autoTuneMode,
-        })
+        const boot = await invoke<{ config?: typeof ctx.config }>('bootstrap').catch(() => null)
+        if (boot?.config) {
+          ctx.setConfig(boot.config)
+        } else {
+          ctx.setConfig({
+            ...ctx.config,
+            paths: {
+              ...ctx.config.paths,
+              cacheDir: res?.cacheDir || ctx.config.paths.cacheDir,
+              larpExe: res?.larpExe || ctx.config.paths.larpExe,
+            },
+            onboardingCompleted: true,
+            hardwareTier: shouldApplyOptimize ? selectedTier : ctx.config.hardwareTier,
+            autoTuneMode: (shouldApplyOptimize ? selectedTier : ctx.config.autoTuneMode) as typeof ctx.config.autoTuneMode,
+          })
+        }
       }
       if (res?.steamWarning) {
         statusKind = 'warn'
@@ -499,52 +565,6 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
 
   const renderStepContent = (isAr: boolean): string => {
     if (step === 1) {
-      return `
-        <div class="wiz-stage-scroll">
-          <div>
-            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 1 من 4' : 'Step 1 of 4'}</span>
-            <h1 style="margin-top:8px;">${isAr ? 'أدخل رمز التفعيل' : 'Enter Your Activation Code'}</h1>
-            <p class="wiz-lead">${isAr ? 'الصق رمز DKN الذي وصلك من طلبك في دكّان الألعاب أو عبر واتساب.' : 'Paste the DKN code from your Dukkan Games order or WhatsApp.'}</p>
-          </div>
-          ${
-            activationValid
-              ? `<div class="wiz-banner is-ok" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                  <span>✓ ${isAr ? 'تم التحقق من التفعيل على هذا الجهاز — يمكنك المتابعة مباشرة.' : 'Activation verified on this PC — ready to continue.'}</span>
-                  <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizToggleAltCode">${showAltCodeInput ? (isAr ? 'إخفاء الحقل' : 'Hide input') : (isAr ? 'استخدام رمز آخر' : 'Use a different code')}</button>
-                </div>`
-              : ''
-          }
-          ${
-            !activationValid || showAltCodeInput
-              ? `<div class="vc-card" style="display:flex;flex-direction:column;gap:12px;">
-                  <div style="display:flex;gap:8px;align-items:center;">
-                    <input type="text" dir="ltr" class="wiz-code-input" id="wizCodeInput" placeholder="DKN-XXXX-XXXX-XXXX" value="${esc(codeDraft)}" autocomplete="off" spellcheck="false" />
-                    <button type="button" class="vc-btn vc-btn-ghost" id="wizPasteBtn" ${busy ? 'disabled' : ''}>${isAr ? 'لصق' : 'Paste'}</button>
-                  </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizBuyBtn">${isAr ? 'لا تملك رمزاً؟ اشترِ كود (5 دنانير)' : 'Need a code? Buy 1-PC Code (5 JOD)'}</button>
-                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizWaBtn">${isAr ? 'مساعدة واتساب' : 'WhatsApp Help'}</button>
-                  </div>
-                </div>`
-              : ''
-          }
-          ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : statusKind === 'ok' ? ' is-ok' : ''}">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
-        </div>
-        <div class="wiz-footer">
-          <span style="font-size:12px;color:#94a3b8;">${activationValid ? (isAr ? '✓ تم التحقق من التفعيل على هذا الجهاز.' : '✓ Activation verified on this PC.') : (isAr ? 'التفعيل يُحفظ تلقائياً على جهازك.' : 'Activation stays saved permanently on this PC.')}</span>
-          <div style="display:flex;gap:8px;align-items:center;">
-            ${
-              activationValid
-                ? `${showAltCodeInput ? `<button type="button" class="vc-btn vc-btn-ghost" id="wizActivateBtn" ${busy ? 'disabled' : ''}>${busy ? (isAr ? 'جارٍ التحقق…' : 'Checking…') : (isAr ? 'تحديث الرمز' : 'Verify New Code')}</button>` : ''}
-                   <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext1" ${busy ? 'disabled' : ''}><span>${isAr ? 'متابعة' : 'Continue'}</span>${ICON_ARROW_RIGHT}</button>`
-                : `<button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizActivateBtn" ${busy ? 'disabled' : ''}><span>${busy ? (isAr ? 'جارٍ التحقق…' : 'Checking…') : (isAr ? 'تفعيل والمتابعة' : 'Activate & Continue')}</span>${busy ? '' : ICON_ARROW_RIGHT}</button>`
-            }
-          </div>
-        </div>
-      `
-    }
-
-    if (step === 2) {
       const checks = preflight?.checks ?? []
       const selectedDrive = drives.find((d) => (d.rootPath || d.letter).toLowerCase() === selectedRoot.toLowerCase())
       const selectedDriveKind = selectedDrive ? deriveDriveKind(selectedDrive) : ''
@@ -553,14 +573,14 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
         hddBlocked &&
         (selectedDriveKind === 'hdd' ||
           checks.some((c) => c.id.toLowerCase().includes('drive') && c.level === 'red'))
-      const canContinueStep2 =
+      const canContinueStep1 =
         Boolean(targetGameDir) &&
         Boolean(preflight?.canProceed || existingGameDetected || verifiedExistingOnHdd)
 
       return `
         <div class="wiz-stage-scroll is-step2">
           <div>
-            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 2 من 4' : 'Step 2 of 4'}</span>
+            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 1 من 4' : 'Step 1 of 4'}</span>
             <h1 style="margin-top:4px;">${isAr ? 'فحص الجهاز واختيار القرص' : 'PC Check & Pick Your SSD'}</h1>
             <p class="wiz-lead">${isAr ? formatBidiTokens('اختر قرص SSD بمساحة كافية وسيتم تنظيم ملفات اللعبة تلقائياً.') : 'Choose a fast SSD with enough free space — we organize everything for you.'}</p>
           </div>
@@ -594,7 +614,10 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
               })
               .join('')}
           </div>
-          ${targetGameDir ? `<div class="wiz-banner" style="padding:6px 10px;font-size:11.5px;">${isAr ? 'مجلد اللعبة:' : 'Game Folder:'} ${bdi(targetGameDir)}</div>` : ''}
+          ${targetGameDir ? `<div class="wiz-banner" style="padding:6px 10px;font-size:11.5px;display:flex;flex-direction:column;gap:3px;">
+            <div>${isAr ? 'مجلد ملفات اللعبة:' : 'Game Files:'} ${bdi(targetGameDir)}</div>
+            ${targetEngineDir ? `<div style="color:#cbd5e1;">${isAr ? 'المحرك وكاش المظللات (~6–8 GB، خارج ملفات اللعبة):' : 'Engine & Shader Cache (~6–8 GB, outside Game Files):'} ${bdi(targetCacheDir || targetEngineDir)}</div>` : ''}
+          </div>` : ''}
           ${
             isConfirmedHddBlock
               ? `<div class="wiz-banner is-err" style="padding:7px 10px;font-size:11.5px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
@@ -628,8 +651,54 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : statusKind === 'ok' ? ' is-ok' : ''}" style="padding:6px 10px;font-size:11.5px;">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
         </div>
         <div class="wiz-footer">
+          <span style="font-size:12px;color:#94a3b8;">${canContinueStep1 ? (isAr ? '✓ الجهاز والقرص جاهزان للمتابعة.' : '✓ PC & drive ready to continue.') : (isAr ? 'اختر قرص SSD متوافقاً للمتابعة.' : 'Select a compatible SSD to continue.')}</span>
+          <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext1" ${!canContinueStep1 || busy ? 'disabled' : ''}><span>${isAr ? 'متابعة إلى التفعيل' : 'Continue to Activation'}</span>${ICON_ARROW_RIGHT}</button>
+        </div>
+      `
+    }
+
+    if (step === 2) {
+      return `
+        <div class="wiz-stage-scroll">
+          <div>
+            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 2 من 4' : 'Step 2 of 4'}</span>
+            <h1 style="margin-top:8px;">${isAr ? 'أدخل رمز التفعيل' : 'Enter Your Activation Code'}</h1>
+            <p class="wiz-lead">${isAr ? 'الصق رمز DKN الذي وصلك من طلبك في دكّان الألعاب أو عبر واتساب.' : 'Paste the DKN code from your Dukkan Games order or WhatsApp.'}</p>
+          </div>
+          ${
+            activationValid
+              ? `<div class="wiz-banner is-ok" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                  <span>✓ ${isAr ? 'تم التحقق من التفعيل على هذا الجهاز — يمكنك المتابعة مباشرة.' : 'Activation verified on this PC — ready to continue.'}</span>
+                  <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizToggleAltCode">${showAltCodeInput ? (isAr ? 'إخفاء الحقل' : 'Hide input') : (isAr ? 'استخدام رمز آخر' : 'Use a different code')}</button>
+                </div>`
+              : ''
+          }
+          ${
+            !activationValid || showAltCodeInput
+              ? `<div class="vc-card" style="display:flex;flex-direction:column;gap:12px;">
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <input type="text" dir="ltr" class="wiz-code-input" id="wizCodeInput" placeholder="DKN-XXXX-XXXX-XXXX" value="${esc(codeDraft)}" autocomplete="off" spellcheck="false" />
+                    <button type="button" class="vc-btn vc-btn-ghost" id="wizPasteBtn" ${busy ? 'disabled' : ''}>${isAr ? 'لصق' : 'Paste'}</button>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizBuyBtn">${isAr ? 'لا تملك رمزاً؟ اشترِ كود (5 دنانير)' : 'Need a code? Buy 1-PC Code (5 JOD)'}</button>
+                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizWaBtn">${isAr ? 'مساعدة واتساب' : 'WhatsApp Help'}</button>
+                  </div>
+                </div>`
+              : ''
+          }
+          ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : statusKind === 'ok' ? ' is-ok' : ''}">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
+        </div>
+        <div class="wiz-footer">
           <button type="button" class="vc-btn vc-btn-ghost" id="wizBack2" ${busy ? 'disabled' : ''}>${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
-          <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext2" ${!canContinueStep2 || busy ? 'disabled' : ''}><span>${isAr ? 'متابعة إلى التحميل' : 'Continue to Download'}</span>${ICON_ARROW_RIGHT}</button>
+          <div style="display:flex;gap:8px;align-items:center;">
+            ${
+              activationValid
+                ? `${showAltCodeInput ? `<button type="button" class="vc-btn vc-btn-ghost" id="wizActivateBtn" ${busy ? 'disabled' : ''}>${busy ? (isAr ? 'جارٍ التحقق…' : 'Checking…') : (isAr ? 'تحديث الرمز' : 'Verify New Code')}</button>` : ''}
+                   <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext2" ${busy ? 'disabled' : ''}><span>${isAr ? 'متابعة إلى التحميل' : 'Continue to Download'}</span>${ICON_ARROW_RIGHT}</button>`
+                : `<button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizActivateBtn" ${busy ? 'disabled' : ''}><span>${busy ? (isAr ? 'جارٍ التحقق…' : 'Checking…') : (isAr ? 'تفعيل والمتابعة' : 'Activate & Continue')}</span>${busy ? '' : ICON_ARROW_RIGHT}</button>`
+            }
+          </div>
         </div>
       `
     }
@@ -723,8 +792,8 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           </div>
         </div>
         <div class="wiz-banner" style="padding:6px 10px;font-size:11.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="vc-badge vc-badge-accent" style="font-size:10px;">${isAr ? formatBidiTokens('الجديد في v3.0.2') : "What's New in v3.0.2"}</span>
-          <span>${isAr ? 'ملفات الحفظ والأزرار محفوظة 100% — تجميع المظللات إلزامي عند أول تشغيل.' : 'Saves & keybinds stay 100% safe — shader compilation runs automatically on first launch.'}</span>
+          <span class="vc-badge vc-badge-accent" style="font-size:10px;">${isAr ? formatBidiTokens('الجديد في v3.0.3') : "What's New in v3.0.3"}</span>
+          <span>${isAr ? formatBidiTokens('ملفات الحفظ والأزرار محفوظة 100% — كاش المظللات في مجلد DukkanGames Engine، وتجميع المظللات إلزامي عند أول تشغيل.') : 'Saves & keybinds stay 100% safe — shader cache lives in DukkanGames Engine and compiles automatically on first launch.'}</span>
         </div>
         ${
           existingGameDetected
@@ -749,12 +818,27 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
             }).join('')}
           </div>
         </div>
+        <div id="wizHighEndWarn" class="wiz-banner is-warn" role="alert" style="padding:6px 10px;font-size:11.5px;"${selectedTier === 'high_end_pc' && hw?.vramBytes && hw.vramBytes < 15.5 * 1024 ** 3 ? '' : ' hidden'}>${isAr ? formatBidiTokens('تحذير: وضع High-End PC يتطلب >= 16 GB VRAM وقد يسبب تقطيعاً شديداً على بطاقتك.') : 'Warning: High-End PC requires >= 16 GB VRAM and may severely stutter on your current GPU.'}</div>
         <div style="display:flex;flex-direction:column;gap:5px;">
           <label class="wiz-check-option" style="padding:6px 10px;gap:8px;">
             <input type="checkbox" id="wizOptOptimize"${optOptimize ? ' checked' : ''} />
             <div style="font-size:12px;">
               <strong>${existingLmb ? (isAr ? 'إعادة ضبط وتطبيق المستوى المختار' : 'Reset & apply selected preset') : (isAr ? 'تحسين GTA VI تلقائياً لجهازي' : 'Optimize GTA VI for my PC')}</strong>
-              <span style="font-size:11px;color:#94a3b8;margin-inline-start:6px;">${existingLmb ? (isAr ? 'اتركه غير مفعّل للاحتفاظ بإعدادات الرسوميات الحالية.' : 'Leave unchecked to keep your existing graphics settings.') : (isAr ? formatBidiTokens('DLSS وتوليد الإطارات على 1080p بدون لمس الحفظ أو الأزرار.') : 'DLSS & Frame Gen at 1080p — saves & keybinds untouched.')}</span>
+              <span style="font-size:11px;color:${lmbMismatchHint ? '#fcd34d' : '#94a3b8'};margin-inline-start:6px;">${
+                existingLmb
+                  ? lmbMismatchHint
+                    ? (isAr
+                        ? formatBidiTokens(
+                            lmbHighStreamBudget
+                              ? 'تم اكتشاف إعدادات سابقة غير مضبوطة لبطاقة 6 GB (ميزانية بث مرتفعة). يُنصح بإبقاء الخيار مفعّلاً لتطبيق وضع Ultra-Low · 6 GB الآمن.'
+                              : 'إعدادات الرسوميات الحالية لا تطابق المستوى الأنسب لجهازك — يُنصح بإبقاء الخيار مفعّلاً لتطبيق الضبط الموصى به.',
+                          )
+                    : lmbHighStreamBudget
+                      ? 'Existing settings have an unoptimized VRAM budget for 6 GB GPUs — keep checked to apply safe Ultra-Low · 6 GB tuning.'
+                      : 'Your existing graphics preset does not match the recommended tier for your GPU — keep checked to apply the recommended preset.')
+                  : (isAr ? 'اتركه غير مفعّل للاحتفاظ بإعدادات الرسوميات الحالية.' : 'Leave unchecked to keep your existing graphics settings.')
+                  : (isAr ? formatBidiTokens('DLSS وتوليد الإطارات على 1080p بدون لمس الحفظ أو الأزرار.') : 'DLSS & Frame Gen at 1080p — saves & keybinds untouched.')
+              }</span>
             </div>
           </label>
           <label class="wiz-check-option" style="padding:6px 10px;gap:8px;">
@@ -806,10 +890,14 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       const recBadge = btn.querySelector<HTMLElement>('[data-wiz-rec]')
       if (recBadge) recBadge.style.display = id === recommendedTier ? '' : 'none'
     })
+    const warnEl = container.querySelector<HTMLElement>('#wizHighEndWarn')
+    if (warnEl) {
+      warnEl.hidden = !(selectedTier === 'high_end_pc' && hw?.vramBytes && hw.vramBytes < 15.5 * 1024 ** 3)
+    }
   }
 
   const patchStepStatus = () => {
-    const doneFlags = [activationValid, pcCheckDone, dlDone, prepDone]
+    const doneFlags = [pcCheckDone, activationValid, dlDone, prepDone]
     container.querySelectorAll<HTMLLIElement>('.wiz-step-list .wiz-step-item').forEach((li, idx) => {
       const n = idx + 1
       const locked = !canVisitStep(n)
@@ -827,9 +915,10 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
   const render = () => {
     if (disposed) return
     const isAr = getLang() === 'ar'
+    const isMuted = document.documentElement.dataset.audioMuted === 'true'
     const steps = isAr
-      ? ['رمز التفعيل', 'فحص الجهاز والقرص', 'التحميل والتجهيز', 'التحسين والإنهاء']
-      : ['Activation Code', 'PC Check & Drive', 'Download & Ready', 'Optimize & Finish']
+      ? ['فحص الجهاز والقرص', 'رمز التفعيل', 'التحميل والتجهيز', 'التحسين والإنهاء']
+      : ['PC Check & Drive', 'Activation Code', 'Download & Ready', 'Optimize & Finish']
 
     container.innerHTML = `
       <div class="wiz-shell" dir="${isAr ? 'rtl' : 'ltr'}">
@@ -837,10 +926,14 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           <div style="display:flex;align-items:center;gap:9px;" data-tauri-drag-region>
             <img src="${logoUrl}" alt="" style="width:20px;height:20px;border-radius:5px;" aria-hidden="true" />
             <strong style="font-size:13px;" data-tauri-drag-region>${isAr ? 'معالج إعداد دكّان الألعاب' : 'DukkanGames First-Time Setup'}</strong>
-            <span class="vc-badge vc-badge-muted">${bdi('v3.0.2')}</span>
+            <span class="vc-badge vc-badge-muted">${bdi('v3.0.3')}</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             ${existingGameDetected && activationValid ? `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizSkipBtn" ${busy || prepBusy ? 'disabled' : ''}>${isAr ? 'تخطي للمشغّل' : 'Skip to Launcher'}</button>` : ''}
+            <button type="button" class="vc-audio-btn${isMuted ? ' is-muted' : ''}" id="btnAudioToggle" aria-pressed="${isMuted ? 'true' : 'false'}" title="${esc(isMuted ? (isAr ? 'تشغيل موسيقى المشغّل' : 'Unmute launcher music') : (isAr ? 'كتم موسيقى المشغّل' : 'Mute launcher music'))}">
+              <span data-audio-on${isMuted ? ' hidden' : ''}>${ICON_AUDIO_ON}</span>
+              <span data-audio-off${isMuted ? '' : ' hidden'}>${ICON_AUDIO_OFF}</span>
+            </button>
             <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizLangBtn">${isAr ? 'English' : 'العربية'}</button>
             <div class="win-controls">
               <button type="button" class="win-btn" id="wizMinBtn" aria-label="${isAr ? 'تصغير' : 'Minimize'}">${ICON_MIN}</button>
@@ -864,7 +957,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
                   .map((label, idx) => {
                     const n = idx + 1
                     const locked = !canVisitStep(n)
-                    const isDone = [activationValid, pcCheckDone, dlDone, prepDone][idx] && !locked
+                    const isDone = [pcCheckDone, activationValid, dlDone, prepDone][idx] && !locked
                     const cls = `${n === step ? ' is-active' : ''}${isDone ? ' is-done' : ''}${locked ? ' is-locked' : ''}`
                     return `<li class="wiz-step-item${cls}">
                       <button type="button" data-wiz-goto="${n}" ${locked || busy || prepBusy ? 'disabled' : ''} style="all:unset;cursor:${locked || busy || prepBusy ? 'not-allowed' : 'pointer'};display:flex;align-items:center;gap:10px;width:100%;color:inherit;" aria-current="${n === step ? 'step' : 'false'}">
@@ -875,7 +968,10 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
                   })
                   .join('')}
               </ol>
-              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizRailWaBtn" style="margin-top:auto;">${isAr ? 'دعم واتساب المباشر' : 'WhatsApp Support'}</button>
+              <div class="wiz-rail-footer">
+                <button type="button" class="vc-guide-link" id="btnGuideHeader" title="${esc(isAr ? 'دليل التشغيل الكامل' : 'Open Launcher Guide')}" style="justify-content:center;">dukkangames.com/launcher-guide ↗</button>
+                <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="wizRailWaBtn">${isAr ? 'دعم واتساب المباشر' : 'WhatsApp Support'}</button>
+              </div>
             </div>
           </aside>
 
@@ -887,11 +983,20 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     container.querySelector('#wizMinBtn')?.addEventListener('click', () => void getWin()?.minimize())
     container.querySelector('#wizCloseBtn')?.addEventListener('click', () => void getWin()?.close())
     container.querySelector('#wizSkipBtn')?.addEventListener('click', () => void finishOnboarding(false))
+    container.querySelector('#btnAudioToggle')?.addEventListener('click', () => {
+      window.dispatchEvent(new CustomEvent('dukkan:toggle-audio'))
+    })
+    container.querySelector('#btnGuideHeader')?.addEventListener('click', () => {
+      void invoke('open_link', { name: 'guide' })
+        .catch(() => invoke('open_link', { name: 'dukkan-support' }))
+        .catch(() => invoke('open_external_url', { url: GUIDE_URL }))
+        .catch(() => undefined)
+    })
     container.querySelector('#wizRailWaBtn')?.addEventListener('click', () => void invoke('open_whatsapp_reset', { codePrefix: null }).catch(() => undefined))
     container.querySelectorAll<HTMLButtonElement>('[data-wiz-goto]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const n = Number(btn.dataset.wizGoto)
-        if (Number.isFinite(n)) goToStep(n)
+        if (Number.isFinite(n)) void goToStep(n)
       })
     })
     container.querySelector('#wizLangBtn')?.addEventListener('click', async () => {
@@ -909,7 +1014,47 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       }
     })
 
-    // Step 1 handlers
+    // Step 1 handlers (PC Check & Drive)
+    container.querySelector('#wizInstallVcBtn')?.addEventListener('click', async () => {
+      try {
+        const vcRes = await invoke<VcppInstallResult>('install_vcpp_runtime')
+        if (vcRes.cancelled) {
+          statusKind = 'err'
+          statusMsg = isAr ? vcRes.messageAr : vcRes.messageEn
+        } else if (!vcRes.ok) {
+          statusKind = 'err'
+          statusMsg = isAr ? vcRes.messageAr : vcRes.messageEn
+        } else {
+          statusKind = 'ok'
+          statusMsg = isAr ? vcRes.messageAr : vcRes.messageEn
+        }
+        void refreshPreflight(targetGameDir)
+      } catch (err) {
+        statusKind = 'err'
+        statusMsg = String(err)
+      }
+      if (!disposed) render()
+    })
+    container.querySelector('#wizVerifyExistingBtn')?.addEventListener('click', () => void verifyExistingFolderAtTarget())
+    container.querySelectorAll<HTMLButtonElement>('[data-wiz-drive]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const root = btn.dataset.wizDrive
+        if (root) void selectDriveRoot(root)
+      })
+    })
+    container.querySelector('#wizBrowseBtn')?.addEventListener('click', async () => {
+      try {
+        const picked = await open({ directory: true, multiple: false })
+        if (typeof picked === 'string' && picked) {
+          void selectDriveRoot(picked)
+        }
+      } catch {
+        // Cancelled
+      }
+    })
+    container.querySelector('#wizNext1')?.addEventListener('click', () => void goToStep(2))
+
+    // Step 2 handlers (Activation Code)
     const submitActivation = async () => {
       const code = codeDraft.trim()
       if (!code) {
@@ -928,8 +1073,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           showAltCodeInput = false
           statusKind = 'ok'
           statusMsg = isAr ? res.messageAr || 'تم التفعيل بنجاح!' : res.messageEn || 'Activated!'
-          step = 2
-          void refreshPreflight(targetGameDir)
+          step = 3
         } else {
           statusKind = 'err'
           statusMsg = isAr ? res.messageAr || 'تعذر تفعيل الرمز.' : res.messageEn || 'Activation failed.'
@@ -971,49 +1115,9 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     })
     container.querySelector('#wizBuyBtn')?.addEventListener('click', () => void invoke('open_external_url', { url: BUY_CODE_URL }).catch(() => undefined))
     container.querySelector('#wizWaBtn')?.addEventListener('click', () => void invoke('open_whatsapp_reset', { codePrefix: codeDraft.slice(0, 8) || null }).catch(() => undefined))
-    container.querySelector('#wizNext1')?.addEventListener('click', () => goToStep(2))
+    container.querySelector('#wizBack2')?.addEventListener('click', () => void goToStep(1))
+    container.querySelector('#wizNext2')?.addEventListener('click', () => void goToStep(3))
     container.querySelector('#wizActivateBtn')?.addEventListener('click', () => void submitActivation())
-
-    // Step 2 handlers
-    container.querySelector('#wizInstallVcBtn')?.addEventListener('click', async () => {
-      try {
-        const vcRes = await invoke<VcppInstallResult>('install_vcpp_runtime')
-        if (vcRes.cancelled) {
-          statusKind = 'err'
-          statusMsg = isAr ? vcRes.messageAr : vcRes.messageEn
-        } else if (!vcRes.ok) {
-          statusKind = 'err'
-          statusMsg = isAr ? vcRes.messageAr : vcRes.messageEn
-        } else {
-          statusKind = 'ok'
-          statusMsg = isAr ? vcRes.messageAr : vcRes.messageEn
-        }
-        void refreshPreflight(targetGameDir)
-      } catch (err) {
-        statusKind = 'err'
-        statusMsg = String(err)
-      }
-      if (!disposed) render()
-    })
-    container.querySelector('#wizVerifyExistingBtn')?.addEventListener('click', () => void verifyExistingFolderAtTarget())
-    container.querySelectorAll<HTMLButtonElement>('[data-wiz-drive]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const root = btn.dataset.wizDrive
-        if (root) void selectDriveRoot(root)
-      })
-    })
-    container.querySelector('#wizBrowseBtn')?.addEventListener('click', async () => {
-      try {
-        const picked = await open({ directory: true, multiple: false })
-        if (typeof picked === 'string' && picked) {
-          void selectDriveRoot(picked)
-        }
-      } catch {
-        // Cancelled
-      }
-    })
-    container.querySelector('#wizBack2')?.addEventListener('click', () => goToStep(1))
-    container.querySelector('#wizNext2')?.addEventListener('click', () => goToStep(3))
 
     // Step 3 handlers
     const startGameDownload = async () => {
@@ -1027,6 +1131,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       runtimeStatusMsg = ''
       render()
       try {
+        await commitTargetGameDir(targetGameDir)
         const outcome = await invoke<DownloadOutcome>('start_game_download', {
           manifestUrl: MANIFEST_URL,
           targetDir: targetGameDir,
@@ -1034,6 +1139,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
         })
         if (outcome.status === 'completed' || outcome.status === 'selective_completed') {
           dlDone = true
+          await commitTargetGameDir(targetGameDir)
           statusKind = 'ok'
           statusMsg = isAr ? outcome.messageAr || 'اكتمل تحميل ملفات اللعبة!' : outcome.messageEn || 'Game files downloaded and verified!'
           runtimeStatusMsg = isAr ? 'جارٍ تثبيت حزم DLSS وXeSS وStreamline تلقائياً…' : 'Installing DLSS, XeSS & Streamline runtimes…'
@@ -1092,6 +1198,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           statusMsg = isAr ? rep.messageAr || 'تم إلغاء الفحص.' : rep.messageEn || 'Verification cancelled.'
         } else if (rep.ok) {
           dlDone = true
+          await commitTargetGameDir(targetGameDir)
           statusKind = 'ok'
           statusMsg = isAr ? rep.messageAr || 'جميع الملفات سليمة!' : rep.messageEn || 'All game files verified!'
         } else {
@@ -1140,8 +1247,8 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       pendingNavStep = null
       render()
     })
-    container.querySelector('#wizBack3')?.addEventListener('click', () => goToStep(2))
-    container.querySelector('#wizNext3')?.addEventListener('click', () => goToStep(4))
+    container.querySelector('#wizBack3')?.addEventListener('click', () => void goToStep(2))
+    container.querySelector('#wizNext3')?.addEventListener('click', () => void goToStep(4))
 
     // Step 4 handlers
     container.querySelectorAll<HTMLButtonElement>('[data-wiz-tier]').forEach((btn) => {
@@ -1160,7 +1267,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       optSteam = (e.currentTarget as HTMLInputElement).checked
     })
     container.querySelector('#wizPrepAllBtn')?.addEventListener('click', () => void prepareEverything())
-    container.querySelector('#wizBack4')?.addEventListener('click', () => goToStep(3))
+    container.querySelector('#wizBack4')?.addEventListener('click', () => void goToStep(3))
     container.querySelector('#wizLaunchNowBtn')?.addEventListener('click', () => void finishOnboarding(true))
   }
 
@@ -1196,11 +1303,12 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     }
 
     try {
-      const fn = await listen<{ stage?: string; done?: number; total?: number; message?: string }>('engine-install-progress', (ev) => {
+      const fn = await listen<{ stage?: string; bytes?: number; done?: number; total?: number; message?: string }>('engine-install-progress', (ev) => {
         if (disposed || !ev.payload) return
         prepMsg = ev.payload.message || ev.payload.stage || ''
-        if (ev.payload.total && ev.payload.total > 0 && typeof ev.payload.done === 'number') {
-          prepPct = Math.min(100, Math.round((ev.payload.done / ev.payload.total) * 100))
+        const done = typeof ev.payload.bytes === 'number' ? ev.payload.bytes : ev.payload.done
+        if (ev.payload.total && ev.payload.total > 0 && typeof done === 'number') {
+          prepPct = Math.min(100, Math.round((done / ev.payload.total) * 100))
         }
         if (prepBusy) patchPrepInPlace()
       })
@@ -1216,6 +1324,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       if (foundGame) {
         existingGameDetected = true
         dlDone = true
+        pcCheckDone = true
         targetGameDir = foundGame
         ctx.setConfig({ ...ctx.config, paths: { ...ctx.config.paths, gameDir: foundGame } })
         await ctx.saveConfig().catch(() => undefined)
@@ -1230,15 +1339,15 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       // Optional
     }
 
-    if (savedWizardStep !== null) {
-      step = canVisitStep(savedWizardStep) ? savedWizardStep : 1
+    const pendingSavedStep = savedWizardStep
+    if (pendingSavedStep !== null && pendingSavedStep === 1) {
+      step = 1
       savedWizardStep = null
-    } else if (activationValid && existingGameDetected) {
+    } else if (pendingSavedStep === null && activationValid && existingGameDetected) {
       dlDone = true
+      pcCheckDone = true
       step = 4
-    } else if (activationValid) {
-      step = 2
-    } else {
+    } else if (pendingSavedStep === null) {
       step = 1
     }
 
@@ -1255,6 +1364,11 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       drives = await invoke<DriveInfo[]>('list_drives', { requiredBytes: manifestTotalBytes })
       if (targetGameDir) {
         matchSelectedRootFromDir(targetGameDir)
+        const layout = await invoke<{ gameDir?: string; engineDir?: string; cacheDir?: string }>('derive_target_layout', { selectedPath: targetGameDir }).catch(() => null)
+        if (layout) {
+          targetEngineDir = layout.engineDir ?? ''
+          targetCacheDir = layout.cacheDir ?? ''
+        }
       }
       if (!targetGameDir) {
         const preferred =
@@ -1265,13 +1379,25 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
         if (preferred) {
           const root = preferred.rootPath || preferred.letter
           selectedRoot = root
-          const layout = await invoke<{ gameDir?: string }>('derive_target_layout', { selectedPath: root }).catch(() => null)
+          const layout = await invoke<{ gameDir?: string; engineDir?: string; cacheDir?: string }>('derive_target_layout', { selectedPath: root }).catch(() => null)
           targetGameDir = layout?.gameDir ?? root
+          targetEngineDir = layout?.engineDir ?? ''
+          targetCacheDir = layout?.cacheDir ?? ''
         }
       }
-      if (step === 2 && targetGameDir) void refreshPreflight(targetGameDir)
     } catch {
       // Optional
+    }
+
+    if (pendingSavedStep !== null && pendingSavedStep > 1) {
+      if (targetGameDir && !existingGameDetected && !verifiedExistingOnHdd) {
+        await refreshPreflight(targetGameDir)
+      }
+      step = canVisitStep(pendingSavedStep) ? pendingSavedStep : 1
+      savedWizardStep = null
+    }
+    if (step === 1 && targetGameDir && !preflight) {
+      void refreshPreflight(targetGameDir)
     }
 
     try {
@@ -1283,11 +1409,27 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     try {
       const lmb = await invoke<LmbStateDto>('lmb_get_state')
       existingLmb = Boolean(lmb?.exists)
-      if (existingLmb) optOptimize = false
       const recId = normalizeTierId(lmb?.recommendedPreset)
       if (recId) recommendedTier = recId
+      const activeRaw = (lmb?.activePreset ?? '').trim().toLowerCase()
       const activeId = existingLmb ? normalizeTierId(lmb?.activePreset) : null
-      selectedTier = activeId ?? recommendedTier
+      const streamBudget = Number(lmb?.values?.['graphics.stream_budget'] ?? lmb?.values?.stream_budget ?? '')
+      const isLowVram = Boolean(hw?.vramBytes && hw.vramBytes <= 7 * 1024 ** 3) || recommendedTier === 'ultra_low_6gb'
+      lmbHighStreamBudget = existingLmb && isLowVram && Number.isFinite(streamBudget) && streamBudget > 2560
+      const presetMismatch =
+        existingLmb &&
+        ((activeRaw !== '' && activeRaw !== recommendedTier) ||
+          activeId !== recommendedTier ||
+          lmbHighStreamBudget)
+      if (existingLmb) {
+        optOptimize = presetMismatch
+        lmbMismatchHint = presetMismatch
+        selectedTier = presetMismatch ? recommendedTier : (activeId ?? recommendedTier)
+      } else {
+        optOptimize = true
+        lmbMismatchHint = false
+        selectedTier = recommendedTier
+      }
       if (step === 4 && !disposed) {
         patchStep4Presets()
         patchStepStatus()

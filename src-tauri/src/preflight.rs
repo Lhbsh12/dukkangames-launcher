@@ -361,7 +361,10 @@ pub fn derive_gta6_layout(selected: &str) -> (String, String, String) {
     };
     let lower = normalized.replace('/', "\\").to_ascii_lowercase();
     let root_no_slash = normalized.replace('/', "\\").trim_end_matches('\\').to_owned();
-    let gta_root = if lower.ends_with("\\game files") || lower.ends_with("\\dukkangames port") {
+    let gta_root = if lower.ends_with("\\game files")
+        || lower.ends_with("\\dukkangames port")
+        || lower.ends_with("\\dukkangames engine")
+    {
         Path::new(&root_no_slash)
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
@@ -374,6 +377,16 @@ pub fn derive_gta6_layout(selected: &str) -> (String, String, String) {
     let game_dir = format!("{gta_root}\\Game Files");
     let port_dir = format!("{gta_root}\\DukkanGames Port");
     (gta_root, game_dir, port_dir)
+}
+
+/// Derives the dedicated v3 engine + shader-cache subfolder outside `Game Files`
+/// and inside `<GTA 6 Main Folder>`: `<gta_root>\DukkanGames Engine` and
+/// `<gta_root>\DukkanGames Engine\cache-v08`.
+pub fn derive_engine_and_cache_dirs(gta_root: &str) -> (String, String) {
+    let clean = gta_root.trim().replace('/', "\\").trim_end_matches('\\').to_owned();
+    let engine_dir = format!("{clean}\\{}", crate::config::ENGINE_SUBDIR_NAME);
+    let cache_dir = format!("{engine_dir}\\cache-v08");
+    (engine_dir, cache_dir)
 }
 
 #[cfg(windows)]
@@ -956,8 +969,8 @@ pub fn evaluate_disk_gate(
                 level: "green".to_owned(),
                 title_en: format!("Free Space: {avail_gb:.1} GB available"),
                 title_ar: format!("المساحة المتوفرة: {avail_gb:.1} غيغابايت"),
-                detail_en: "Exact game download size will be verified automatically in Step 4.".to_owned(),
-                detail_ar: "سيتم التحقق من حجم اللعبة الدقيق تلقائياً في الخطوة 4.".to_owned(),
+                detail_en: "Exact game download size will be verified automatically in Step 3.".to_owned(),
+                detail_ar: "سيتم التحقق من حجم اللعبة الدقيق تلقائياً في الخطوة 3.".to_owned(),
                 action_url: None,
                 action_label_en: None,
                 action_label_ar: None,
@@ -1972,11 +1985,11 @@ pub async fn run_preflight_checks_with_hardware(
         CheckItem {
             id: "mirrors".to_owned(),
             level: "yellow".to_owned(),
-            title_en: "Download servers will connect on Step 4".to_owned(),
-            title_ar: "سيرفرات التحميل جاهزة للاتصال في الخطوة 4".to_owned(),
-            detail_en: "You can download automatically in Step 4 or choose an existing folder on your PC."
+            title_en: "Download servers will connect on Step 3".to_owned(),
+            title_ar: "سيرفرات التحميل جاهزة للاتصال في الخطوة 3".to_owned(),
+            detail_en: "You can download automatically in Step 3 or choose an existing folder on your PC."
                 .to_owned(),
-            detail_ar: "يمكنك التحميل تلقائياً في الخطوة 4 أو اختيار مجلد اللعبة الموجود على جهازك."
+            detail_ar: "يمكنك التحميل تلقائياً في الخطوة 3 أو اختيار مجلد اللعبة الموجود على جهازك."
                 .to_owned(),
             action_url: None,
             action_label_en: None,

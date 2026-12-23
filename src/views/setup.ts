@@ -52,15 +52,15 @@ export function mountSetupView(container: HTMLElement, _ctx?: { config?: unknown
             <span class="diag-v">${bdi('250+ GB')} ${isAr ? 'داخلي NVMe SSD (NTFS)' : 'free internal NVMe SSD (NTFS)'}</span>
           </div>
           <div class="diag-kv">
-            <span class="diag-k">${isAr ? 'محمّل Cohort D' : 'Cohort D Downloader'}</span>
-            <span class="diag-v">${bdi('download-state.json')} ${bdi('v2')} · ${bdi('12/24 GiB')}</span>
+            <span class="diag-k">${isAr ? 'محمّل الملفات المستأنَف' : 'Resumable Downloader'}</span>
+            <span class="diag-v">${bdi('data-manifest.json')} · ${bdi('SHA-256')}</span>
           </div>
         </div>
         <p class="card-meta">
           ${
             isAr
-              ? `تنبيه الاستئناف: تحقق من سلامة أجزاء ${bdi('12/24 GiB')} قبل المتابعة. استخدم زر اختيار المجلد لتحديد مسار ${bdi('NTFS')} يدوياً.`
-              : `Resume warning: verify ${bdi('12/24 GiB')} chunks before resuming. Use folder picker to select an ${bdi('NTFS')} target manually.`
+              ? `يدعم التوقف والاستئناف التلقائي مع التحقق من سلامة الملفات. استخدم زر اختيار المجلد لتحديد مسار ${bdi('NTFS')} يدوياً.`
+              : `Supports automatic pause & resume with SHA-256 verification. Use folder picker to select an ${bdi('NTFS')} target manually.`
           }
         </p>
         <div class="form-row">

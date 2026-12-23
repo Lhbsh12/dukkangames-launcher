@@ -312,6 +312,8 @@ pub fn recommend_hardware_profile(
             game_settings.insert("grass_lod", "0.5");
             game_settings.insert("small_cull_threshold", "4");
             game_settings.insert("vehicle_hd_count", "1");
+            game_settings.insert("bvh_quality", "low");
+            game_settings.insert("async_compute_enabled", "off");
             ("series-s", "performance", "2 levels down", "2x", "4")
         }
         "8-12gb-weak-cpu" => {
@@ -396,6 +398,13 @@ pub fn recommend_hardware_profile(
         }
     };
 
+    let frame_rate = if tier_id == "6gb-weak-cpu" {
+        if logical_cores >= 8 { "40" } else { "30" }
+    } else {
+        "0"
+    };
+    let async_compute = tier_id != "6gb-weak-cpu";
+
     HardwareProfile {
         tier,
         cpu_tier,
@@ -419,10 +428,10 @@ pub fn recommend_hardware_profile(
         crowd_density: "default",
         traffic_density: "default",
         small_cull_threshold,
-        frame_rate: "0",
+        frame_rate,
         motion_blur: "default",
         subrender_workers: 0,
-        async_compute: true,
+        async_compute,
         allow_tearing: true,
         vsync: false,
         rain_fix: true,
@@ -3158,6 +3167,17 @@ mod tests {
         assert_eq!(rtx_2060.game_settings.get("grass_lod"), Some(&"0.5"));
         assert_eq!(rtx_2060.game_settings.get("small_cull_threshold"), Some(&"4"));
         assert_eq!(rtx_2060.game_settings.get("vehicle_hd_count"), Some(&"1"));
+        assert_eq!(rtx_2060.game_settings.get("bvh_quality"), Some(&"low"));
+        assert_eq!(rtx_2060.game_settings.get("async_compute_enabled"), Some(&"off"));
+        assert_eq!(rtx_2060.frame_rate, "40");
+        assert!(!rtx_2060.async_compute);
+
+        let gtx_1660_6c = recommend_hardware_profile("NVIDIA GeForce GTX 1660 Super", 6.0, 6, "Intel Core i5-9400F", "auto");
+        assert_eq!(gtx_1660_6c.tier_id, "6gb-weak-cpu");
+        assert_eq!(gtx_1660_6c.frame_rate, "30");
+        assert!(!gtx_1660_6c.async_compute);
+        assert_eq!(gtx_1660_6c.game_settings.get("bvh_quality"), Some(&"low"));
+        assert_eq!(gtx_1660_6c.game_settings.get("async_compute_enabled"), Some(&"off"));
 
         // 2. RTX 3070 8GB: 8-thread weak CPU vs 16-thread powerful CPU
         let rtx_3070_weak = recommend_hardware_profile("NVIDIA GeForce RTX 3070", 8.0, 8, "Intel Core i3-12100F", "auto");

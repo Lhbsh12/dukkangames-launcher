@@ -5,7 +5,7 @@
 !ifndef DUKKAN_HOOKS_INCLUDED
 !define DUKKAN_HOOKS_INCLUDED
 
-!define /ifndef MAX_PATH 260
+!define /ifndef NSIS_MAX_STRLEN 1024
 !define /ifndef SLGP_RAWPATH 4
 !define /ifndef SYNCHRONIZE 0x00100000
 
@@ -14,18 +14,64 @@ Var DukkanMigrateFrom
 Var DukkanLaunchArgs
 Var DukkanLnkTarget
 Var DukkanLnkIcon
+Var DukkanShouldRewrite
+Var DukkanExpandOk
+Var DukkanLastChar
+Var DukkanScanIdx
+Var DukkanScanLen
+Var DukkanScanCh
+Var DukkanInPct
+Var DukkanPctLen
 
-!macro DukkanRewriteStaleGtaShortcut lnkPath
-  !define _DukLnkId ${__LINE__}
+!macro DukkanCheckUnexpandedEnv targetVar okVar
+  StrCpy ${okVar} 1
+  StrLen $DukkanScanLen ${targetVar}
+  StrCpy $DukkanScanIdx 0
+  StrCpy $DukkanInPct 0
+  StrCpy $DukkanPctLen 0
+  ${DoWhile} $DukkanScanIdx < $DukkanScanLen
+    StrCpy $DukkanScanCh ${targetVar} 1 $DukkanScanIdx
+    ${If} $DukkanScanCh == "%"
+      ${If} $DukkanInPct = 1
+      ${AndIf} $DukkanPctLen > 0
+        StrCpy ${okVar} 0
+        ${ExitDo}
+      ${Else}
+        StrCpy $DukkanInPct 1
+        StrCpy $DukkanPctLen 0
+      ${EndIf}
+    ${ElseIf} $DukkanInPct = 1
+      ${If} $DukkanScanCh == "\"
+      ${OrIf} $DukkanScanCh == "/"
+      ${OrIf} $DukkanScanCh == " "
+      ${OrIf} $DukkanScanCh == "$\t"
+      ${OrIf} $DukkanScanCh == "$\r"
+      ${OrIf} $DukkanScanCh == "$\n"
+        StrCpy $DukkanInPct 0
+        StrCpy $DukkanPctLen 0
+      ${Else}
+        IntOp $DukkanPctLen $DukkanPctLen + 1
+      ${EndIf}
+    ${EndIf}
+    IntOp $DukkanScanIdx $DukkanScanIdx + 1
+  ${Loop}
+!macroend
+
+!macro DukkanEnsureGtaShortcut lnkPath createIfMissing
+  StrCpy $DukkanLnkIcon "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${If} ${FileExists} "$INSTDIR\game-icon.ico"
+    StrCpy $DukkanLnkIcon "$INSTDIR\game-icon.ico"
+  ${EndIf}
   ${If} ${FileExists} "${lnkPath}"
     StrCpy $DukkanLnkTarget ""
+    StrCpy $DukkanShouldRewrite 0
     !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
     ${If} $0 P<> 0
       ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
       ${If} $1 P<> 0
         ${IPersistFile::Load} $1 '("${lnkPath}",0).r3'
         ${If} $3 = 0
-          ${IShellLink::GetPath} $0 '(.r2,${MAX_PATH},0,${SLGP_RAWPATH}).r4'
+          ${IShellLink::GetPath} $0 '(.r2,${NSIS_MAX_STRLEN},0,${SLGP_RAWPATH}).r4'
           ${If} $4 = 0
             StrCpy $DukkanLnkTarget $2
           ${EndIf}
@@ -34,19 +80,61 @@ Var DukkanLnkIcon
       ${EndIf}
       ${IUnknown::Release} $0 ""
     ${EndIf}
-    ${If} $DukkanLnkTarget != ""
+    ${If} $DukkanLnkTarget == ""
+      StrCpy $DukkanShouldRewrite 1
+    ${Else}
+      StrCpy $DukkanExpandOk 1
+      StrCpy $2 $DukkanLnkTarget
+      System::Call 'kernel32::ExpandEnvironmentStringsW(t r2, t .r5, i ${NSIS_MAX_STRLEN}) i.r6'
+      ${If} $6 > 0
+      ${AndIf} $6 <= ${NSIS_MAX_STRLEN}
+        StrCpy $DukkanLnkTarget $5
+        ; ExpandEnvironmentStringsW leaves undefined %VAR% tokens intact and still returns > 0.
+        !insertmacro DukkanCheckUnexpandedEnv $DukkanLnkTarget $DukkanExpandOk
+      ${Else}
+        ${StrLoc} $3 $DukkanLnkTarget "%" ">"
+        ${If} $3 != ""
+          ; Avoid falsely rewriting a valid custom env-var shortcut when expansion fails/overflows.
+          StrCpy $DukkanExpandOk 0
+        ${EndIf}
+      ${EndIf}
       ${StrLoc} $3 $DukkanLnkTarget "DukkanGamesPort.exe" ">"
       ${If} $3 != ""
-        StrCpy $DukkanLnkIcon "$INSTDIR\${MAINBINARYNAME}.exe"
-        ${If} ${FileExists} "$INSTDIR\game-icon.ico"
-          StrCpy $DukkanLnkIcon "$INSTDIR\game-icon.ico"
+        StrCpy $DukkanShouldRewrite 1
+      ${EndIf}
+      ${If} $DukkanShouldRewrite = 0
+        ${StrLoc} $3 $DukkanLnkTarget "larp-launcher.exe" ">"
+        ${If} $3 != ""
+          StrCpy $DukkanShouldRewrite 1
         ${EndIf}
-        SetOutPath "$INSTDIR"
-        CreateShortCut "${lnkPath}" "$INSTDIR\${MAINBINARYNAME}.exe" "--quick-play" "$DukkanLnkIcon" 0
+      ${EndIf}
+      ${If} $DukkanShouldRewrite = 0
+        ${StrLoc} $3 $DukkanLnkTarget "DukkanPort.exe" ">"
+        ${If} $3 != ""
+          StrCpy $DukkanShouldRewrite 1
+        ${EndIf}
+      ${EndIf}
+      ${If} $DukkanShouldRewrite = 0
+        ; Also refresh older v3 DukkanGamesLauncher.exe shortcuts (custom install moves or older icon paths).
+        ${StrLoc} $3 $DukkanLnkTarget "DukkanGamesLauncher.exe" ">"
+        ${If} $3 != ""
+          StrCpy $DukkanShouldRewrite 1
+        ${EndIf}
+      ${EndIf}
+      ${If} $DukkanShouldRewrite = 0
+      ${AndIf} $DukkanExpandOk = 1
+      ${AndIfNot} ${FileExists} "$DukkanLnkTarget"
+        StrCpy $DukkanShouldRewrite 1
       ${EndIf}
     ${EndIf}
+    ${If} $DukkanShouldRewrite = 1
+      SetOutPath "$INSTDIR"
+      CreateShortCut "${lnkPath}" "$INSTDIR\${MAINBINARYNAME}.exe" "--quick-play" "$DukkanLnkIcon" 0 "" "" "Grand Theft Auto VI"
+    ${EndIf}
+  ${ElseIf} ${createIfMissing} = 1
+    SetOutPath "$INSTDIR"
+    CreateShortCut "${lnkPath}" "$INSTDIR\${MAINBINARYNAME}.exe" "--quick-play" "$DukkanLnkIcon" 0 "" "" "Grand Theft Auto VI"
   ${EndIf}
-  !undef _DukLnkId
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
@@ -95,10 +183,12 @@ Var DukkanLnkIcon
   CreateShortCut "$DESKTOP\DukkanGames Launcher.lnk" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
   Delete "$DESKTOP\DukkanGamesLauncher.lnk"
 
-  ; Repair stale Grand Theft Auto VI shortcuts that still point at DukkanGamesPort.exe.
-  !insertmacro DukkanRewriteStaleGtaShortcut "$DESKTOP\Grand Theft Auto VI.lnk"
-  !insertmacro DukkanRewriteStaleGtaShortcut "$SMPROGRAMS\Grand Theft Auto VI.lnk"
-  !insertmacro DukkanRewriteStaleGtaShortcut "$SMPROGRAMS\Dukkan Games\Grand Theft Auto VI.lnk"
+  ; Ensure Grand Theft Auto VI Quick-Play shortcuts exist on Desktop and Start Menu
+  ; (and repair empty, broken, or legacy port targets while preserving custom user links).
+  CreateDirectory "$SMPROGRAMS\Dukkan Games"
+  !insertmacro DukkanEnsureGtaShortcut "$DESKTOP\Grand Theft Auto VI.lnk" 1
+  !insertmacro DukkanEnsureGtaShortcut "$SMPROGRAMS\Dukkan Games\Grand Theft Auto VI.lnk" 1
+  !insertmacro DukkanEnsureGtaShortcut "$SMPROGRAMS\Grand Theft Auto VI.lnk" 0
 
   ; Clean up legacy v1/v2 Desktop and Start Menu shortcuts if present.
   Delete "$DESKTOP\Dukkan Port.lnk"
@@ -119,6 +209,25 @@ Var DukkanLnkIcon
       Delete "$TEMP\dukkangames-launcher-update\relaunch.flag"
       nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
     ${ElseIf} $DukkanMigrateFrom != ""
+      ; Trim trailing slash(es) on non-root paths so \" cannot escape the closing quote.
+      ${Do}
+        StrLen $6 $DukkanMigrateFrom
+        ${If} $6 <= 3
+          ${ExitDo}
+        ${EndIf}
+        StrCpy $DukkanLastChar $DukkanMigrateFrom 1 -1
+        ${If} $DukkanLastChar == "\"
+        ${OrIf} $DukkanLastChar == "/"
+          StrCpy $DukkanMigrateFrom $DukkanMigrateFrom -1
+        ${Else}
+          ${ExitDo}
+        ${EndIf}
+      ${Loop}
+      StrCpy $DukkanLastChar $DukkanMigrateFrom 1 -1
+      ${If} $DukkanLastChar == "\"
+        ; Root drive paths like "C:\" would escape the closing quote (\") in CommandLineToArgvW.
+        StrCpy $DukkanMigrateFrom "$DukkanMigrateFrom\"
+      ${EndIf}
       StrCpy $DukkanLaunchArgs '--consume-bridge-prefs --migrate-from "$DukkanMigrateFrom"'
       nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$DukkanLaunchArgs"
     ${ElseIf} ${FileExists} "$APPDATA\com.dukkangames.port\bridge-prefs.json"
@@ -131,13 +240,46 @@ Var DukkanLnkIcon
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  ; Remove only launcher shortcuts. NEVER delete user data, SavesVault,
-  ; saves-backup-*, activation-receipt.json, bindings.ini, controls.ini, or Game Files.
-  Delete "$DESKTOP\DukkanGames Launcher.lnk"
-  Delete "$DESKTOP\DukkanGamesLauncher.lnk"
-  Delete "$DESKTOP\Grand Theft Auto VI.lnk"
-  Delete "$SMPROGRAMS\Dukkan Games\*.lnk"
-  RMDir "$SMPROGRAMS\Dukkan Games"
+  ; Remove only launcher shortcuts pointing to this launcher on full uninstall (never during /UPDATE).
+  ; If the customer rolled back Grand Theft Auto VI.lnk to DukkanGamesPort.exe (or a custom target),
+  ; leave their shortcut intact.
+  ; NEVER delete user data, SavesVault, saves-backup-*, activation-receipt.json,
+  ; bindings.ini, controls.ini, classic-backup, pre-v3-backup, DukkanGames Engine,
+  ; DukkanGames Port, or Game Files.
+  ${If} $UpdateMode <> 1
+    !insertmacro IsShortcutTarget "$DESKTOP\DukkanGames Launcher.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      !insertmacro UnpinShortcut "$DESKTOP\DukkanGames Launcher.lnk"
+      Delete "$DESKTOP\DukkanGames Launcher.lnk"
+    ${EndIf}
+    Delete "$DESKTOP\DukkanGamesLauncher.lnk"
+
+    !insertmacro IsShortcutTarget "$DESKTOP\Grand Theft Auto VI.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      !insertmacro UnpinShortcut "$DESKTOP\Grand Theft Auto VI.lnk"
+      Delete "$DESKTOP\Grand Theft Auto VI.lnk"
+    ${EndIf}
+
+    !insertmacro IsShortcutTarget "$SMPROGRAMS\Dukkan Games\Grand Theft Auto VI.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      !insertmacro UnpinShortcut "$SMPROGRAMS\Dukkan Games\Grand Theft Auto VI.lnk"
+      Delete "$SMPROGRAMS\Dukkan Games\Grand Theft Auto VI.lnk"
+    ${EndIf}
+
+    !insertmacro IsShortcutTarget "$SMPROGRAMS\Grand Theft Auto VI.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      !insertmacro UnpinShortcut "$SMPROGRAMS\Grand Theft Auto VI.lnk"
+      Delete "$SMPROGRAMS\Grand Theft Auto VI.lnk"
+    ${EndIf}
+
+    Delete "$SMPROGRAMS\Dukkan Games\DukkanGames Launcher.lnk"
+    Delete "$SMPROGRAMS\Dukkan Games\DukkanGamesLauncher.lnk"
+    RMDir "$SMPROGRAMS\Dukkan Games"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREFINISHPAGE
@@ -177,17 +319,40 @@ Var DukkanLnkIcon
   FunctionEnd
 
   Function DukkanFinishPageShow
-    ; Force the Desktop Shortcut checkbox checked and disabled (locked).
-    SendMessage $mui.FinishPage.ShowReadme ${BM_SETCHECK} ${BST_CHECKED} 0
-    EnableWindow $mui.FinishPage.ShowReadme 0
-
-    ; Localize labels at runtime (LCID 1025 = Arabic, fallback = English).
-    ${If} $LANGUAGE == 1025
-      SendMessage $mui.FinishPage.ShowReadme ${WM_SETTEXT} 0 "STR:إنشاء اختصار سطح المكتب (DukkanGames Launcher)"
-      SendMessage $mui.FinishPage.Run ${WM_SETTEXT} 0 "STR:تشغيل DukkanGames Launcher"
-    ${Else}
-      SendMessage $mui.FinishPage.ShowReadme ${WM_SETTEXT} 0 "STR:Create Desktop Shortcut (DukkanGames Launcher)"
-      SendMessage $mui.FinishPage.Run ${WM_SETTEXT} 0 "STR:Run DukkanGames Launcher"
+    ; Resolve Finish page controls dynamically because MUI_PAGE_FINISH declares
+    ; $mui.FinishPage.* variables after NSIS_HOOK_PREFINISHPAGE expands.
+    ; Non-reboot nsDialogs order in MUI2 Finish.nsh:
+    ;   1200=Bitmap, 1201=Title, 1202=Text, 1203=Run checkbox, 1204=ShowReadme checkbox.
+    ${IfNot} ${RebootFlag}
+      Push $0
+      Push $1
+      Push $2
+      FindWindow $0 "#32770" "" $HWNDPARENT
+      ${If} $0 != 0
+        GetDlgItem $1 $0 1203
+        GetDlgItem $2 $0 1204
+        ${If} $2 != 0
+          ; Force the Desktop Shortcut checkbox checked and disabled (locked).
+          SendMessage $2 ${BM_SETCHECK} ${BST_CHECKED} 0
+          EnableWindow $2 0
+          ; Localize labels at runtime (LCID 1025 = Arabic, fallback = English).
+          ${If} $LANGUAGE == 1025
+            SendMessage $2 ${WM_SETTEXT} 0 "STR:إنشاء اختصار سطح المكتب (DukkanGames Launcher)"
+          ${Else}
+            SendMessage $2 ${WM_SETTEXT} 0 "STR:Create Desktop Shortcut (DukkanGames Launcher)"
+          ${EndIf}
+        ${EndIf}
+        ${If} $1 != 0
+          ${If} $LANGUAGE == 1025
+            SendMessage $1 ${WM_SETTEXT} 0 "STR:تشغيل DukkanGames Launcher"
+          ${Else}
+            SendMessage $1 ${WM_SETTEXT} 0 "STR:Run DukkanGames Launcher"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      Pop $2
+      Pop $1
+      Pop $0
     ${EndIf}
   FunctionEnd
 !macroend

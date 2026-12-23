@@ -56,7 +56,7 @@ pub static BUILTIN_PRESETS: LazyLock<[Preset; 5]> = LazyLock::new(|| {
         builtin("ps5_pro", "series-x", "balanced", true, true, PS5_PRO_GAME),
         builtin("series_x", "series-x", "quality", false, true, &[]),
         builtin("series_s", "series-s", "balanced", false, false, &[]),
-        builtin("low_spec_8gb", "series-s", "quality", false, false, &[]),
+        builtin("low_spec_8gb", "series-s", "balanced", false, false, &[]),
         builtin(
             "high_end_pc",
             "series-x",

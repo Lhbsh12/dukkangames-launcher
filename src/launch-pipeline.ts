@@ -6,6 +6,7 @@ import type {
   ArabicModStatus,
   ArabicProgress,
   Config,
+  EngineEnsureResult,
   Package,
   ProcessStatus,
   RuntimeProgress,
@@ -224,6 +225,7 @@ export function createLaunchPipeline(
           cfg = { ...cfg, paths: { ...cfg.paths, gameDir: found } }
           ctx.setConfig(cfg)
           await ctx.saveConfig().catch(() => undefined)
+          cfg = ctx.config
         }
       }
 
@@ -265,7 +267,7 @@ export function createLaunchPipeline(
       }
 
       // 2b. Ensure engine binary is installed locally (never runs before runtime/Arabic).
-      const engEnsure = await invoke<{ ready: boolean; exePath?: string; source?: string }>('engine_ensure_installed', {
+      const engEnsure = await invoke<EngineEnsureResult>('engine_ensure_installed', {
         config: cfg,
       }).catch((err) => {
         throw new Error(
@@ -273,10 +275,24 @@ export function createLaunchPipeline(
         )
       })
       if (isStale()) return
-      if (engEnsure && engEnsure.ready && engEnsure.exePath && engEnsure.exePath !== cfg.paths.larpExe) {
-        cfg = { ...cfg, paths: { ...cfg.paths, larpExe: engEnsure.exePath } }
-        ctx.setConfig(cfg)
-        await ctx.saveConfig().catch(() => undefined)
+      if (engEnsure && engEnsure.ready && engEnsure.exePath) {
+        const nextCacheDir = engEnsure.cacheDir || ctx.config.paths.cacheDir
+        if (
+          engEnsure.exePath !== ctx.config.paths.larpExe ||
+          nextCacheDir !== ctx.config.paths.cacheDir
+        ) {
+          cfg = {
+            ...ctx.config,
+            paths: {
+              ...ctx.config.paths,
+              larpExe: engEnsure.exePath,
+              cacheDir: nextCacheDir,
+            },
+          }
+          ctx.setConfig(cfg)
+          await ctx.saveConfig().catch(() => undefined)
+          cfg = ctx.config
+        }
       } else if (engEnsure && !engEnsure.ready) {
         emit({
           phase: 'error',

@@ -22,6 +22,7 @@ pub mod preflight;
 pub mod process;
 pub mod profiles;
 pub mod receipt_gate;
+pub mod rollback;
 pub mod runtimes;
 pub mod settings;
 pub mod shader_prep;

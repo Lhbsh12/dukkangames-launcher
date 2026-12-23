@@ -6,6 +6,7 @@ import './shell.css'
 import './dukkan.css'
 import './styles/vice-overhaul.css'
 import logoUrl from './assets/logo.png'
+import themeHypeUrl from './assets/theme-hype.mp3'
 import { applyDir, getLang, setLang, t } from './i18n'
 import { applyThemeToDocument } from './palette'
 import { mountModsView, type ModsViewController } from './mods'
@@ -29,7 +30,7 @@ import type {
   ShellViewId,
 } from './types'
 
-const APP_VERSION = '3.0.2'
+const APP_VERSION = '3.0.3'
 const LANG_STORAGE_KEY = 'dukkan.lang'
 
 interface NavEntry {
@@ -144,7 +145,7 @@ const state: {
   config: {
     paths: defaultPaths,
     launch: defaultLaunch,
-    theme: { preset: 'vice-dusk', colors: {} },
+    theme: { preset: 'dukkan', colors: {} },
     simpleMode: true,
     autoTuneMode: 'low_spec_8gb',
     autoTunedSignature: '',
@@ -170,6 +171,191 @@ let activeProcessKind: string | null = null
 let modeSwitchInFlight = false
 let focusSyncTimer: number | null = null
 const processSubscribers = new Set<(running: boolean, kind: string | null) => void>()
+
+const GUIDE_URL = 'https://dukkangames.com/launcher-guide'
+const ICON_AUDIO_ON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`
+const ICON_AUDIO_OFF = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
+
+let audioMuted = false
+let hypeAudio: HTMLAudioElement | undefined
+let hypeFadeTimer: number | undefined
+let hypeInteractionBound = false
+const HYPE_TARGET_VOL = 0.24
+
+function openLauncherGuide(): void {
+  void invoke('open_link', { name: 'guide' })
+    .catch(() => invoke('open_link', { name: 'dukkan-support' }))
+    .catch(() => invoke('open_external_url', { url: GUIDE_URL }))
+    .catch(() => undefined)
+}
+
+function updateAudioButtonUi(): void {
+  document.documentElement.dataset.audioMuted = String(audioMuted)
+  const isAr = getLang() === 'ar'
+  const label = audioMuted
+    ? (isAr ? 'تشغيل موسيقى المشغّل' : 'Unmute launcher music')
+    : (isAr ? 'كتم موسيقى المشغّل' : 'Mute launcher music')
+  document.querySelectorAll<HTMLButtonElement>('#btnAudioToggle').forEach((btn) => {
+    btn.classList.toggle('is-muted', audioMuted)
+    btn.setAttribute('aria-pressed', String(audioMuted))
+    btn.title = label
+    btn.setAttribute('aria-label', label)
+    const onIco = btn.querySelector<HTMLElement>('[data-audio-on]')
+    const offIco = btn.querySelector<HTMLElement>('[data-audio-off]')
+    if (onIco) onIco.hidden = audioMuted
+    if (offIco) offIco.hidden = !audioMuted
+  })
+}
+
+function fadeStopHypeAudio(durationMs = 260): void {
+  if (hypeFadeTimer !== undefined) {
+    window.clearInterval(hypeFadeTimer)
+    hypeFadeTimer = undefined
+  }
+  const audio = hypeAudio
+  if (!audio || audio.paused) return
+  if (durationMs <= 0 || audio.volume <= 0.01) {
+    audio.pause()
+    audio.currentTime = 0
+    return
+  }
+  const startVol = audio.volume
+  const steps = 10
+  let step = 0
+  hypeFadeTimer = window.setInterval(() => {
+    step += 1
+    if (!hypeAudio || step >= steps) {
+      if (hypeFadeTimer !== undefined) {
+        window.clearInterval(hypeFadeTimer)
+        hypeFadeTimer = undefined
+      }
+      if (hypeAudio) {
+        hypeAudio.pause()
+        hypeAudio.currentTime = 0
+      }
+      return
+    }
+    hypeAudio.volume = Math.max(0, startVol * (1 - step / steps))
+  }, Math.max(20, Math.round(durationMs / steps)))
+}
+
+function startHypeAudioLoop(): void {
+  if (audioMuted || (state.running && activeProcessKind === 'play')) return
+  if (!hypeAudio) {
+    hypeAudio = new Audio(themeHypeUrl)
+    hypeAudio.preload = 'auto'
+    hypeAudio.loop = true
+  }
+  if (!hypeAudio.paused) return
+  const fadeUp = () => {
+    if (hypeFadeTimer !== undefined) {
+      window.clearInterval(hypeFadeTimer)
+      hypeFadeTimer = undefined
+    }
+    let step = 0
+    hypeFadeTimer = window.setInterval(() => {
+      step += 1
+      if (!hypeAudio || audioMuted || hypeAudio.paused) {
+        if (hypeFadeTimer !== undefined) {
+          window.clearInterval(hypeFadeTimer)
+          hypeFadeTimer = undefined
+        }
+        return
+      }
+      hypeAudio.volume = Math.min(HYPE_TARGET_VOL, (HYPE_TARGET_VOL * step) / 10)
+      if (step >= 10) {
+        if (hypeFadeTimer !== undefined) {
+          window.clearInterval(hypeFadeTimer)
+          hypeFadeTimer = undefined
+        }
+      }
+    }, 55)
+  }
+  hypeAudio.volume = 0
+  void hypeAudio
+    .play()
+    .then(() => {
+      fadeUp()
+    })
+    .catch(() => {
+      if (hypeInteractionBound) return
+      hypeInteractionBound = true
+      const resumeOnInput = () => {
+        hypeInteractionBound = false
+        window.removeEventListener('pointerdown', resumeOnInput, true)
+        window.removeEventListener('keydown', resumeOnInput, true)
+        if (!audioMuted && !(state.running && activeProcessKind === 'play') && hypeAudio && hypeAudio.paused) {
+          hypeAudio.volume = 0
+          void hypeAudio.play().then(() => fadeUp()).catch(() => undefined)
+        }
+      }
+      window.addEventListener('pointerdown', resumeOnInput, true)
+      window.addEventListener('keydown', resumeOnInput, true)
+    })
+}
+
+async function toggleAudioMuted(): Promise<void> {
+  const next = !audioMuted
+  audioMuted = next
+  updateAudioButtonUi()
+  window.dispatchEvent(new CustomEvent('dukkan:audio-changed', { detail: { muted: next } }))
+  if (next) {
+    fadeStopHypeAudio(240)
+  } else {
+    startHypeAudioLoop()
+  }
+  try {
+    const saved = await invoke<boolean>('set_audio_muted', { muted: next })
+    if (typeof saved === 'boolean' && saved !== audioMuted) {
+      audioMuted = saved
+      updateAudioButtonUi()
+    }
+  } catch {
+    // Browser preview fallback keeps in-memory mute toggle.
+  }
+}
+
+let appliedViewportZoom = 1
+let zoomSyncInFlight = false
+let zoomSyncPending = false
+
+async function syncViewportScale(): Promise<void> {
+  if (zoomSyncInFlight) {
+    zoomSyncPending = true
+    return
+  }
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  if (!vw || !vh) return
+  const designW = state.appMode === 'quick-play' ? 780 : 1024
+  const designH = state.appMode === 'quick-play' ? 500 : 660
+  const baseW = vw * appliedViewportZoom
+  const baseH = vh * appliedViewportZoom
+  const rawScale = Math.min(1, baseW / designW, baseH / designH)
+  const target =
+    baseW >= designW - 2 && baseH >= designH - 2
+      ? 1
+      : Math.max(0.55, Math.min(1, Math.floor(rawScale * 1000) / 1000))
+  if (Math.abs(target - appliedViewportZoom) < 0.005) return
+
+  const prev = appliedViewportZoom
+  appliedViewportZoom = target
+  zoomSyncInFlight = true
+  try {
+    await invoke('set_webview_zoom', { factor: target })
+    document.documentElement.style.zoom = ''
+  } catch {
+    appliedViewportZoom = prev
+    document.documentElement.style.zoom = target === 1 ? '' : String(target)
+    appliedViewportZoom = target
+  } finally {
+    zoomSyncInFlight = false
+    if (zoomSyncPending) {
+      zoomSyncPending = false
+      window.requestAnimationFrame(() => void syncViewportScale())
+    }
+  }
+}
 
 function prefersReducedMotion(): boolean {
   try {
@@ -322,7 +508,10 @@ function buildContext(): ShellViewContext {
       state.config = next
     },
     saveConfig: async () => {
-      await invoke('save_config', { config: state.config })
+      const saved = await invoke<Config | null>('save_config', { config: state.config })
+      if (saved && saved.paths) {
+        state.config = saved
+      }
     },
     refreshLang: () => {
       applyDir(getLang())
@@ -359,6 +548,7 @@ function buildContext(): ShellViewContext {
     syncProcessState,
     launchGame: async () => {
       state.globalNotice = ''
+      fadeStopHypeAudio(420)
       try {
         await invoke('start_process', { config: state.config, kind: 'play', changes: {} })
         applyProcessState(true, 'play')
@@ -418,6 +608,7 @@ async function switchAppMode(mode: AppMode): Promise<void> {
     state.appMode = mode
     state.globalNotice = ''
     renderApp()
+    void syncViewportScale()
     await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
   } finally {
     appEl?.classList.remove('mode-switching')
@@ -602,6 +793,13 @@ function renderFullShell(root: HTMLElement): void {
           </button>
         </div>
         <div class="titlebar-actions">
+          <button type="button" class="vc-guide-link" id="btnGuideHeader" title="${esc(isAr ? 'دليل التشغيل الكامل' : 'Open Launcher Guide')}">
+            <span>dukkangames.com/launcher-guide ↗</span>
+          </button>
+          <button type="button" class="vc-audio-btn${audioMuted ? ' is-muted' : ''}" id="btnAudioToggle" aria-pressed="${audioMuted ? 'true' : 'false'}" title="${esc(audioMuted ? (isAr ? 'تشغيل موسيقى المشغّل' : 'Unmute launcher music') : (isAr ? 'كتم موسيقى المشغّل' : 'Mute launcher music'))}">
+            <span data-audio-on${audioMuted ? ' hidden' : ''}>${ICON_AUDIO_ON}</span>
+            <span data-audio-off${audioMuted ? '' : ' hidden'}>${ICON_AUDIO_OFF}</span>
+          </button>
           ${renderUpdateButtonHtml('btnTitleUpdate')}
           <button type="button" class="vc-pill-btn" id="btnLangToggle" title="${esc(t('brand.langSwitchTooltip'))}">
             ${isAr ? 'English' : 'العربية'}
@@ -693,6 +891,8 @@ function renderFullShell(root: HTMLElement): void {
   document.getElementById('btnQuickPlayPop')?.addEventListener('click', () => void switchAppMode('quick-play'))
   document.getElementById('btnRailQuickPop')?.addEventListener('click', () => void switchAppMode('quick-play'))
   document.getElementById('btnTitleWizard')?.addEventListener('click', () => void switchAppMode('wizard'))
+  document.getElementById('btnGuideHeader')?.addEventListener('click', openLauncherGuide)
+  document.getElementById('btnAudioToggle')?.addEventListener('click', () => void toggleAudioMuted())
   document.getElementById('btnLangToggle')?.addEventListener('click', async () => {
     const next = getLang() === 'ar' ? 'en' : 'ar'
     try {
@@ -736,15 +936,19 @@ function renderApp(): void {
     document.title = getLang() === 'ar' ? 'إعداد دكّان الألعاب' : 'DukkanGames Setup'
     const cleanup = mountWizardView(root, buildContext())
     if (typeof cleanup === 'function') activeViewCleanup = cleanup
+    updateAudioButtonUi()
     return
   }
 
   renderFullShell(root)
+  updateAudioButtonUi()
 }
 
 async function init(): Promise<void> {
   // Apply direction early without premature render before launch mode resolves.
   applyDir(getLang())
+  void syncViewportScale()
+  window.setTimeout(() => void syncViewportScale(), 120)
 
   try {
     unlistenModeSwitch = await listen<{ mode?: AppMode; fromSteam?: boolean }>('app-mode-switch', (ev) => {
@@ -768,6 +972,7 @@ async function init(): Promise<void> {
               }
         }
         renderApp()
+        void syncViewportScale()
       }
     })
   } catch {
@@ -785,6 +990,9 @@ async function init(): Promise<void> {
         shaderPrepRunning = false
       }
       const nextKind = active ? st.kind : null
+      if (active && st.kind === 'play') {
+        fadeStopHypeAudio(420)
+      }
       applyProcessState(active, nextKind, true)
     })
   } catch {
@@ -829,8 +1037,50 @@ async function init(): Promise<void> {
     // Browser preview without Tauri backend.
   }
 
+  try {
+    const muted = await invoke<boolean>('get_audio_muted')
+    audioMuted = Boolean(muted)
+  } catch {
+    audioMuted = false
+  }
+  updateAudioButtonUi()
+
   renderApp()
+  if (!audioMuted && !(state.running && activeProcessKind === 'play')) {
+    startHypeAudioLoop()
+  }
 }
+
+const handleViewportResize = (): void => {
+  void syncViewportScale()
+}
+
+let dprMediaQuery: MediaQueryList | null = null
+const attachDprListener = (): void => {
+  if (typeof window.matchMedia !== 'function') return
+  try {
+    dprMediaQuery?.removeEventListener('change', attachDprListener)
+  } catch {
+    // Ignore listener cleanup errors.
+  }
+  try {
+    dprMediaQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
+    dprMediaQuery.addEventListener('change', () => {
+      void syncViewportScale()
+      attachDprListener()
+    }, { once: true })
+  } catch {
+    // Ignore unsupported matchMedia resolution query.
+  }
+}
+attachDprListener()
+
+const handleToggleAudioEvent = (): void => {
+  void toggleAudioMuted()
+}
+window.addEventListener('dukkan:toggle-audio', handleToggleAudioEvent)
+window.addEventListener('resize', handleViewportResize)
+window.visualViewport?.addEventListener('resize', handleViewportResize)
 
 const handleWindowFocus = (): void => {
   if (focusSyncTimer !== null) {
@@ -846,6 +1096,10 @@ window.addEventListener('focus', handleWindowFocus)
 
 window.addEventListener('beforeunload', () => {
   window.removeEventListener('focus', handleWindowFocus)
+  window.removeEventListener('resize', handleViewportResize)
+  window.visualViewport?.removeEventListener('resize', handleViewportResize)
+  window.removeEventListener('dukkan:toggle-audio', handleToggleAudioEvent)
+  fadeStopHypeAudio(0)
   if (focusSyncTimer !== null) {
     window.clearTimeout(focusSyncTimer)
     focusSyncTimer = null
