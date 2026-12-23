@@ -60,6 +60,8 @@ const TIER_OPTIONS: Array<{ id: Exclude<LmbPresetId, 'custom'>; en: string; ar: 
   { id: 'series_x', en: 'Xbox Series X', ar: 'Xbox Series X' },
   { id: 'ps5_pro', en: 'PS5 Pro', ar: 'PS5 Pro' },
   { id: 'high_end_pc', en: 'High-End PC', ar: 'حاسوب فائق' },
+  { id: 'exp_crisp_rt', en: 'Crisp RT · 8 GB (Experimental)', ar: 'إضاءة أوضح · 8 GB (تجريبي)' },
+  { id: 'exp_ray_recon', en: 'Ray Reconstruction · RTX (Experimental)', ar: 'إعادة بناء الأشعة · RTX (تجريبي)' },
 ]
 
 const VALID_PRESETS: Record<LmbPresetId, true> = {
@@ -69,6 +71,8 @@ const VALID_PRESETS: Record<LmbPresetId, true> = {
   series_x: true,
   ps5_pro: true,
   high_end_pc: true,
+  exp_crisp_rt: true,
+  exp_ray_recon: true,
   custom: true,
 }
 

@@ -11,6 +11,8 @@ export type LmbPresetId =
   | 'series_x'
   | 'ps5_pro'
   | 'high_end_pc'
+  | 'exp_crisp_rt'
+  | 'exp_ray_recon'
   | 'custom'
 export type HardwareTierId =
   | LmbPresetId
@@ -734,6 +736,7 @@ export interface LmbPresetDto {
   description: string
   recommended: boolean
   manualOptIn: boolean
+  experimental?: boolean
   minVramGb: number
   recommendedVramGb: number
   tierId: string

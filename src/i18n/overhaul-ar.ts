@@ -52,11 +52,20 @@ export const overhaulAr = {
         name: 'مخصص (يدوي)',
         desc: 'توليفة مخصصة من تعديلات الرسوميات والعرض.',
       },
+      exp_crisp_rt: {
+        name: 'إضاءة أوضح · 8 GB',
+        desc: 'تقليل الهالات الداكنة والظلال المتقطعة مع Crisp RT و DLSS Preset K (أثر بسيط ~2–5% على كرت الشاشة).',
+      },
+      exp_ray_recon: {
+        name: 'إعادة بناء الأشعة · RTX',
+        desc: 'مُحسّن إضاءة بالذكاء الاصطناعي لأصفى ظلال وإضاءة (RTX 8 GB+، أثر ~10–18% على الأداء و +300–500 MiB VRAM).',
+      },
     },
     badges: {
       recommended: 'موصى به',
       custom: 'مخصص',
       active: 'نشط',
+      experimental: 'تجريبي',
     },
     essentials: {
       title: 'الأساسيات',

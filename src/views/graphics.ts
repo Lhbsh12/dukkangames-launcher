@@ -46,7 +46,31 @@ const PRESET_ORDER = [
   'series_x',
   'ps5_pro',
   'high_end_pc',
+  'exp_crisp_rt',
+  'exp_ray_recon',
 ] as const
+
+const LTR_TIER_TOKEN_RE = /(RTX 8 GB\+|DLSS Preset K|Crisp RT|\+300–500 MiB VRAM|~2–5%|~10–18%|6 GB|8 GB|10 GB|16 GB|\bRTX\b)/g
+
+const formatTierText = (raw: string): string =>
+  raw
+    .split(LTR_TIER_TOKEN_RE)
+    .map((part, idx) => (idx % 2 === 1 ? bdi(part) : esc(part)))
+    .join('')
+
+const isRtxCapableHardware = (hw: Hardware | undefined): boolean => {
+  if (!hw) return false
+  const arch = (hw.arch ?? '').toLowerCase()
+  const gpu = (hw.gpu ?? '').toLowerCase()
+  if (gpu.includes('gtx')) return false
+  return (
+    gpu.includes('rtx') ||
+    arch === 'ampere' ||
+    arch === 'ada' ||
+    arch === 'blackwell' ||
+    (arch === 'turing' && !gpu.includes('gtx'))
+  )
+}
 
 const ESSENTIAL_AND_HIDDEN_KEYS: Record<string, true> = {
   'display.resolution': true,
@@ -472,9 +496,11 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
     els.presetGrid.innerHTML = orderedIds
       .map((id) => {
         const preset = byId.get(id)
-        return `<button type="button" class="gfx-preset-card" data-preset-id="${esc(id)}">
+        const isExp = Boolean(preset?.experimental)
+        return `<button type="button" class="gfx-preset-card${isExp ? ' is-experimental' : ''}" data-preset-id="${esc(id)}">
           <div class="vc-row-between" style="width:100%;gap:6px">
             <strong data-preset-name="${esc(id)}"></strong>
+            <span class="badge-experimental" data-preset-exp="${esc(id)}"${isExp ? '' : ' hidden'}></span>
             <span class="badge-recommended" data-preset-rec="${esc(id)}" hidden></span>
           </div>
           <span class="gfx-row-desc" data-preset-desc="${esc(id)}"></span>
@@ -907,16 +933,45 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
     const highEndWarnHtml = lowVramForHighEnd
       ? `<div class="vc-banner is-warn" role="alert" style="margin-top:6px">${isAr ? `تحذير: وضع ${bdi('High-End PC')} يتطلب ${bdi('>= 16 GB VRAM')} وقد يسبب تقطيعاً شديداً على بطاقتك الحالية. اختر ${bdi('Series S')} أو ${bdi('Low-Spec')} لأداء مستقر.` : `Warning: High-End PC requires ${bdi('>= 16 GB VRAM')} and may severely stutter on your current GPU. Pick Series S or Low-Spec for smooth gameplay.`}</div>`
       : ''
+    const hasGpuIdentity = Boolean(hw && (hw.vendorId || hw.gpu || hw.arch))
+    const nonNvidiaForRayRecon =
+      activePresetNorm === 'exp_ray_recon' && hasGpuIdentity && !isRtxCapableHardware(hw)
+    const lowVramForRayRecon =
+      activePresetNorm === 'exp_ray_recon' && Boolean(hw?.vramBytes && hw.vramBytes < 7.5 * 1024 ** 3)
+    const vramGbText = hw?.vramBytes ? `${(hw.vramBytes / 1024 ** 3).toFixed(1)} GB` : ''
+    const rayReconWarnHtml =
+      nonNvidiaForRayRecon || lowVramForRayRecon
+        ? `<div class="vc-banner is-warn" role="alert" data-warn="exp-ray-recon" style="margin-top:6px">${
+            nonNvidiaForRayRecon && lowVramForRayRecon
+              ? isAr
+                ? `تحذير: وضع إعادة بناء الأشعة · ${bdi('RTX')} تجريبي ويتطلب كرت ${bdi('NVIDIA RTX')} بذاكرة ${bdi('>= 8 GB VRAM')} مع ${bdi('DLSS')} (بطاقتك الحالية: ${bdi(vramGbText)}). اختر إضاءة أوضح · ${bdi('8 GB')} أو الإعداد الموصى به.`
+                : `Warning: ${bdi('Ray Reconstruction · RTX')} is experimental and requires an ${bdi('NVIDIA RTX')} GPU with ${bdi('>= 8 GB VRAM')} and ${bdi('DLSS')} (current: ${bdi(vramGbText)}). Pick ${bdi('Crisp RT · 8 GB')} or the Recommended preset.`
+              : nonNvidiaForRayRecon
+                ? isAr
+                  ? `تحذير: وضع إعادة بناء الأشعة · ${bdi('RTX')} تجريبي ويتطلب كرت ${bdi('NVIDIA RTX')} ومُحسّن ${bdi('DLSS')}. قد لا يعمل على بطاقتك الحالية — اختر إضاءة أوضح · ${bdi('8 GB')} أو الإعداد الموصى به.`
+                  : `Warning: ${bdi('Ray Reconstruction · RTX')} is experimental and requires an ${bdi('NVIDIA RTX')} GPU with ${bdi('DLSS')}. It may not work on your current GPU — pick ${bdi('Crisp RT · 8 GB')} or the Recommended preset.`
+                : isAr
+                  ? `تحذير: وضع إعادة بناء الأشعة · ${bdi('RTX')} تجريبي ويستهدف ${bdi('>= 8 GB VRAM')} وقد يسبب تقطيعاً أو ضغطاً على الذاكرة على بطاقتك (${bdi(vramGbText)}). اختر إضاءة أوضح · ${bdi('8 GB')} أو الإعداد الموصى به.`
+                  : `Warning: ${bdi('Ray Reconstruction · RTX')} is experimental and targets ${bdi('>= 8 GB VRAM')} and may stutter or hit VRAM limits on your GPU (${bdi(vramGbText)}). Pick ${bdi('Crisp RT · 8 GB')} or the Recommended preset.`
+          }</div>`
+        : ''
     // Preset cards
     els.presetGrid.querySelectorAll<HTMLButtonElement>('[data-preset-id]').forEach((btn) => {
       const id = btn.dataset.presetId ?? ''
       const preset = state.presets.find((p) => p.id === id)
+      const isExp = Boolean(preset?.experimental)
       btn.classList.toggle('is-active', activePresetNorm === id.toLowerCase())
+      btn.classList.toggle('is-experimental', isExp)
       const nameEl = btn.querySelector<HTMLElement>(`[data-preset-name="${CSS.escape(id)}"]`)
       const descEl = btn.querySelector<HTMLElement>(`[data-preset-desc="${CSS.escape(id)}"]`)
       const recEl = btn.querySelector<HTMLElement>(`[data-preset-rec="${CSS.escape(id)}"]`)
-      if (nameEl) nameEl.innerHTML = esc(tierName(id, preset)).replace(/(6 GB|16 GB)/g, (m) => bdi(m))
-      if (descEl) descEl.innerHTML = esc(tierDesc(id, preset)).replace(/(6 GB|16 GB)/g, (m) => bdi(m))
+      const expEl = btn.querySelector<HTMLElement>(`[data-preset-exp="${CSS.escape(id)}"]`)
+      if (nameEl) nameEl.innerHTML = formatTierText(tierName(id, preset))
+      if (descEl) descEl.innerHTML = formatTierText(tierDesc(id, preset))
+      if (expEl) {
+        expEl.hidden = !isExp
+        if (isExp) expEl.textContent = tText('ovh.badges.experimental')
+      }
       if (recEl) {
         const isRec = id === state.recommendedPreset
         recEl.hidden = !isRec
@@ -932,7 +987,7 @@ export function mountGraphicsView(container: HTMLElement, ctx: ShellViewContext)
     const renderVramFit = (fit: ConfigFit) => {
       const budgetLabel = isAr ? 'الميزانية المتاحة المقاسة (DXGI)' : 'Measured DXGI Available Budget'
       const estLabel = isAr ? 'تقدير استهلاك اللعبة (تقديري)' : 'Estimated Game Footprint (Estimate)'
-      els.vramMeter.innerHTML = highEndWarnHtml + (fit.budget_gb > 0
+      els.vramMeter.innerHTML = highEndWarnHtml + rayReconWarnHtml + (fit.budget_gb > 0
         ? `<div class="vc-row-between" style="font-size:12px;opacity:0.85;margin-bottom:4px"><span>${esc(estLabel)}: ${bdi(`${fit.estimated_gb.toFixed(2)} GB`)}</span><span>${esc(budgetLabel)}: ${bdi(`${fit.budget_gb.toFixed(2)} GB`)}</span></div>${renderCompactFitMeter(fit)}${renderFitHint(fit)}`
         : '')
       els.vramMeter.querySelector<HTMLButtonElement>('[data-action="trim-fit"]')?.addEventListener('click', () => {

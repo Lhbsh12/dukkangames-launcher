@@ -36,6 +36,8 @@ static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 const SAVE_RENAME_ATTEMPTS: usize = 5;
 const LEGACY_TITLE_ID: &str = "7952987A";
 const ULTRA_LOW_6GB_ID: &str = "ultra_low_6gb";
+const EXP_CRISP_RT_ID: &str = "exp_crisp_rt";
+const EXP_RAY_RECON_ID: &str = "exp_ray_recon";
 const ULTRA_LOW_6GB_QUALITY_STR_KEYS: &[(&str, &str, &str)] = &[
     ("meta", "console", "series-s"),
     ("graphics", "upscaler_mode", "perf"),
@@ -93,6 +95,7 @@ pub struct LmbPresetDto {
     pub description: String,
     pub recommended: bool,
     pub manual_opt_in: bool,
+    pub experimental: bool,
     pub min_vram_gb: f32,
     pub recommended_vram_gb: f32,
     pub tier_id: &'static str,
@@ -106,6 +109,8 @@ fn preset_vram_tier(id: &str) -> (f32, f32, &'static str) {
         "series_x" => (10.0, 12.0, "console_x"),
         "ps5_pro" => (12.0, 16.0, "enthusiast"),
         "high_end_pc" => (16.0, 24.0, "flagship"),
+        EXP_CRISP_RT_ID => (6.0, 8.0, EXP_CRISP_RT_ID),
+        EXP_RAY_RECON_ID => (8.0, 10.0, EXP_RAY_RECON_ID),
         _ => (0.0, 0.0, "custom"),
     }
 }
@@ -635,6 +640,136 @@ fn normalize_low_spec_8gb_for_ram(doc: &LmbDoc, ram_mib: u64) -> Option<LmbDoc> 
     Some(normalized)
 }
 
+fn matches_exp_fg_backend(doc: &LmbDoc, hw_fg: &str) -> bool {
+    let actual = doc
+        .get("graphics", "fg_backend")
+        .and_then(LmbValue::scalar_text)
+        .unwrap_or_else(|| "auto".into());
+    let actual_trimmed = actual.trim();
+    if actual_trimmed.eq_ignore_ascii_case("mvfg") {
+        return false;
+    }
+    let safe_hw_fg = if hw_fg.eq_ignore_ascii_case("mvfg") {
+        "auto"
+    } else {
+        hw_fg
+    };
+    actual_trimmed.eq_ignore_ascii_case(safe_hw_fg) || actual_trimmed.eq_ignore_ascii_case("auto")
+}
+
+fn normalize_experimental_to_low_spec_8gb(
+    doc: &LmbDoc,
+    preset_id: &str,
+    hw: &Hardware,
+    ram_mib: u64,
+) -> bool {
+    let hw_fg = default_fg_backend_for_hw(hw);
+    if !matches_exp_fg_backend(doc, hw_fg) {
+        return false;
+    }
+
+    let get_text = |section: &str, key: &str| {
+        doc.get(section, key)
+            .and_then(LmbValue::scalar_text)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    };
+
+    let mut normalized = doc.clone();
+    match preset_id {
+        EXP_CRISP_RT_ID => {
+            let expected_up = default_upscaler_for_hw(hw);
+            let actual_up = get_text("graphics", "upscaler");
+            if !actual_up.eq_ignore_ascii_case(expected_up) {
+                return false;
+            }
+            if get_text("graphics", "rt_ultra") != "crisp" {
+                return false;
+            }
+            let expected_dlss_preset = if expected_up == "dlss" { "k" } else { "default" };
+            let actual_dlss_preset = doc
+                .get("graphics", "dlss_preset")
+                .and_then(LmbValue::scalar_text)
+                .unwrap_or_else(|| "default".into());
+            if !actual_dlss_preset.trim().eq_ignore_ascii_case(expected_dlss_preset) {
+                return false;
+            }
+            let rr_is_false = match doc.get("graphics", "ray_reconstruction").and_then(LmbValue::scalar_text) {
+                None => true,
+                Some(v) => parse_tolerant_bool(&v) == Some(false),
+            };
+            if !rr_is_false {
+                return false;
+            }
+            let rr_raw_is_false = match doc.get("graphics", "rr_raw").and_then(LmbValue::scalar_text) {
+                None => true,
+                Some(v) => parse_tolerant_bool(&v) == Some(false),
+            };
+            if !rr_raw_is_false {
+                return false;
+            }
+
+            normalized.set("graphics", "upscaler", "dlss");
+            normalized.set("graphics", "rt_ultra", "off");
+            normalized.set("graphics", "dlss_preset", "default");
+            normalized.set("graphics", "ray_reconstruction", LmbValue::Bool(false));
+            normalized.remove("graphics", "rr_raw");
+            normalized.set("graphics", "fg_backend", "auto");
+        }
+        EXP_RAY_RECON_ID => {
+            if get_text("graphics", "upscaler") != "dlss" {
+                return false;
+            }
+            let rr = doc
+                .get("graphics", "ray_reconstruction")
+                .and_then(LmbValue::scalar_text)
+                .and_then(|v| parse_tolerant_bool(&v))
+                .unwrap_or(false);
+            let rr_raw = doc
+                .get("graphics", "rr_raw")
+                .and_then(LmbValue::scalar_text)
+                .and_then(|v| parse_tolerant_bool(&v))
+                .unwrap_or(false);
+            if !(rr && rr_raw) {
+                return false;
+            }
+            if get_text("graphics", "rt_ultra") != "crisp" {
+                return false;
+            }
+            let rr_mode = doc
+                .get("graphics", "rr_mode")
+                .and_then(LmbValue::scalar_text)
+                .unwrap_or_else(|| "default".into());
+            if !rr_mode.trim().eq_ignore_ascii_case("default") {
+                return false;
+            }
+            let dlss_preset = doc
+                .get("graphics", "dlss_preset")
+                .and_then(LmbValue::scalar_text)
+                .unwrap_or_else(|| "default".into());
+            if !dlss_preset.trim().eq_ignore_ascii_case("default") {
+                return false;
+            }
+
+            normalized.set("graphics", "ray_reconstruction", LmbValue::Bool(false));
+            normalized.remove("graphics", "rr_raw");
+            normalized.set("graphics", "rt_ultra", "off");
+            normalized.set("graphics", "rr_mode", "default");
+            normalized.set("graphics", "dlss_preset", "default");
+            normalized.set("graphics", "fg_backend", "auto");
+        }
+        _ => return false,
+    }
+
+    if let Some(normalized_low) = normalize_low_spec_8gb_for_ram(&normalized, ram_mib)
+        && detect_active_preset(&normalized_low, BUILTIN_PRESETS.as_slice()) == "low_spec_8gb"
+    {
+        return true;
+    }
+    detect_active_preset(&normalized, BUILTIN_PRESETS.as_slice()) == "low_spec_8gb"
+}
+
 fn detect_active_preset_with_overlay(doc: &LmbDoc, hw: &Hardware) -> &'static str {
     detect_active_preset_with_overlay_for_ram(doc, hw, total_ram_mib())
 }
@@ -646,6 +781,12 @@ fn detect_active_preset_with_overlay_for_ram(
 ) -> &'static str {
     if matches_ultra_low_6gb(doc, hw) {
         return ULTRA_LOW_6GB_ID;
+    }
+    if normalize_experimental_to_low_spec_8gb(doc, EXP_CRISP_RT_ID, hw, ram_mib) {
+        return EXP_CRISP_RT_ID;
+    }
+    if normalize_experimental_to_low_spec_8gb(doc, EXP_RAY_RECON_ID, hw, ram_mib) {
+        return EXP_RAY_RECON_ID;
     }
     let direct = detect_active_preset(doc, BUILTIN_PRESETS.as_slice());
     if direct != "Custom" {
@@ -757,6 +898,44 @@ fn apply_preset_to_doc_for_ram(
         if doc.get("ui", "pad_chord").is_none() {
             doc.set("ui", "pad_chord", LmbValue::Bool(true));
         }
+    } else if preset_id == EXP_CRISP_RT_ID || preset_id == EXP_RAY_RECON_ID {
+        let base_preset = find_builtin_preset("low_spec_8gb")
+            .ok_or_else(|| anyhow!("missing builtin preset 'low_spec_8gb'"))?;
+        core_apply_preset(doc, base_preset);
+        if ram_mib > LOW_RAM_LIMIT_MIB {
+            doc.set("graphics", "low_memory", "auto");
+            doc.set("graphics", "stream_budget", LmbValue::Int(0));
+        }
+        doc.set("graphics", "vram_limit", "85");
+        let hw_fg = default_fg_backend_for_hw(hw);
+        let safe_fg = if hw_fg.eq_ignore_ascii_case("mvfg") {
+            "auto"
+        } else {
+            hw_fg
+        };
+        doc.set("graphics", "fg_backend", safe_fg);
+        doc.set("graphics", "fg_multiplier", "2x");
+
+        if preset_id == EXP_CRISP_RT_ID {
+            let upscaler = default_upscaler_for_hw(hw);
+            doc.set("graphics", "upscaler", upscaler);
+            doc.set("graphics", "rt_ultra", "crisp");
+            doc.set("graphics", "rr_mode", "default");
+            doc.set(
+                "graphics",
+                "dlss_preset",
+                if upscaler == "dlss" { "k" } else { "default" },
+            );
+            doc.set("graphics", "ray_reconstruction", LmbValue::Bool(false));
+            doc.set("graphics", "rr_raw", LmbValue::Bool(false));
+        } else {
+            doc.set("graphics", "upscaler", "dlss");
+            doc.set("graphics", "ray_reconstruction", LmbValue::Bool(true));
+            doc.set("graphics", "rr_raw", LmbValue::Bool(true));
+            doc.set("graphics", "rt_ultra", "crisp");
+            doc.set("graphics", "rr_mode", "default");
+            doc.set("graphics", "dlss_preset", "default");
+        }
     } else {
         let preset = find_builtin_preset(preset_id)
             .ok_or_else(|| anyhow!("unknown preset '{preset_id}'"))?;
@@ -841,6 +1020,8 @@ fn preset_label(name: &str) -> String {
         "series_x" => "Xbox Series X".into(),
         "ps5_pro" => "PS5 Pro".into(),
         "high_end_pc" => "High-End PC".into(),
+        EXP_CRISP_RT_ID => "Crisp RT · 8 GB".into(),
+        EXP_RAY_RECON_ID => "Ray Reconstruction · RTX".into(),
         other => other.replace('_', " "),
     }
 }
@@ -853,6 +1034,8 @@ fn preset_description(name: &str) -> String {
         "series_x" => "Series X baseline console profile with quality upscaling.".into(),
         "ps5_pro" => "Enhanced ray tracing and Beer RR profile for 16 GB+ RTX 40/50 GPUs.".into(),
         "high_end_pc" => "Maximum quality manual opt-in profile for flagship systems.".into(),
+        EXP_CRISP_RT_ID => "Faster RTGI/shadow denoiser + DLSS Preset K to reduce dark silhouette halos (~2–5% GPU cost).".into(),
+        EXP_RAY_RECON_ID => "NVIDIA AI denoiser for the cleanest RTGI & shadows (RTX 8 GB+, ~10–18% GPU, +300–500 MiB VRAM).".into(),
         _ => String::new(),
     }
 }
@@ -958,7 +1141,7 @@ fn build_state_dto(
     let ram_mib = total_ram_mib();
     let active = detect_active_preset_with_overlay(doc, hw).to_owned();
 
-    let mut presets = Vec::with_capacity(BUILTIN_PRESETS.len() + 1);
+    let mut presets = Vec::with_capacity(BUILTIN_PRESETS.len() + 3);
     let (ultra_min_vram, ultra_rec_vram, ultra_tier_id) = preset_vram_tier(ULTRA_LOW_6GB_ID);
     presets.push(LmbPresetDto {
         id: ULTRA_LOW_6GB_ID.to_owned(),
@@ -967,6 +1150,7 @@ fn build_state_dto(
         description: preset_description(ULTRA_LOW_6GB_ID),
         recommended: recommended == ULTRA_LOW_6GB_ID,
         manual_opt_in: false,
+        experimental: false,
         min_vram_gb: ultra_min_vram,
         recommended_vram_gb: ultra_rec_vram,
         tier_id: ultra_tier_id,
@@ -985,11 +1169,27 @@ fn build_state_dto(
             description: preset_description(&preset.name),
             recommended: preset.name == recommended,
             manual_opt_in: preset.name == "high_end_pc",
+            experimental: false,
             min_vram_gb,
             recommended_vram_gb,
             tier_id,
         }
     }));
+    for exp_id in [EXP_CRISP_RT_ID, EXP_RAY_RECON_ID] {
+        let (min_vram_gb, recommended_vram_gb, tier_id) = preset_vram_tier(exp_id);
+        presets.push(LmbPresetDto {
+            id: exp_id.to_owned(),
+            label: preset_label(exp_id),
+            console: "series-s".to_owned(),
+            description: preset_description(exp_id),
+            recommended: false,
+            manual_opt_in: true,
+            experimental: true,
+            min_vram_gb,
+            recommended_vram_gb,
+            tier_id,
+        });
+    }
 
     let settings = REGISTRY
         .iter()
@@ -1576,7 +1776,7 @@ mod tests {
         assert_eq!(recommend_preset(&rtx3070), "low_spec_8gb");
 
         let state = apply_preset(dir.path(), ULTRA_LOW_6GB_ID, &hw_6gb, false).unwrap();
-        assert_eq!(state.presets.len(), 6);
+        assert_eq!(state.presets.len(), 8);
         assert_eq!(state.presets[0].id, ULTRA_LOW_6GB_ID);
         assert_eq!(state.active_preset, ULTRA_LOW_6GB_ID);
 
@@ -1681,6 +1881,8 @@ mod tests {
         assert_eq!(tier_by_id.get("series_x"), Some(&(10.0, 12.0, "console_x")));
         assert_eq!(tier_by_id.get("ps5_pro"), Some(&(12.0, 16.0, "enthusiast")));
         assert_eq!(tier_by_id.get("high_end_pc"), Some(&(16.0, 24.0, "flagship")));
+        assert_eq!(tier_by_id.get("exp_crisp_rt"), Some(&(6.0, 8.0, "exp_crisp_rt")));
+        assert_eq!(tier_by_id.get("exp_ray_recon"), Some(&(8.0, 10.0, "exp_ray_recon")));
         assert_eq!(
             doc.get("graphics", "hair_tile_shadows")
                 .and_then(LmbValue::as_bool),
@@ -2170,5 +2372,244 @@ mod tests {
                 Some(mult)
             );
         }
+    }
+
+    #[test]
+    fn exp_crisp_rt_applies_and_detects_for_nvidia_amd_and_intel() {
+        let cases = [
+            (
+                "NVIDIA GeForce RTX 3070",
+                "ampere",
+                8,
+                Some(0x10de),
+                "dlss",
+                "k",
+                "xess",
+            ),
+            (
+                "AMD Radeon RX 6700 XT",
+                "rdna2",
+                12,
+                Some(0x1002),
+                "fsr",
+                "default",
+                "fsr",
+            ),
+            (
+                "Intel Arc A750",
+                "arc",
+                8,
+                Some(0x8086),
+                "xess",
+                "default",
+                "xess",
+            ),
+            (
+                "NVIDIA GeForce RTX 4070",
+                "ada",
+                12,
+                Some(0x10de),
+                "dlss",
+                "k",
+                "auto",
+            ),
+        ];
+
+        for (gpu, arch, vram_gb, vendor_id, exp_up, exp_dlss_preset, exp_fg) in cases {
+            let mut hw = sample_hw(gpu, arch, vram_gb, "Intel Core i5-14400F", 16);
+            hw.vendor_id = vendor_id;
+            for ram_mib in [16_384_u64, 32_768_u64] {
+                let mut doc = LmbDoc::new();
+                apply_preset_to_doc_for_ram(&mut doc, EXP_CRISP_RT_ID, &hw, ram_mib).unwrap();
+
+                assert_eq!(doc.get("meta", "console").and_then(LmbValue::as_str), Some("series-s"));
+                assert_eq!(doc.get("graphics", "upscaler").and_then(LmbValue::as_str), Some(exp_up));
+                assert_eq!(doc.get("graphics", "rt_ultra").and_then(LmbValue::as_str), Some("crisp"));
+                assert_eq!(
+                    doc.get("graphics", "dlss_preset").and_then(LmbValue::as_str),
+                    Some(exp_dlss_preset)
+                );
+                assert_eq!(
+                    doc.get("graphics", "ray_reconstruction").and_then(LmbValue::as_bool),
+                    Some(false)
+                );
+                assert_eq!(doc.get("graphics", "rr_raw").and_then(LmbValue::as_bool), Some(false));
+                assert_eq!(doc.get("graphics", "vram_limit").and_then(LmbValue::as_str), Some("85"));
+                assert_eq!(doc.get("graphics", "fg_backend").and_then(LmbValue::as_str), Some(exp_fg));
+                assert_eq!(doc.get("graphics", "fg_multiplier").and_then(LmbValue::as_str), Some("2x"));
+                assert_ne!(doc.get("graphics", "fg_backend").and_then(LmbValue::as_str), Some("mvfg"));
+
+                if ram_mib > LOW_RAM_LIMIT_MIB {
+                    assert_eq!(doc.get("graphics", "low_memory").and_then(LmbValue::as_str), Some("auto"));
+                    assert_eq!(
+                        doc.get("graphics", "stream_budget").and_then(LmbValue::scalar_text).as_deref(),
+                        Some("0")
+                    );
+                } else {
+                    assert_eq!(doc.get("graphics", "low_memory").and_then(LmbValue::as_str), Some("on"));
+                    assert_eq!(
+                        doc.get("graphics", "stream_budget").and_then(LmbValue::scalar_text).as_deref(),
+                        Some("3600")
+                    );
+                }
+
+                assert_eq!(
+                    detect_active_preset_with_overlay_for_ram(&doc, &hw, ram_mib),
+                    EXP_CRISP_RT_ID,
+                    "gpu={gpu} ram={ram_mib}"
+                );
+                assert_ne!(recommend_preset(&hw), EXP_CRISP_RT_ID);
+
+                // Fallback fg_backend="auto" (e.g. missing libxess_fg.dll) still detects cleanly.
+                let mut auto_fg_doc = doc.clone();
+                auto_fg_doc.set("graphics", "fg_backend", "auto");
+                assert_eq!(
+                    detect_active_preset_with_overlay_for_ram(&auto_fg_doc, &hw, ram_mib),
+                    EXP_CRISP_RT_ID
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exp_ray_recon_roundtrips_metadata_and_edit_behavior() {
+        let dir = tempdir().unwrap();
+        let mut rtx3070 = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+        rtx3070.vendor_id = Some(0x10de);
+        assert_ne!(recommend_preset(&rtx3070), EXP_RAY_RECON_ID);
+
+        let state = apply_preset(dir.path(), EXP_RAY_RECON_ID, &rtx3070, false).unwrap();
+        assert_eq!(state.presets.len(), 8);
+        assert_eq!(state.active_preset, EXP_RAY_RECON_ID);
+
+        for (id, min_v, rec_v) in [(EXP_CRISP_RT_ID, 6.0, 8.0), (EXP_RAY_RECON_ID, 8.0, 10.0)] {
+            let dto = state.presets.iter().find(|p| p.id == id).unwrap();
+            assert!(dto.experimental);
+            assert!(dto.manual_opt_in);
+            assert!(!dto.recommended);
+            assert_eq!(dto.min_vram_gb, min_v);
+            assert_eq!(dto.recommended_vram_gb, rec_v);
+            assert_eq!(dto.tier_id, id);
+            assert_eq!(dto.console, "series-s");
+        }
+        for id in [
+            ULTRA_LOW_6GB_ID,
+            "low_spec_8gb",
+            "series_s",
+            "series_x",
+            "ps5_pro",
+            "high_end_pc",
+        ] {
+            let dto = state.presets.iter().find(|p| p.id == id).unwrap();
+            assert!(!dto.experimental);
+        }
+
+        let doc = load_doc(dir.path()).unwrap();
+        assert_eq!(doc.get("graphics", "upscaler").and_then(LmbValue::as_str), Some("dlss"));
+        assert_eq!(
+            doc.get("graphics", "ray_reconstruction").and_then(LmbValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(doc.get("graphics", "rr_raw").and_then(LmbValue::as_bool), Some(true));
+        assert_eq!(doc.get("graphics", "rt_ultra").and_then(LmbValue::as_str), Some("crisp"));
+        assert_eq!(doc.get("graphics", "rr_mode").and_then(LmbValue::as_str), Some("default"));
+        assert_eq!(doc.get("graphics", "dlss_preset").and_then(LmbValue::as_str), Some("default"));
+        assert_eq!(doc.get("graphics", "vram_limit").and_then(LmbValue::as_str), Some("85"));
+        assert_eq!(doc.get("graphics", "fg_backend").and_then(LmbValue::as_str), Some("xess"));
+        assert_eq!(doc.get("graphics", "fg_multiplier").and_then(LmbValue::as_str), Some("2x"));
+
+        // UserPersonal edits preserve the experimental preset badge.
+        let after_personal = set_values(
+            dir.path(),
+            &[
+                LmbValuePatch {
+                    section: "ui".into(),
+                    key: "perf_overlay".into(),
+                    value: Some("medium".into()),
+                },
+                LmbValuePatch {
+                    section: "display".into(),
+                    key: "frame_rate".into(),
+                    value: Some("60".into()),
+                },
+            ],
+            &rtx3070,
+            false,
+        )
+        .unwrap();
+        assert_eq!(after_personal.active_preset, EXP_RAY_RECON_ID);
+
+        // Quality edit (rt_ultra = off) flips active preset to "custom".
+        let after_quality = set_values(
+            dir.path(),
+            &[LmbValuePatch {
+                section: "graphics".into(),
+                key: "rt_ultra".into(),
+                value: Some("off".into()),
+            }],
+            &rtx3070,
+            false,
+        )
+        .unwrap();
+        assert_eq!(after_quality.active_preset, "custom");
+
+        // Same check on exp_crisp_rt: Quality edit (rt_ultra = off) flips to "custom".
+        let c0 = apply_preset(dir.path(), EXP_CRISP_RT_ID, &rtx3070, false).unwrap();
+        assert_eq!(c0.active_preset, EXP_CRISP_RT_ID);
+        let c1 = set_values(
+            dir.path(),
+            &[LmbValuePatch {
+                section: "graphics".into(),
+                key: "rt_ultra".into(),
+                value: Some("off".into()),
+            }],
+            &rtx3070,
+            false,
+        )
+        .unwrap();
+        assert_eq!(c1.active_preset, "custom");
+
+        // Non-NVIDIA hardware requesting exp_ray_recon still writes upscaler="dlss" strictly.
+        let mut amd = sample_hw("AMD Radeon RX 7800 XT", "rdna3", 16, "AMD Ryzen 7 7800X3D", 16);
+        amd.vendor_id = Some(0x1002);
+        let mut amd_doc = LmbDoc::new();
+        apply_preset_to_doc_for_ram(&mut amd_doc, EXP_RAY_RECON_ID, &amd, 16_384).unwrap();
+        assert_eq!(amd_doc.get("graphics", "upscaler").and_then(LmbValue::as_str), Some("dlss"));
+        assert_eq!(amd_doc.get("graphics", "fg_backend").and_then(LmbValue::as_str), Some("fsr"));
+        assert_eq!(
+            detect_active_preset_with_overlay_for_ram(&amd_doc, &amd, 16_384),
+            EXP_RAY_RECON_ID
+        );
+
+        // mvfg is never detected as an experimental preset (even if matches_exp_fg_backend were given "mvfg").
+        assert!(!matches_exp_fg_backend(
+            &{
+                let mut d = amd_doc.clone();
+                d.set("graphics", "fg_backend", "mvfg");
+                d
+            },
+            "mvfg"
+        ));
+        let mut mvfg_doc = amd_doc.clone();
+        mvfg_doc.set("graphics", "fg_backend", "mvfg");
+        assert_eq!(
+            detect_active_preset_with_overlay_for_ram(&mvfg_doc, &rtx3070, 16_384),
+            "custom"
+        );
+
+        // Malformed rr_raw string must NOT silently detect as exp_crisp_rt.
+        let mut bad_bool_doc = LmbDoc::new();
+        apply_preset_to_doc_for_ram(&mut bad_bool_doc, EXP_CRISP_RT_ID, &rtx3070, 16_384).unwrap();
+        bad_bool_doc.set("graphics", "rr_raw", "maybe");
+        assert_eq!(
+            detect_active_preset_with_overlay_for_ram(&bad_bool_doc, &rtx3070, 16_384),
+            "custom"
+        );
     }
 }

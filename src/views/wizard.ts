@@ -118,6 +118,8 @@ const FALLBACK_RECOMMENDED_VRAM_GB: Record<Exclude<LmbPresetId, 'custom'>, numbe
   series_x: 12,
   ps5_pro: 12,
   high_end_pc: 16,
+  exp_crisp_rt: 8,
+  exp_ray_recon: 10,
 }
 
 const resolvePresetRecommendedVram = (

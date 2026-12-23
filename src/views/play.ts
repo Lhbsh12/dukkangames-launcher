@@ -53,6 +53,8 @@ const TIER_LABELS: Record<LmbPresetId, { en: string; ar: string }> = {
   series_x: { en: 'Xbox Series X', ar: bdi('Xbox Series X') },
   ps5_pro: { en: 'PS5 Pro', ar: bdi('PS5 Pro') },
   high_end_pc: { en: 'High-End PC', ar: 'حاسوب فائق' },
+  exp_crisp_rt: { en: 'Crisp RT · 8 GB (Experimental)', ar: `إضاءة أوضح · ${bdi('8 GB')} (تجريبي)` },
+  exp_ray_recon: { en: 'Ray Reconstruction · RTX (Experimental)', ar: `إعادة بناء الأشعة · ${bdi('RTX')} (تجريبي)` },
   custom: { en: 'Custom (Manual)', ar: 'مخصص (يدوي)' },
 }
 

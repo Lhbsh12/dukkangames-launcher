@@ -52,11 +52,20 @@ export const overhaulEn = {
         name: 'Custom (Manual)',
         desc: 'Your tailored mix of graphics and display overrides.',
       },
+      exp_crisp_rt: {
+        name: 'Crisp RT · 8 GB',
+        desc: 'Faster RTGI/shadow denoiser + DLSS Preset K to reduce dark silhouette halos (~2–5% GPU cost).',
+      },
+      exp_ray_recon: {
+        name: 'Ray Reconstruction · RTX',
+        desc: 'NVIDIA AI denoiser for the cleanest RTGI & shadows (RTX 8 GB+, ~10–18% GPU, +300–500 MiB VRAM).',
+      },
     },
     badges: {
       recommended: 'Recommended',
       custom: 'Custom',
       active: 'Active',
+      experimental: 'Experimental',
     },
     essentials: {
       title: 'Essentials',
