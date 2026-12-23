@@ -317,11 +317,12 @@ mod tests {
         crate::lmb_settings::apply_preset(&root, "ultra_low_6gb", &hw, false).unwrap();
         let report = build_report(&config, &root, &[], &hw);
         assert!(
-            report.contains("Config fit: fits (est. 4.49 / 5.4 GB usable on 6 GB turing;"),
+            report.contains("Config fit: tight (est. 4.54 / 5.1 GB usable on 6 GB turing;"),
             "{report}"
         );
-        assert!(report.contains("vram_limit=90"), "{report}");
+        assert!(report.contains("vram_limit=85"), "{report}");
         assert!(report.contains("bvh_quality=low"), "{report}");
+        assert!(report.contains("dlss_preset=m"), "{report}");
         assert!(!report.contains("SecretPortRoot"), "{report}");
     }
 }

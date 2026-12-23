@@ -77,8 +77,8 @@ const ICON_AUDIO_OFF = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColo
 const GUIDE_URL = 'https://dukkangames.com/launcher-guide'
 
 const TIERS: Array<{ id: Exclude<LmbPresetId, 'custom'>; en: string; ar: string; descEn: string; descAr: string; memTag?: string }> = [
-  { id: 'ultra_low_6gb', en: 'Ultra-Low', ar: 'منخفض جداً', memTag: '6 GB', descEn: '6 GB · 40 FPS · FG 2x · 1080p', descAr: '6 GB · 40 FPS · FG 2x · 1080p' },
-  { id: 'low_spec_8gb', en: 'Low-Spec', ar: 'مواصفات اقتصادية', memTag: '8 GB', descEn: 'Safe VRAM · 1080p · Smooth Baseline', descAr: 'حماية الذاكرة · 1080p · أداء مستقر' },
+  { id: 'ultra_low_6gb', en: 'Ultra-Low', ar: 'منخفض جداً', memTag: '6 GB', descEn: '6 GB · 40 FPS · No FG · 1080p — Balanced DLSS Preset M, 50% crowd/traffic for smooth CPU pacing, safe 2880 MB streaming.', descAr: '6 GB · 40 FPS · بدون FG · 1080p — DLSS متوازن (Preset M) مع كثافة 50% لسلاسة المعالج وتدفق آمن 2880 MB.' },
+  { id: 'low_spec_8gb', en: 'Low-Spec', ar: 'مواصفات اقتصادية', memTag: '8 GB', descEn: '8 GB · 40 FPS · No FG · 1080p — Quality DLSS Preset M, full textures, 50% crowd/traffic, safe 3600 MB streaming.', descAr: '8 GB · 40 FPS · بدون FG · 1080p — DLSS عالي الجودة (Preset M) وقوام كامل وكثافة 50% وتدفق آمن 3600 MB.' },
   { id: 'series_s', en: 'Xbox Series S', ar: 'Xbox Series S', descEn: 'Balanced · 1080p · Smart Detail', descAr: 'متوازن · 1080p · تفاصيل ذكية' },
   { id: 'series_x', en: 'Xbox Series X', ar: 'Xbox Series X', descEn: 'Quality · Crisp Reflections & World', descAr: 'جودة عالية · انعكاسات وعالم واضح' },
   { id: 'ps5_pro', en: 'PS5 Pro', ar: 'PS5 Pro', descEn: 'Ultra High · Enhanced RT & Clarity', descAr: 'جودة فائقة · تتبع أشعة ووضوح أعلى' },

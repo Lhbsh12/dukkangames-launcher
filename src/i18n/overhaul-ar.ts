@@ -26,11 +26,11 @@ export const overhaulAr = {
       customLabel: 'مخصص',
       ultra_low_6gb: {
         name: 'منخفض جداً · 6 GB',
-        desc: '6 GB · 30 FPS · Frame Gen 2x · 1080p — ضبط آمن لذاكرة بطاقات 6 GB.',
+        desc: '6 GB · 40 FPS · بدون FG · 1080p — DLSS متوازن (Preset M) مع كثافة 50% لسلاسة المعالج وتدفق آمن 2880 MB.',
       },
       low_spec_8gb: {
         name: 'مواصفات اقتصادية · 8 GB',
-        desc: 'إعداد افتراضي آمن ومستقر لكروت 8–10 GB VRAM أو المعالجات المتوسطة.',
+        desc: '8 GB · 40 FPS · بدون FG · 1080p — DLSS عالي الجودة (Preset M) وقوام كامل وكثافة 50% وتدفق آمن 3600 MB.',
       },
       series_s: {
         name: 'Xbox Series S',

@@ -789,10 +789,10 @@ mod tests {
         let doc = crate::lmb_settings::load_doc(dir.path()).unwrap();
 
         let fit = evaluate_config_fit_from_lmb(&config, &hw, &doc);
-        assert_eq!(fit.verdict, "fits", "{fit:?}");
-        assert_eq!(fit.budget_gb, 5.4, "vram_limit=90 on 6 GB -> 5.40 GB");
-        assert_eq!(fit.estimated_gb, 4.49);
-        assert!(!fit.flagged_controls.contains(&"dlssPreset"));
+        assert_eq!(fit.verdict, "tight", "{fit:?}");
+        assert_eq!(fit.budget_gb, 5.1, "vram_limit=85 on 6 GB -> 5.10 GB");
+        assert_eq!(fit.estimated_gb, 4.54);
+        assert!(fit.flagged_controls.contains(&"dlssPreset"));
 
         // Lowering vram_limit to 80% + raising stream_budget to 3600 pushes 6 GB card over/tight
         let mut tight_doc = doc.clone();
@@ -807,13 +807,13 @@ mod tests {
         no_bvh.set("raw_block", "bvh_quality", "off");
         let no_bvh_fit = evaluate_config_fit_from_lmb(&config, &hw, &no_bvh);
         assert!(!no_bvh_fit.segments.iter().any(|s| s.id == "rt_bvh"));
-        assert!((no_bvh_fit.estimated_gb - 4.33).abs() < 0.01);
+        assert!((no_bvh_fit.estimated_gb - 4.38).abs() < 0.01);
 
-        // dlss_preset = "m" triggers compute warning on Turing
-        let mut preset_m = doc;
-        preset_m.set("graphics", "dlss_preset", "m");
-        let preset_m_fit = evaluate_config_fit_from_lmb(&config, &hw, &preset_m);
-        assert_eq!(preset_m_fit.verdict, "tight");
-        assert!(preset_m_fit.flagged_controls.contains(&"dlssPreset"));
+        // Switching dlss_preset to "k" clears the Turing compute warning
+        let mut preset_k = doc;
+        preset_k.set("graphics", "dlss_preset", "k");
+        let preset_k_fit = evaluate_config_fit_from_lmb(&config, &hw, &preset_k);
+        assert_eq!(preset_k_fit.verdict, "fits", "{preset_k_fit:?}");
+        assert!(!preset_k_fit.flagged_controls.contains(&"dlssPreset"));
     }
 }

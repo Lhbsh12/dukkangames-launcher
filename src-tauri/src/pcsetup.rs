@@ -806,6 +806,7 @@ fn check_preset(facts: &Facts, console: &str, texture: &str, auto_tune_mode: &st
     let is_low_vram = facts.vram_gb < LOW_VRAM_GB;
     let raw_mode = auto_tune_mode.trim().to_ascii_lowercase();
     let (want_console, want_texture) = match raw_mode.as_str() {
+        "ultra_low_6gb" => ("series-s", "1 level down"),
         "low_spec_8gb" | "series_s" => {
             if is_low_vram {
                 ("series-s", "2 levels down")

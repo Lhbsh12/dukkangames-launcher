@@ -54,8 +54,8 @@ const normalizeArabicMode = (raw?: string | null): ArabicMode => {
 }
 
 const TIER_OPTIONS: Array<{ id: Exclude<LmbPresetId, 'custom'>; en: string; ar: string; detail?: string }> = [
-  { id: 'ultra_low_6gb', en: 'Ultra-Low · 6 GB', ar: 'منخفض جداً · 6 GB', detail: '6 GB · 40 FPS · FG 2x · 1080p' },
-  { id: 'low_spec_8gb', en: 'Low-Spec · 8 GB', ar: 'مواصفات اقتصادية · 8 GB' },
+  { id: 'ultra_low_6gb', en: 'Ultra-Low · 6 GB', ar: 'منخفض جداً · 6 GB', detail: '6 GB · 40 FPS · No FG · 1080p' },
+  { id: 'low_spec_8gb', en: 'Low-Spec · 8 GB', ar: 'مواصفات اقتصادية · 8 GB', detail: '8 GB · 40 FPS · No FG · 1080p' },
   { id: 'series_s', en: 'Xbox Series S', ar: 'Xbox Series S' },
   { id: 'series_x', en: 'Xbox Series X', ar: 'Xbox Series X' },
   { id: 'ps5_pro', en: 'PS5 Pro', ar: 'PS5 Pro' },

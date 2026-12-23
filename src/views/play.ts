@@ -47,8 +47,8 @@ const PLAY_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="cur
 const STOP_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`
 
 const TIER_LABELS: Record<LmbPresetId, { en: string; ar: string }> = {
-  ultra_low_6gb: { en: 'Ultra-Low · 6 GB · 40 FPS · FG 2x · 1080p', ar: `منخفض جداً · ${bdi('6 GB · 40 FPS · FG 2x · 1080p')}` },
-  low_spec_8gb: { en: 'Low-Spec · 8 GB', ar: `مواصفات اقتصادية · ${bdi('8 GB')}` },
+  ultra_low_6gb: { en: 'Ultra-Low · 6 GB · 40 FPS · No FG · 1080p', ar: `منخفض جداً · ${bdi('6 GB · 40 FPS')} · بدون ${bdi('FG')} · ${bdi('1080p')}` },
+  low_spec_8gb: { en: 'Low-Spec · 8 GB · 40 FPS · No FG · 1080p', ar: `مواصفات اقتصادية · ${bdi('8 GB · 40 FPS')} · بدون ${bdi('FG')} · ${bdi('1080p')}` },
   series_s: { en: 'Xbox Series S', ar: bdi('Xbox Series S') },
   series_x: { en: 'Xbox Series X', ar: bdi('Xbox Series X') },
   ps5_pro: { en: 'PS5 Pro', ar: bdi('PS5 Pro') },

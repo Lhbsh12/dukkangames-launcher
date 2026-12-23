@@ -26,11 +26,11 @@ export const overhaulEn = {
       customLabel: 'Custom',
       ultra_low_6gb: {
         name: 'Ultra-Low · 6 GB',
-        desc: '6 GB · 30 FPS · Frame Gen 2x · 1080p — Extra-safe VRAM tuning for 6 GB GPUs.',
+        desc: '6 GB · 40 FPS · No FG · 1080p — Balanced DLSS Preset M, 50% crowd/traffic for smooth CPU pacing, safe 2880 MB streaming.',
       },
       low_spec_8gb: {
         name: 'Low-Spec · 8 GB',
-        desc: 'Conservative safe default for 8–10 GB VRAM or mid CPUs.',
+        desc: '8 GB · 40 FPS · No FG · 1080p — Quality DLSS Preset M, full textures, 50% crowd/traffic, safe 3600 MB streaming.',
       },
       series_s: {
         name: 'Xbox Series S',

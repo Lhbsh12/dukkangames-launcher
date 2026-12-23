@@ -40,20 +40,23 @@ const EXP_CRISP_RT_ID: &str = "exp_crisp_rt";
 const EXP_RAY_RECON_ID: &str = "exp_ray_recon";
 const ULTRA_LOW_6GB_QUALITY_STR_KEYS: &[(&str, &str, &str)] = &[
     ("meta", "console", "series-s"),
-    ("graphics", "upscaler_mode", "perf"),
-    ("graphics", "dlss_preset", "default"),
-    ("graphics", "sharpening", "0.3"),
+    ("graphics", "upscaler_mode", "balanced"),
+    ("graphics", "dlss_preset", "m"),
+    ("graphics", "sharpening", "0.1"),
     ("graphics", "sharpen_mode", "cas"),
-    ("graphics", "fg_multiplier", "2x"),
-    ("graphics", "texture_detail", "2 levels down"),
-    ("graphics", "vram_limit", "90"),
+    ("graphics", "fg_multiplier", "off"),
+    ("graphics", "texture_detail", "1 level down"),
+    ("graphics", "texture_bias", "auto"),
+    ("graphics", "vram_limit", "85"),
     ("graphics", "low_memory", "on"),
-    ("graphics", "lod_scale", "0.5"),
-    ("graphics", "directional_shadow_quality", "low"),
+    ("graphics", "lod_scale", "0.75"),
+    ("graphics", "ped_density", "0.5"),
+    ("graphics", "vehicle_density", "0.5"),
+    ("graphics", "directional_shadow_quality", "medium"),
     ("graphics", "local_shadow_quality", "low"),
-    ("graphics", "soft_shadows", "low"),
+    ("graphics", "soft_shadows", "medium"),
     ("graphics", "volumetrics_quality", "low"),
-    ("graphics", "reflection_quality", "low"),
+    ("graphics", "reflection_quality", "medium"),
     ("graphics", "water_quality", "low"),
     ("graphics", "rt_ultra", "off"),
 ];
@@ -64,25 +67,55 @@ const ULTRA_LOW_6GB_QUALITY_BOOL_KEYS: &[(&str, &str, bool)] = &[
     ("graphics", "rt_gi_ultra", false),
 ];
 const ULTRA_LOW_6GB_STREAM_BUDGET: i64 = 2880;
-const ULTRA_LOW_6GB_VIEW_DISTANCE: f64 = 0.75;
+const ULTRA_LOW_6GB_VIEW_DISTANCE: f64 = 1.0;
 const ULTRA_LOW_6GB_RAW_STR_KEYS: &[(&str, &str)] = &[
+    ("global_illumination_quality", "medium"),
+    ("lighting_quality", "medium"),
+    ("ambient_lighting_quality", "medium"),
+    ("mirror_quality", "low"),
+    ("particle_quality", "low"),
+    ("subsurface_scatter_quality", "medium"),
+    ("tessellation", "low"),
+    ("texture_quality", "high"),
+    ("ped_max_texture_quality", "high"),
+    ("ped_prop_max_texture_quality", "medium"),
+    ("vehicle_max_texture_quality", "high"),
+    ("weapon_max_texture_quality", "high"),
+    ("texture_streaming_quality", "medium"),
+    ("max_tex_upgrades_per_frame", "5"),
     ("bvh_quality", "low"),
+    ("rt_directional_shadows", "low"),
+    ("rt_local_shadows", "low"),
     ("small_cull_threshold", "2"),
-    ("grass_lod", "0.5"),
-    ("vehicle_hd_count", "1"),
+    ("grass_lod", "0.75"),
+    ("vehicle_hd_count", "2"),
     ("decoration_resolution_shift", "1"),
-    ("max_tex_upgrades_per_frame", "2"),
-    ("hair_gpu_memory_budget", "low"),
+    ("hair_gpu_memory_budget", "medium"),
+    ("hair_simulation_quality", "medium"),
     ("volumetrics_lighting_quality", "low"),
     ("volumetrics_raymarch_quality", "low"),
-    ("rt_directional_shadows", "low"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_alpha_shadow_quality", "medium"),
+    ("directional_screen_space_shadow_quality", "1"),
+    ("water_reflection_res_x", "512"),
+    ("water_reflection_res_y", "256"),
+    ("deepsurface_quality", "medium"),
+    ("decal_quality", "medium"),
+    ("pom_quality", "medium"),
+    ("timecycle_quality", "medium"),
+    ("ssro_sample_count", "2"),
 ];
 const ULTRA_LOW_6GB_RAW_BOOL_KEYS: &[(&str, bool)] = &[
     ("async_compute_enabled", false),
-    ("volumetrics_raymarch_resolution_unclamped", false),
     ("rt_lod_light_shadows", false),
     ("rt_dynamic_shadows", false),
-    ("water_reflection_ssr", false),
+    ("volumetrics_raymarch_resolution_unclamped", false),
+    ("shadow_long_shadows", false),
+    ("shadow_particle_shadows", false),
+    ("shadow_alpha_tinted_shadows", false),
+    ("water_reflection_ssr", true),
+    ("map_msaa", false),
+    ("vrs_enabled", false),
 ];
 const LOW_RAM_LIMIT_MIB: u64 = 16_384;
 
@@ -594,7 +627,7 @@ fn matches_ultra_low_6gb(doc: &LmbDoc, hw: &Hardware) -> bool {
             return Some("2880");
         }
         if section == "graphics" && key == "view_distance" {
-            return Some("0.75");
+            return Some("1");
         }
         if let Some((_, _, v)) = ULTRA_LOW_6GB_QUALITY_STR_KEYS
             .iter()
@@ -627,16 +660,11 @@ fn normalize_low_spec_8gb_for_ram(doc: &LmbDoc, ram_mib: u64) -> Option<LmbDoc> 
         .get("graphics", "low_memory")
         .and_then(LmbValue::scalar_text)
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
-    let stream_budget = doc
-        .get("graphics", "stream_budget")
-        .and_then(LmbValue::scalar_text)
-        .is_some_and(|v| v.trim() == "0");
-    if !(low_mem && stream_budget) {
+    if !low_mem {
         return None;
     }
     let mut normalized = doc.clone();
     normalized.set("graphics", "low_memory", "on");
-    normalized.set("graphics", "stream_budget", LmbValue::Int(3600));
     Some(normalized)
 }
 
@@ -718,16 +746,23 @@ fn normalize_experimental_to_low_spec_8gb(
             if !sharp_is_03 {
                 return false;
             }
+            if get_text("graphics", "fg_multiplier") != "2x" {
+                return false;
+            }
             normalized.set("graphics", "upscaler", "dlss");
             normalized.set("graphics", "rt_ultra", "off");
-            normalized.set("graphics", "dlss_preset", "default");
-            normalized.set("graphics", "sharpening", "0.2");
+            normalized.set("graphics", "dlss_preset", "m");
+            normalized.set("graphics", "sharpening", "0.1");
+            normalized.set("graphics", "fg_multiplier", "off");
             normalized.set("graphics", "ray_reconstruction", LmbValue::Bool(false));
             normalized.remove("graphics", "rr_raw");
             normalized.set("graphics", "fg_backend", "auto");
         }
         EXP_RAY_RECON_ID => {
             if get_text("graphics", "upscaler") != "dlss" {
+                return false;
+            }
+            if get_text("graphics", "fg_multiplier") != "2x" {
                 return false;
             }
             let rr = doc
@@ -765,7 +800,8 @@ fn normalize_experimental_to_low_spec_8gb(
             normalized.remove("graphics", "rr_raw");
             normalized.set("graphics", "rt_ultra", "off");
             normalized.set("graphics", "rr_mode", "default");
-            normalized.set("graphics", "dlss_preset", "default");
+            normalized.set("graphics", "dlss_preset", "m");
+            normalized.set("graphics", "fg_multiplier", "off");
             normalized.set("graphics", "fg_backend", "auto");
         }
         _ => return false,
@@ -892,8 +928,7 @@ fn apply_preset_to_doc_for_ram(
 
         // Stamped UserPersonal / non-Quality defaults for 6 GB preset (editable without losing badge).
         doc.set("meta", "profile", "custom");
-        let target_fps = if hw.logical_cores >= 8 { 40 } else { 30 };
-        doc.set("display", "frame_rate", LmbValue::Int(target_fps));
+        doc.set("display", "frame_rate", LmbValue::Int(40));
         doc.set("graphics", "motion_blur", LmbValue::Bool(false));
         doc.set("graphics", "depth_of_field", LmbValue::Bool(false));
         doc.set("graphics", "vignette", LmbValue::Bool(false));
@@ -913,7 +948,6 @@ fn apply_preset_to_doc_for_ram(
         core_apply_preset(doc, base_preset);
         if ram_mib > LOW_RAM_LIMIT_MIB {
             doc.set("graphics", "low_memory", "auto");
-            doc.set("graphics", "stream_budget", LmbValue::Int(0));
         }
         doc.set("graphics", "vram_limit", "85");
         let hw_fg = default_fg_backend_for_hw(hw);
@@ -951,10 +985,9 @@ fn apply_preset_to_doc_for_ram(
             .ok_or_else(|| anyhow!("unknown preset '{preset_id}'"))?;
         core_apply_preset(doc, preset);
         if preset_id == "low_spec_8gb" && ram_mib > LOW_RAM_LIMIT_MIB {
-            // Keep vram_limit="85" safety cap on 8 GB VRAM while avoiding forced
-            // low_memory pipeline/prewarm throttling on >16 GiB RAM systems.
+            // Keep vram_limit="85" and stream_budget=3600 on 8 GB VRAM (stream_budget=0
+            // causes 94% critical VRAM trims), while relaxing low_memory on >16 GiB RAM systems.
             doc.set("graphics", "low_memory", "auto");
-            doc.set("graphics", "stream_budget", LmbValue::Int(0));
         }
         let hw_fg = default_fg_backend_for_hw(hw);
         if matches!(hw_fg, "xess" | "fsr") {
@@ -1609,7 +1642,7 @@ mod tests {
         assert!(names.contains(&"series_x"));
         assert!(names.contains(&"ps5_pro"));
         assert!(names.contains(&"high_end_pc"));
-        assert_eq!(REGISTRY.len(), 107);
+        assert_eq!(REGISTRY.len(), 109);
         assert_eq!(RAW_BLOCK_REGISTRY.len(), 76);
     }
 
@@ -1802,19 +1835,19 @@ mod tests {
         let texture_detail = doc
             .get("graphics", "texture_detail")
             .and_then(LmbValue::scalar_text);
-        assert_eq!(texture_detail.as_deref(), Some("2 levels down"));
-        assert_ne!(texture_detail.as_deref(), Some("-2"));
+        assert_eq!(texture_detail.as_deref(), Some("1 level down"));
+        assert_ne!(texture_detail.as_deref(), Some("-1"));
         assert_eq!(
             doc.get("graphics", "upscaler_mode")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("perf")
+            Some("balanced")
         );
         assert_eq!(
             doc.get("graphics", "view_distance")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("0.75")
+            Some("1")
         );
         assert_eq!(
             doc.get("graphics", "low_memory")
@@ -1826,7 +1859,7 @@ mod tests {
             doc.get("graphics", "vram_limit")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("90")
+            Some("85")
         );
         assert_eq!(
             doc.get("graphics", "stream_budget")
@@ -1838,13 +1871,13 @@ mod tests {
             doc.get("graphics", "dlss_preset")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("default")
+            Some("m")
         );
         assert_eq!(
             doc.get("graphics", "sharpening")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("0.3")
+            Some("0.1")
         );
         assert_eq!(
             doc.get("graphics", "sharpen_mode")
@@ -1862,7 +1895,7 @@ mod tests {
             doc.get("graphics", "lod_scale")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("0.5")
+            Some("0.75")
         );
         assert_eq!(
             doc.get("graphics", "aniso_16").and_then(LmbValue::as_bool),
@@ -1955,24 +1988,24 @@ mod tests {
             doc.get("raw_block", "grass_lod")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("0.5")
+            Some("0.75")
         );
         assert_eq!(
             doc.get("raw_block", "vehicle_hd_count")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("1")
+            Some("2")
         );
         assert_eq!(
             doc.get("raw_block", "water_reflection_ssr")
                 .and_then(LmbValue::as_bool),
-            Some(false)
+            Some(true)
         );
         assert_eq!(
             doc.get("graphics", "fg_multiplier")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("2x")
+            Some("off")
         );
         assert_eq!(
             doc.get("graphics", "fg_backend")
@@ -1993,9 +2026,9 @@ mod tests {
             ULTRA_LOW_6GB_ID
         );
 
-        let mut fg_off = doc.clone();
-        fg_off.set("graphics", "fg_multiplier", "off");
-        assert_eq!(detect_active_preset_with_overlay(&fg_off, &hw_6gb), "custom");
+        let mut fg_2x = doc.clone();
+        fg_2x.set("graphics", "fg_multiplier", "2x");
+        assert_eq!(detect_active_preset_with_overlay(&fg_2x, &hw_6gb), "custom");
         let ada_hw = sample_hw(
             "NVIDIA GeForce RTX 4060",
             "ada",
@@ -2093,7 +2126,7 @@ mod tests {
                 .get("display", "frame_rate")
                 .and_then(LmbValue::scalar_text)
                 .as_deref(),
-            Some("30")
+            Some("40")
         );
         let mut ada_3x = ada_doc.clone();
         ada_3x.set("graphics", "fg_multiplier", "3x");
@@ -2122,7 +2155,7 @@ mod tests {
         );
         assert_eq!(
             doc_32.get("graphics", "stream_budget").and_then(LmbValue::scalar_text).as_deref(),
-            Some("0")
+            Some("3600")
         );
         assert_eq!(
             doc_32.get("graphics", "vram_limit").and_then(LmbValue::scalar_text).as_deref(),
@@ -2295,7 +2328,7 @@ mod tests {
 
     #[test]
     fn ultra_low_6gb_fg_multiplier_changes_never_flip_to_unrelated_preset() {
-        // RTX 20/30 6 GB defaults to XeSS FG 2x and toggling Off / 2x never flips to another preset.
+        // RTX 20/30 6 GB defaults to XeSS FG off and toggling 2x / Off never flips to another preset.
         let dir30 = tempdir().unwrap();
         let hw30 = sample_hw(
             "NVIDIA GeForce RTX 3060 Laptop GPU",
@@ -2312,27 +2345,10 @@ mod tests {
         );
         assert_eq!(
             s0.values.get("graphics.fg_multiplier").map(String::as_str),
-            Some("2x")
+            Some("off")
         );
 
-        let s_off = set_values(
-            dir30.path(),
-            &[LmbValuePatch {
-                section: "graphics".into(),
-                key: "fg_multiplier".into(),
-                value: Some("off".into()),
-            }],
-            &hw30,
-            false,
-        )
-        .unwrap();
-        assert!(
-            s_off.active_preset == ULTRA_LOW_6GB_ID || s_off.active_preset == "custom",
-            "expected ultra_low_6gb or custom, got {}",
-            s_off.active_preset
-        );
-
-        let s_back = set_values(
+        let s_2x = set_values(
             dir30.path(),
             &[LmbValuePatch {
                 section: "graphics".into(),
@@ -2343,9 +2359,26 @@ mod tests {
             false,
         )
         .unwrap();
+        assert!(
+            s_2x.active_preset == ULTRA_LOW_6GB_ID || s_2x.active_preset == "custom",
+            "expected ultra_low_6gb or custom, got {}",
+            s_2x.active_preset
+        );
+
+        let s_back = set_values(
+            dir30.path(),
+            &[LmbValuePatch {
+                section: "graphics".into(),
+                key: "fg_multiplier".into(),
+                value: Some("off".into()),
+            }],
+            &hw30,
+            false,
+        )
+        .unwrap();
         assert_eq!(s_back.active_preset, ULTRA_LOW_6GB_ID);
 
-        // RTX 40/50 6 GB defaults to hardware FG 2x and supports Off / 2x / 3x / 4x cleanly.
+        // RTX 40/50 6 GB defaults to hardware FG off and supports Off / 2x / 3x / 4x cleanly.
         let dir40 = tempdir().unwrap();
         let hw40 = sample_hw(
             "NVIDIA GeForce RTX 4050 Laptop GPU",
@@ -2358,7 +2391,7 @@ mod tests {
         assert_eq!(a0.active_preset, ULTRA_LOW_6GB_ID);
         assert_eq!(
             a0.values.get("graphics.fg_multiplier").map(String::as_str),
-            Some("2x")
+            Some("off")
         );
         for mult in ["off", "2x", "3x", "4x"] {
             let st = set_values(
@@ -2454,7 +2487,7 @@ mod tests {
                     assert_eq!(doc.get("graphics", "low_memory").and_then(LmbValue::as_str), Some("auto"));
                     assert_eq!(
                         doc.get("graphics", "stream_budget").and_then(LmbValue::scalar_text).as_deref(),
-                        Some("0")
+                        Some("3600")
                     );
                 } else {
                     assert_eq!(doc.get("graphics", "low_memory").and_then(LmbValue::as_str), Some("on"));

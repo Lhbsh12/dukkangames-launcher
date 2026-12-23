@@ -903,7 +903,14 @@ fn each_builtin_applies_detects_and_validates_on_its_target_gpu() {
             preset.name,
             pipeline.format_boot_receipt()
         );
-        assert_eq!(pipeline.fg_multiplier, FgMultiplier::X2);
+        assert_eq!(
+            pipeline.fg_multiplier,
+            if preset.name == "low_spec_8gb" {
+                FgMultiplier::Off
+            } else {
+                FgMultiplier::X2
+            }
+        );
         assert_eq!(
             doc.get("display", "monitor"),
             Some(&LmbValue::from("secondary"))
@@ -1782,10 +1789,23 @@ fn builtin_preset_scrubs_misplaced_quality_keys_from_raw_block_and_keeps_persona
     let mut expected = LmbDoc::parse(PERSONAL);
     apply_preset(&mut expected, low);
     assert_eq!(doc, expected);
-    assert_eq!(doc.section("raw_block").count(), 0);
-    for (section, key) in [("graphics", "reflection_quality"), ("graphics", "volumetrics_quality")] {
-        assert_eq!(doc.get(section, key), None, "{section}.{key}");
-    }
+    assert_eq!(
+        doc.get("graphics", "reflection_quality"),
+        Some(&LmbValue::from("high"))
+    );
+    assert_eq!(
+        doc.get("graphics", "volumetrics_quality"),
+        Some(&LmbValue::from("medium"))
+    );
+    assert_eq!(
+        doc.get("raw_block", "texture_quality"),
+        Some(&LmbValue::from("high"))
+    );
+    assert_eq!(
+        doc.get("raw_block", "max_tex_upgrades_per_frame"),
+        Some(&LmbValue::from("5"))
+    );
+    assert_eq!(doc.get("raw_block", "not_a_title_field"), None);
     assert_eq!(doc.get("controls", "first_person_fov"), Some(&LmbValue::Int(90)));
     assert_eq!(doc.get("controls", "kbm_enabled"), Some(&LmbValue::Bool(false)));
     assert_eq!(doc.get("ui", "perf_overlay"), Some(&LmbValue::from("medium")));
