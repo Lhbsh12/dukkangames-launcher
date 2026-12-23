@@ -420,14 +420,14 @@ pub fn start_process(
             process::Kind::Play => ops_lock::OpKind::Play,
             process::Kind::Shaders | process::Kind::Profile => ops_lock::OpKind::ShaderPrep,
         };
+        let op_guard = ops_lock::try_acquire_owned(&state.op_lock, op_kind)
+            .map_err(|conflict| anyhow::anyhow!("LAUNCHER_BUSY: {conflict}"))?;
         if kind == process::Kind::Play {
             ensure!(
                 !is_legacy_compat_running(&state.legacy_compat_child),
                 "Close Legacy Compatibility v0.8.0 before launching GTA VI."
             );
         }
-        let op_guard = ops_lock::try_acquire_owned(&state.op_lock, op_kind)
-            .map_err(|conflict| anyhow::anyhow!("LAUNCHER_BUSY: {conflict}"))?;
         state.runner.start_guarded(
             app,
             &state.base,
@@ -1116,10 +1116,6 @@ pub async fn download_legacy_compat_v080(
                 !state.runner.busy(),
                 "Close GTA VI before downloading Legacy Compatibility v0.8.0."
             );
-            ensure!(
-                !is_legacy_compat_running(&state.legacy_compat_child),
-                "Close Legacy Compatibility v0.8.0 before reinstalling or updating it."
-            );
             let _op_guard = state
                 .op_lock
                 .try_acquire(ops_lock::OpKind::BackupRestore)
@@ -1133,6 +1129,10 @@ pub async fn download_legacy_compat_v080(
                 .operations
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Wait for the current operation to finish."))?;
+            ensure!(
+                !is_legacy_compat_running(&state.legacy_compat_child),
+                "Close Legacy Compatibility v0.8.0 before reinstalling or updating it."
+            );
             let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
             rollback::download_and_install_legacy_compat_v080_with_progress(
                 &state.base,
@@ -1895,7 +1895,9 @@ pub fn complete_onboarding(
         }
 
         config.onboarding_completed = true;
-        config.prefs_wizard_version = config::CURRENT_PREFS_WIZARD_VERSION;
+        config.prefs_wizard_version = config
+            .prefs_wizard_version
+            .max(config::CURRENT_PREFS_WIZARD_VERSION);
         config.save(&state.base)?;
 
         let mut shortcuts = Vec::new();
