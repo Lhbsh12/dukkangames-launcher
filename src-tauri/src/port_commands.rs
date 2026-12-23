@@ -967,6 +967,8 @@ pub struct UpgraderPrefsSummary {
     pub needs_prefs_sheet: bool,
 }
 
+const SAVE_TITLE_ID: &str = "7952987A";
+
 fn count_save_files_in_dir(dir: &Path, max_depth: usize) -> usize {
     if max_depth == 0 || !dir.is_dir() || storage::has_reparse_component(dir) {
         return 0;
@@ -986,24 +988,50 @@ fn count_save_files_in_dir(dir: &Path, max_depth: usize) -> usize {
         if meta.is_file() {
             count += 1;
         } else if meta.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.eq_ignore_ascii_case("save-backups")
+                || name.to_ascii_lowercase().starts_with("saves-backup-")
+            {
+                continue;
+            }
             count += count_save_files_in_dir(&path, max_depth - 1);
         }
     }
     count
 }
 
+fn count_active_saves(data_dir: &Path) -> usize {
+    if data_dir.as_os_str().is_empty() {
+        return 0;
+    }
+    let titled = data_dir.join(SAVE_TITLE_ID).join("saves");
+    if titled.is_dir() {
+        let count = count_save_files_in_dir(&titled, 6);
+        if count > 0 {
+            return count;
+        }
+    }
+    let flat = data_dir.join("saves");
+    if flat.is_dir() {
+        return count_save_files_in_dir(&flat, 6);
+    }
+    0
+}
+
 #[tauri::command]
 pub fn get_upgrader_prefs_summary(state: State<'_, Launcher>) -> UpgraderPrefsSummary {
     let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-    let mut save_file_count = 0usize;
-    if !cfg.paths.data_dir.as_os_str().is_empty() {
-        save_file_count += count_save_files_in_dir(&cfg.paths.data_dir, 6);
-    }
-    let vault_dir = state.base.join("SavesVault");
-    if vault_dir.is_dir()
-        && config::norm_path_key(&vault_dir) != config::norm_path_key(&cfg.paths.data_dir)
-    {
-        save_file_count += count_save_files_in_dir(&vault_dir, 6);
+    let mut save_file_count = count_active_saves(&cfg.paths.data_dir);
+    // Avoid double-counting mirrored saves in SavesVault: only fall back to the
+    // vault snapshot when the active data_dir currently has no save files.
+    if save_file_count == 0 {
+        let vault_latest = state.base.join("SavesVault").join("latest");
+        if vault_latest.is_dir()
+            && config::norm_path_key(&vault_latest) != config::norm_path_key(&cfg.paths.data_dir)
+        {
+            save_file_count = count_active_saves(&vault_latest);
+        }
     }
 
     let bindings_candidates = [
@@ -1058,6 +1086,7 @@ pub fn legacy_compat_v080_status(state: State<'_, Launcher>) -> rollback::Legacy
 
 #[tauri::command]
 pub async fn download_legacy_compat_v080(
+    app: AppHandle,
     state: State<'_, Launcher>,
 ) -> Reply<rollback::LegacyCompatResult> {
     let state = state.inner().clone();
@@ -1081,7 +1110,13 @@ pub async fn download_legacy_compat_v080(
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Wait for the current operation to finish."))?;
             let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-            rollback::download_and_install_legacy_compat_v080(&state.base, &cfg)
+            rollback::download_and_install_legacy_compat_v080_with_progress(
+                &state.base,
+                &cfg,
+                &|progress| {
+                    let _ = app.emit("legacy-compat-progress", progress);
+                },
+            )
         })())
     })
     .await
@@ -2174,5 +2209,28 @@ mod tests {
             config::norm_path_key(&eng_returned.paths.cache_dir),
             config::norm_path_key(&eng_only.join("cache-v08"))
         );
+    }
+
+    #[test]
+    fn count_active_saves_excludes_metadata_and_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let saves_dir = data_dir.join(SAVE_TITLE_ID).join("saves");
+        fs::create_dir_all(saves_dir.join("SARC0001")).unwrap();
+        fs::write(saves_dir.join("SARC0001/0"), b"save-slot").unwrap();
+        fs::write(saves_dir.join("SARC0001/1"), b"save-meta").unwrap();
+        // Top-level config/metadata files must not be counted.
+        fs::write(data_dir.join("settings.ini"), b"[a]\n").unwrap();
+        fs::write(data_dir.join("profile.json"), b"{}").unwrap();
+        fs::write(data_dir.join("old.bak"), b"bak").unwrap();
+        // Backup directories must not be counted even if nested inside saves.
+        fs::create_dir_all(data_dir.join("save-backups")).unwrap();
+        fs::write(data_dir.join("save-backups/pre-v3.zip"), b"zip").unwrap();
+        fs::create_dir_all(saves_dir.join("save-backups")).unwrap();
+        fs::write(saves_dir.join("save-backups/inner.zip"), b"zip").unwrap();
+        fs::create_dir_all(saves_dir.join("saves-backup-20260101")).unwrap();
+        fs::write(saves_dir.join("saves-backup-20260101/0"), b"old").unwrap();
+
+        assert_eq!(count_active_saves(&data_dir), 2);
     }
 }

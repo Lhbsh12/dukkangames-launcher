@@ -165,6 +165,16 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
   let showPauseBackConfirm = false
   let runtimeStatusMsg = ''
 
+  let langConfirmed = step > 1
+  let langSwitching = false
+  let gameLangMode: ArabicMode = ctx.config.arabicMode ?? 'off'
+  let arabicFont: ArabicFont = ctx.config.arabicFont ?? 'ibm_plex'
+  const rawInitInput = ctx.config.launch.inputMode
+  let inputMode: InputMode =
+    rawInitInput === 'playstation' || rawInitInput === 'xbox' || rawInitInput === 'mnk'
+      ? rawInitInput
+      : 'mnk'
+
   let hw: Hardware | null = null
   let lmbPresets: LmbPresetWithVram[] = []
   let existingLmb = false
@@ -189,20 +199,21 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
 
   const canVisitStep = (n: number): boolean => {
     if (n === 1) return true
-    if (n === 2) {
+    if (n === 2) return true
+    if (n === 3) {
       return (
         Boolean(targetGameDir) &&
         (Boolean(preflight?.canProceed) || existingGameDetected || verifiedExistingOnHdd)
       )
     }
-    if (n === 3) {
+    if (n === 4) {
       return (
         activationValid &&
         Boolean(targetGameDir) &&
         (Boolean(preflight?.canProceed) || existingGameDetected || verifiedExistingOnHdd)
       )
     }
-    if (n === 4) return activationValid && (dlDone || existingGameDetected)
+    if (n === 5) return activationValid && (dlDone || existingGameDetected)
     return false
   }
 
@@ -228,7 +239,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
   }
 
   const patchDlProgressInPlace = () => {
-    if (step !== 3) return
+    if (step !== 4) return
     const isAr = getLang() === 'ar'
     const pct =
       dlProgress && dlProgress.totalBytes > 0
@@ -260,7 +271,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
   }
 
   const patchPrepInPlace = () => {
-    if (step !== 4) return
+    if (step !== 5) return
     const msgEl = container.querySelector<HTMLElement>('#wizPrepMsg')
     if (msgEl) {
       msgEl.textContent = prepMsg
@@ -502,15 +513,18 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
   }
 
   const goToStep = async (n: number) => {
-    if (disposed || busy || prepBusy || n < 1 || n > 4 || n === step) return
+    if (disposed || busy || prepBusy || n < 1 || n > 5 || n === step) return
     if (!canVisitStep(n)) return
-    if (step === 3 && dlRunning && n < 3) {
+    if (step === 4 && dlRunning && n < 4) {
       pendingNavStep = n
       showPauseBackConfirm = true
       render()
       return
     }
-    if (step === 1 && n > 1 && targetGameDir) {
+    if (step === 1 && n > 1) {
+      langConfirmed = true
+    }
+    if (step === 2 && n > 2 && targetGameDir) {
       busy = true
       try {
         await commitTargetGameDir(targetGameDir)
@@ -523,7 +537,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     pendingNavStep = null
     step = n
     statusMsg = ''
-    if (step === 1 && targetGameDir && !preflight) {
+    if (step === 2 && targetGameDir && !preflight) {
       void refreshPreflight(targetGameDir)
     }
     render()
@@ -574,26 +588,42 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           // Ignore storage quota errors
         }
       }
-      if (res?.config && res.config.paths) {
-        ctx.setConfig(res.config)
-      } else {
-        const boot = await invoke<{ config?: typeof ctx.config }>('bootstrap').catch(() => null)
-        if (boot?.config) {
-          ctx.setConfig(boot.config)
-        } else {
-          ctx.setConfig({
-            ...ctx.config,
-            paths: {
-              ...ctx.config.paths,
-              cacheDir: res?.cacheDir || ctx.config.paths.cacheDir,
-              larpExe: res?.larpExe || ctx.config.paths.larpExe,
-            },
-            onboardingCompleted: true,
-            hardwareTier: shouldApplyOptimize ? selectedTier : ctx.config.hardwareTier,
-            autoTuneMode: (shouldApplyOptimize ? selectedTier : ctx.config.autoTuneMode) as typeof ctx.config.autoTuneMode,
-          })
-        }
+      const baseCfg =
+        res?.config && res.config.paths
+          ? res.config
+          : (await invoke<{ config?: typeof ctx.config }>('bootstrap').catch(() => null))?.config ?? {
+              ...ctx.config,
+              paths: {
+                ...ctx.config.paths,
+                cacheDir: res?.cacheDir || ctx.config.paths.cacheDir,
+                larpExe: res?.larpExe || ctx.config.paths.larpExe,
+              },
+              onboardingCompleted: true,
+              hardwareTier: shouldApplyOptimize ? selectedTier : ctx.config.hardwareTier,
+              autoTuneMode: (shouldApplyOptimize ? selectedTier : ctx.config.autoTuneMode) as typeof ctx.config.autoTuneMode,
+            }
+      const prevMode = baseCfg.arabicMode ?? ctx.config.arabicMode ?? 'off'
+      const prevFont = baseCfg.arabicFont ?? ctx.config.arabicFont ?? 'ibm_plex'
+      let nextMode = prevMode
+      let nextFont = prevFont
+      if (gameLangMode !== prevMode || (gameLangMode !== 'off' && arabicFont !== prevFont)) {
+        const resolvedLarpExe = baseCfg.paths.larpExe || res?.larpExe || ctx.config.paths.larpExe
+        const arStatus = await invoke<ArabicModStatus>('set_arabic_mod', {
+          larpExe: resolvedLarpExe,
+          mode: gameLangMode,
+          font: arabicFont,
+          downloadIfMissing: true,
+        })
+        nextMode = arStatus?.activeMode ?? gameLangMode
+        nextFont = arStatus?.activeFont ?? arabicFont
       }
+      ctx.setConfig({
+        ...baseCfg,
+        arabicMode: nextMode,
+        arabicFont: nextFont,
+        launch: { ...baseCfg.launch, inputMode },
+      })
+      await ctx.saveConfig()
       if (res?.steamWarning) {
         statusKind = 'warn'
         statusMsg = String(res.steamWarning)
@@ -610,6 +640,34 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
 
   const renderStepContent = (isAr: boolean): string => {
     if (step === 1) {
+      const currentLang = getLang()
+      const langLocked = dlRunning || prepBusy || busy
+      return `
+        <div class="wiz-stage-scroll" style="justify-content:center;">
+          <div style="display:flex;flex-direction:column;gap:8px;max-width:560px;width:100%;margin:0 auto;">
+            <span class="vc-badge vc-badge-accent" style="align-self:flex-start;">${isAr ? 'الخطوة 1 من 5' : 'Step 1 of 5'}</span>
+            <h1 style="margin:4px 0 0;">${isAr ? 'اختر لغة المشغّل' : 'Choose Launcher Language'}</h1>
+            <p class="wiz-lead">${isAr ? 'يمكنك تغيير لغة الواجهة لاحقاً في أي وقت من الإعدادات.' : 'You can switch the launcher language anytime later in Settings.'}</p>
+            <div class="v31-lang-grid" role="group" aria-label="${isAr ? 'لغة المشغّل' : 'Launcher Language'}" style="margin-top:10px;">
+              <button type="button" class="v31-lang-card${currentLang === 'en' ? ' is-active' : ''}" data-wiz-pick-lang="en" aria-pressed="${currentLang === 'en' ? 'true' : 'false'}" ${langLocked ? 'disabled' : ''}>
+                <strong dir="ltr">English</strong>
+                <small dir="ltr">Left-to-right interface</small>
+              </button>
+              <button type="button" class="v31-lang-card${currentLang === 'ar' ? ' is-active' : ''}" data-wiz-pick-lang="ar" aria-pressed="${currentLang === 'ar' ? 'true' : 'false'}" ${langLocked ? 'disabled' : ''}>
+                <strong dir="rtl">العربية</strong>
+                <small dir="rtl">واجهة من اليمين إلى اليسار</small>
+              </button>
+            </div>
+            ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : ' is-ok'}" style="margin-top:6px;">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
+          </div>
+        </div>
+        <div class="wiz-footer" style="justify-content:flex-end;">
+          <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext1" ${langLocked ? 'disabled' : ''}><span>${isAr ? 'متابعة' : 'Continue'}</span>${ICON_ARROW_RIGHT}</button>
+        </div>
+      `
+    }
+
+    if (step === 2) {
       const checks = preflight?.checks ?? []
       const selectedDrive = drives.find((d) => (d.rootPath || d.letter).toLowerCase() === selectedRoot.toLowerCase())
       const selectedDriveKind = selectedDrive ? deriveDriveKind(selectedDrive) : ''
@@ -618,14 +676,14 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
         hddBlocked &&
         (selectedDriveKind === 'hdd' ||
           checks.some((c) => c.id.toLowerCase().includes('drive') && c.level === 'red'))
-      const canContinueStep1 =
+      const canContinueStep2 =
         Boolean(targetGameDir) &&
         Boolean(preflight?.canProceed || existingGameDetected || verifiedExistingOnHdd)
 
       return `
         <div class="wiz-stage-scroll is-step2">
           <div>
-            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 1 من 4' : 'Step 1 of 4'}</span>
+            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 2 من 5' : 'Step 2 of 5'}</span>
             <h1 style="margin-top:4px;">${isAr ? 'فحص الجهاز واختيار القرص' : 'PC Check & Pick Your SSD'}</h1>
             <p class="wiz-lead">${isAr ? formatBidiTokens('اختر قرص SSD بمساحة كافية وسيتم تنظيم ملفات اللعبة تلقائياً.') : 'Choose a fast SSD with enough free space — we organize everything for you.'}</p>
           </div>
@@ -696,17 +754,20 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : statusKind === 'ok' ? ' is-ok' : ''}" style="padding:6px 10px;font-size:11.5px;">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
         </div>
         <div class="wiz-footer">
-          <span style="font-size:12px;color:#94a3b8;">${canContinueStep1 ? (isAr ? '✓ الجهاز والقرص جاهزان للمتابعة.' : '✓ PC & drive ready to continue.') : (isAr ? 'اختر قرص SSD متوافقاً للمتابعة.' : 'Select a compatible SSD to continue.')}</span>
-          <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext1" ${!canContinueStep1 || busy ? 'disabled' : ''}><span>${isAr ? 'متابعة إلى التفعيل' : 'Continue to Activation'}</span>${ICON_ARROW_RIGHT}</button>
+          <button type="button" class="vc-btn vc-btn-ghost" id="wizBack2" ${busy ? 'disabled' : ''}>${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end;">
+            <span style="font-size:12px;color:#94a3b8;">${canContinueStep2 ? (isAr ? '✓ الجهاز والقرص جاهزان للمتابعة.' : '✓ PC & drive ready to continue.') : (isAr ? 'اختر قرص SSD متوافقاً للمتابعة.' : 'Select a compatible SSD to continue.')}</span>
+            <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext2" ${!canContinueStep2 || busy ? 'disabled' : ''}><span>${isAr ? 'متابعة إلى التفعيل' : 'Continue to Activation'}</span>${ICON_ARROW_RIGHT}</button>
+          </div>
         </div>
       `
     }
 
-    if (step === 2) {
+    if (step === 3) {
       return `
         <div class="wiz-stage-scroll">
           <div>
-            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 2 من 4' : 'Step 2 of 4'}</span>
+            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 3 من 5' : 'Step 3 of 5'}</span>
             <h1 style="margin-top:8px;">${isAr ? 'أدخل رمز التفعيل' : 'Enter Your Activation Code'}</h1>
             <p class="wiz-lead">${isAr ? 'الصق رمز DKN الذي وصلك من طلبك في دكّان الألعاب أو عبر واتساب.' : 'Paste the DKN code from your Dukkan Games order or WhatsApp.'}</p>
           </div>
@@ -735,12 +796,12 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : statusKind === 'ok' ? ' is-ok' : ''}">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
         </div>
         <div class="wiz-footer">
-          <button type="button" class="vc-btn vc-btn-ghost" id="wizBack2" ${busy ? 'disabled' : ''}>${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
+          <button type="button" class="vc-btn vc-btn-ghost" id="wizBack3" ${busy ? 'disabled' : ''}>${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
           <div style="display:flex;gap:8px;align-items:center;">
             ${
               activationValid
                 ? `${showAltCodeInput ? `<button type="button" class="vc-btn vc-btn-ghost" id="wizActivateBtn" ${busy ? 'disabled' : ''}>${busy ? (isAr ? 'جارٍ التحقق…' : 'Checking…') : (isAr ? 'تحديث الرمز' : 'Verify New Code')}</button>` : ''}
-                   <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext2" ${busy ? 'disabled' : ''}><span>${isAr ? 'متابعة إلى التحميل' : 'Continue to Download'}</span>${ICON_ARROW_RIGHT}</button>`
+                   <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext3" ${busy ? 'disabled' : ''}><span>${isAr ? 'متابعة إلى التحميل' : 'Continue to Download'}</span>${ICON_ARROW_RIGHT}</button>`
                 : `<button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizActivateBtn" ${busy ? 'disabled' : ''}><span>${busy ? (isAr ? 'جارٍ التحقق…' : 'Checking…') : (isAr ? 'تفعيل والمتابعة' : 'Activate & Continue')}</span>${busy ? '' : ICON_ARROW_RIGHT}</button>`
             }
           </div>
@@ -748,7 +809,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       `
     }
 
-    if (step === 3) {
+    if (step === 4) {
       const pct =
         dlProgress && dlProgress.totalBytes > 0
           ? Math.min(100, Math.round((dlProgress.bytesDone / dlProgress.totalBytes) * 100))
@@ -759,7 +820,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       return `
         <div class="wiz-stage-scroll">
           <div>
-            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 3 من 4' : 'Step 3 of 4'}</span>
+            <span class="vc-badge vc-badge-accent">${isAr ? 'الخطوة 4 من 5' : 'Step 4 of 5'}</span>
             <h1 style="margin-top:8px;">${isAr ? 'تحميل اللعبة وتجهيز المكوّنات الأساسية' : 'Download Game & Essential Runtimes'}</h1>
             <p class="wiz-lead">${isAr ? 'تحميل سريع وآمن مع إمكانية الإيقاف والاستئناف في أي وقت.' : 'Automatic high-speed download with safe pause & resume anytime.'}</p>
           </div>
@@ -819,20 +880,20 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : ' is-ok'}">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
         </div>
         <div class="wiz-footer">
-          <button type="button" class="vc-btn vc-btn-ghost" id="wizBack3">${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
-          <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext3" ${!canVisitStep(4) || dlRunning || busy ? 'disabled' : ''}><span>${isAr ? 'الخطوة الأخيرة' : 'Continue to Final Step'}</span>${ICON_ARROW_RIGHT}</button>
+          <button type="button" class="vc-btn vc-btn-ghost" id="wizBack4">${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
+          <button type="button" class="vc-btn vc-btn-primary vc-btn-lg" id="wizNext4" ${!canVisitStep(5) || dlRunning || busy ? 'disabled' : ''}><span>${isAr ? 'الخطوة الأخيرة' : 'Continue to Final Step'}</span>${ICON_ARROW_RIGHT}</button>
         </div>
       `
     }
 
-    // Step 4 — Finish & Auto-Optimize
+    // Step 5 — Preferences & Finish
     const vramGb = hw?.vramBytes ? `${(hw.vramBytes / 1024 ** 3).toFixed(1)} GB` : '—'
     return `
       <div class="wiz-stage-scroll" style="gap:8px;">
         <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div>
-            <span class="vc-badge vc-badge-ok">${existingGameDetected ? (isAr ? 'تم العثور على نسختك' : 'Existing Install Detected') : (isAr ? 'الخطوة الأخيرة' : 'Final Step')}</span>
-            <h1 style="margin:4px 0 2px;font-size:21px;">${isAr ? 'ضبط اللعبة وإنهاء الإعداد' : 'Optimize & Finish Setup'}</h1>
+            <span class="vc-badge vc-badge-ok">${existingGameDetected ? (isAr ? 'تم العثور على نسختك' : 'Existing Install Detected') : (isAr ? 'الخطوة 5 من 5' : 'Step 5 of 5')}</span>
+            <h1 style="margin:4px 0 2px;font-size:21px;">${isAr ? 'التفضيلات وإنهاء الإعداد' : 'Preferences & Finish'}</h1>
             <p class="wiz-lead" style="font-size:12px;">${isAr ? 'اخترنا أفضل إعدادات لجهازك على دقة 1080p بدون لمس ملفات الحفظ أو الأزرار.' : 'We matched the best 1080p settings for your PC without touching saves or keybinds.'}</p>
           </div>
         </div>
@@ -883,26 +944,82 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
             ? `<div class="wiz-banner is-ok" style="padding:5px 10px;font-size:11px;">${t('ovh.prefs.prefsBindingsKept')}</div>`
             : ''
         }
+        <div class="v31-prefs-inline-row">
+          <div class="v31-prefs-section">
+            <strong class="v31-prefs-label">${esc(t('ovh.prefs.prefsGameLang'))}</strong>
+            <div class="v31-prefs-pills" role="group" aria-label="${esc(t('ovh.prefs.prefsGameLang'))}">
+              ${(
+                [
+                  { id: 'off', en: 'English', ar: 'English' },
+                  { id: 'subtitles', en: 'AR Subtitles', ar: 'ترجمة عربية' },
+                  { id: 'full', en: 'AR Full', ar: 'تعريب كامل' },
+                ] as Array<{ id: ArabicMode; en: string; ar: string }>
+              )
+                .map(
+                  (opt) =>
+                    `<button type="button" class="v31-prefs-pill${gameLangMode === opt.id ? ' is-active' : ''}" data-wiz-glang="${opt.id}" aria-pressed="${gameLangMode === opt.id ? 'true' : 'false'}" ${busy || prepBusy ? 'disabled' : ''}>${esc(isAr ? opt.ar : opt.en)}</button>`,
+                )
+                .join('')}
+            </div>
+            ${
+              gameLangMode !== 'off'
+                ? `<div class="v31-prefs-font-row">
+                    <label for="wizArabicFont" class="v31-prefs-label">${esc(t('ovh.prefs.prefsFont'))}</label>
+                    <select id="wizArabicFont" class="v31-prefs-select" ${busy || prepBusy ? 'disabled' : ''}>
+                      ${PREFS_FONTS.map(
+                        (f) =>
+                          `<option value="${f.id}"${arabicFont === f.id ? ' selected' : ''}>${esc(isAr ? f.ar : f.en)}</option>`,
+                      ).join('')}
+                    </select>
+                  </div>`
+                : ''
+            }
+          </div>
+          <div class="v31-prefs-section">
+            <strong class="v31-prefs-label">${esc(t('ovh.prefs.prefsInput'))}</strong>
+            <div class="v31-prefs-pills" role="group" aria-label="${esc(t('ovh.prefs.prefsInput'))}">
+              ${(
+                [
+                  { id: 'mnk', en: 'Keyboard & Mouse', ar: 'كيبورد وماوس' },
+                  { id: 'playstation', en: 'PlayStation', ar: 'PlayStation' },
+                  { id: 'xbox', en: 'Xbox', ar: 'Xbox' },
+                ] as Array<{ id: InputMode; en: string; ar: string }>
+              )
+                .map(
+                  (opt) =>
+                    `<button type="button" class="v31-prefs-pill${inputMode === opt.id ? ' is-active' : ''}" data-wiz-input="${opt.id}" aria-pressed="${inputMode === opt.id ? 'true' : 'false'}" ${busy || prepBusy ? 'disabled' : ''}>${esc(isAr ? opt.ar : opt.en)}</button>`,
+                )
+                .join('')}
+            </div>
+          </div>
+        </div>
         <div style="display:flex;flex-direction:column;gap:5px;">
           <label class="wiz-check-option" style="padding:6px 10px;gap:8px;">
             <input type="checkbox" id="wizOptOptimize"${optOptimize ? ' checked' : ''} />
             <div style="font-size:12px;">
               <strong>${existingLmb ? (isAr ? 'إعادة ضبط وتطبيق المستوى المختار' : 'Reset & apply selected preset') : (isAr ? 'تحسين GTA VI تلقائياً لجهازي' : 'Optimize GTA VI for my PC')}</strong>
-              <span style="font-size:11px;color:${lmbMismatchHint ? '#fcd34d' : '#94a3b8'};margin-inline-start:6px;">${
-                existingLmb
-                  ? lmbMismatchHint
-                    ? (isAr
-                        ? formatBidiTokens(
-                            lmbHighStreamBudget
-                              ? 'تم اكتشاف إعدادات سابقة غير مضبوطة لبطاقة 6 GB (ميزانية بث مرتفعة). يُنصح بإبقاء الخيار مفعّلاً لتطبيق وضع Ultra-Low · 6 GB الآمن.'
-                              : 'إعدادات الرسوميات الحالية لا تطابق المستوى الأنسب لجهازك — يُنصح بإبقاء الخيار مفعّلاً لتطبيق الضبط الموصى به.',
-                          )
-                    : lmbHighStreamBudget
-                      ? 'Existing settings have an unoptimized VRAM budget for 6 GB GPUs — keep checked to apply safe Ultra-Low · 6 GB tuning.'
-                      : 'Your existing graphics preset does not match the recommended tier for your GPU — keep checked to apply the recommended preset.')
-                  : (isAr ? 'اتركه غير مفعّل للاحتفاظ بإعدادات الرسوميات الحالية.' : 'Leave unchecked to keep your existing graphics settings.')
-                  : (isAr ? formatBidiTokens('DLSS وتوليد الإطارات على 1080p بدون لمس الحفظ أو الأزرار.') : 'DLSS & Frame Gen at 1080p — saves & keybinds untouched.')
-              }</span>
+              <span style="font-size:11px;color:${lmbMismatchHint ? '#fcd34d' : '#94a3b8'};margin-inline-start:6px;">${(() => {
+                if (!existingLmb) {
+                  return isAr
+                    ? formatBidiTokens('DLSS وتوليد الإطارات على 1080p بدون لمس الحفظ أو الأزرار.')
+                    : 'DLSS & Frame Gen at 1080p — saves & keybinds untouched.'
+                }
+                if (!lmbMismatchHint) {
+                  return isAr
+                    ? 'اتركه غير مفعّل للاحتفاظ بإعدادات الرسوميات الحالية.'
+                    : 'Leave unchecked to keep your existing graphics settings.'
+                }
+                if (isAr) {
+                  return formatBidiTokens(
+                    lmbHighStreamBudget
+                      ? 'تم اكتشاف إعدادات سابقة غير مضبوطة لبطاقة 6 GB (ميزانية بث مرتفعة). يُنصح بإبقاء الخيار مفعّلاً لتطبيق وضع Ultra-Low · 6 GB الآمن.'
+                      : 'إعدادات الرسوميات الحالية لا تطابق المستوى الأنسب لجهازك — يُنصح بإبقاء الخيار مفعّلاً لتطبيق الضبط الموصى به.',
+                  )
+                }
+                return lmbHighStreamBudget
+                  ? 'Existing settings have an unoptimized VRAM budget for 6 GB GPUs — keep checked to apply safe Ultra-Low · 6 GB tuning.'
+                  : 'Your existing graphics preset does not match the recommended tier for your GPU — keep checked to apply the recommended preset.'
+              })()}</span>
             </div>
           </label>
           <label class="wiz-check-option" style="padding:6px 10px;gap:8px;">
@@ -936,7 +1053,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
         ${statusMsg ? `<div class="wiz-banner${statusKind === 'err' ? ' is-err' : statusKind === 'warn' ? ' is-warn' : ' is-ok'}" style="padding:6px 10px;font-size:11.5px;">${isAr ? formatBidiTokens(statusMsg) : esc(statusMsg)}</div>` : ''}
       </div>
       <div class="wiz-footer" style="align-items:center;">
-        <button type="button" class="vc-btn vc-btn-ghost" id="wizBack4" ${busy || prepBusy ? 'disabled' : ''}>${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
+        <button type="button" class="vc-btn vc-btn-ghost" id="wizBack5" ${busy || prepBusy ? 'disabled' : ''}>${ICON_ARROW_LEFT}<span>${isAr ? 'رجوع' : 'Back'}</span></button>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:3px;">
           <button type="button" class="vc-btn vc-btn-play vc-btn-lg" id="wizLaunchNowBtn" ${busy || prepBusy ? 'disabled' : ''}>${busy || prepBusy ? `<span>${isAr ? 'جارٍ التجهيز…' : 'Preparing…'}</span>` : `${ICON_PLAY}<span>${isAr ? 'إنهاء وفتح المشغّل' : 'Finish & Open Launcher'}</span>`}</button>
           <span style="font-size:11px;color:#94a3b8;">${isAr ? 'يُكمل الإعداد ويفتح مشغّل دكّان' : 'Completes setup & opens DukkanGames Launcher'}</span>
@@ -973,7 +1090,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
   }
 
   const patchStepStatus = () => {
-    const doneFlags = [pcCheckDone, activationValid, dlDone, prepDone]
+    const doneFlags = [step > 1 || langConfirmed, pcCheckDone, activationValid, dlDone, prepDone]
     container.querySelectorAll<HTMLLIElement>('.wiz-step-list .wiz-step-item').forEach((li, idx) => {
       const n = idx + 1
       const locked = !canVisitStep(n)
@@ -999,8 +1116,8 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     const isAr = getLang() === 'ar'
     const isMuted = document.documentElement.dataset.audioMuted === 'true'
     const steps = isAr
-      ? ['فحص الجهاز والقرص', 'رمز التفعيل', 'التحميل والتجهيز', 'التحسين والإنهاء']
-      : ['PC Check & Drive', 'Activation Code', 'Download & Ready', 'Optimize & Finish']
+      ? ['اللغة', 'فحص الجهاز والقرص', 'رمز التفعيل', 'التحميل والتجهيز', 'التفضيلات والإنهاء']
+      : ['Language', 'PC Check & Drive', 'Activation Code', 'Download & Ready', 'Preferences & Finish']
 
     container.innerHTML = `
       <div class="wiz-shell" dir="${isAr ? 'rtl' : 'ltr'}">
@@ -1032,14 +1149,14 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
               <div>
                 <span class="vc-badge vc-badge-accent">${bdi('GRAND THEFT AUTO VI')}</span>
                 <h2 style="margin:10px 0 4px;font-size:20px;font-weight:800;">${isAr ? 'أهلاً بك في دكّان' : 'Welcome to Dukkan'}</h2>
-                <p style="margin:0;font-size:12.5px;color:#cbd5e1;line-height:1.45;">${isAr ? '4 خطوات سهلة وتصبح اللعبة جاهزة للعب بأفضل أداء.' : '4 quick steps and GTA VI is ready at peak performance.'}</p>
+                <p style="margin:0;font-size:12.5px;color:#cbd5e1;line-height:1.45;">${isAr ? '5 خطوات سهلة وتصبح اللعبة جاهزة للعب بأفضل أداء.' : '5 quick steps and GTA VI is ready at peak performance.'}</p>
               </div>
               <ol class="wiz-step-list">
                 ${steps
                   .map((label, idx) => {
                     const n = idx + 1
                     const locked = !canVisitStep(n)
-                    const isDone = [pcCheckDone, activationValid, dlDone, prepDone][idx] && !locked
+                    const isDone = [step > 1 || langConfirmed, pcCheckDone, activationValid, dlDone, prepDone][idx] && !locked
                     const cls = `${n === step ? ' is-active' : ''}${isDone ? ' is-done' : ''}${locked ? ' is-locked' : ''}`
                     return `<li class="wiz-step-item${cls}">
                       <button type="button" data-wiz-goto="${n}" ${locked || busy || prepBusy ? 'disabled' : ''} style="all:unset;cursor:${locked || busy || prepBusy ? 'not-allowed' : 'pointer'};display:flex;align-items:center;gap:10px;width:100%;color:inherit;" aria-current="${n === step ? 'step' : 'false'}">
@@ -1097,7 +1214,31 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       }
     })
 
-    // Step 1 handlers (PC Check & Drive)
+    // Step 1 handlers (Language)
+    container.querySelectorAll<HTMLButtonElement>('[data-wiz-pick-lang]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (dlRunning || prepBusy || busy || langSwitching) return
+        const next = btn.dataset.wizPickLang === 'ar' ? 'ar' : 'en'
+        if (next === getLang()) return
+        langSwitching = true
+        savedWizardStep = 1
+        try {
+          await invoke('set_language', { language: next })
+          setLang(next)
+          ctx.refreshLang()
+        } catch (err) {
+          savedWizardStep = null
+          statusKind = 'err'
+          statusMsg = isAr ? `تعذر تغيير اللغة: ${String(err)}` : `Could not change language: ${String(err)}`
+          if (!disposed) render()
+        } finally {
+          langSwitching = false
+        }
+      })
+    })
+    container.querySelector('#wizNext1')?.addEventListener('click', () => void goToStep(2))
+
+    // Step 2 handlers (PC Check & Drive)
     container.querySelector('#wizInstallVcBtn')?.addEventListener('click', async () => {
       try {
         const vcRes = await invoke<VcppInstallResult>('install_vcpp_runtime')
@@ -1135,9 +1276,10 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
         // Cancelled
       }
     })
-    container.querySelector('#wizNext1')?.addEventListener('click', () => void goToStep(2))
+    container.querySelector('#wizBack2')?.addEventListener('click', () => void goToStep(1))
+    container.querySelector('#wizNext2')?.addEventListener('click', () => void goToStep(3))
 
-    // Step 2 handlers (Activation Code)
+    // Step 3 handlers (Activation Code)
     const submitActivation = async () => {
       const code = codeDraft.trim()
       if (!code) {
@@ -1156,7 +1298,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
           showAltCodeInput = false
           statusKind = 'ok'
           statusMsg = isAr ? res.messageAr || 'تم التفعيل بنجاح!' : res.messageEn || 'Activated!'
-          step = 3
+          step = 4
         } else {
           statusKind = 'err'
           statusMsg = isAr ? res.messageAr || 'تعذر تفعيل الرمز.' : res.messageEn || 'Activation failed.'
@@ -1198,11 +1340,11 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     })
     container.querySelector('#wizBuyBtn')?.addEventListener('click', () => void invoke('open_external_url', { url: BUY_CODE_URL }).catch(() => undefined))
     container.querySelector('#wizWaBtn')?.addEventListener('click', () => void invoke('open_whatsapp_reset', { codePrefix: codeDraft.slice(0, 8) || null }).catch(() => undefined))
-    container.querySelector('#wizBack2')?.addEventListener('click', () => void goToStep(1))
-    container.querySelector('#wizNext2')?.addEventListener('click', () => void goToStep(3))
+    container.querySelector('#wizBack3')?.addEventListener('click', () => void goToStep(2))
+    container.querySelector('#wizNext3')?.addEventListener('click', () => void goToStep(4))
     container.querySelector('#wizActivateBtn')?.addEventListener('click', () => void submitActivation())
 
-    // Step 3 handlers
+    // Step 4 handlers (Download & Ready)
     const startGameDownload = async () => {
       if (dlRunning || !targetGameDir) return
       redlConfirmStep = 0
@@ -1330,10 +1472,30 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       pendingNavStep = null
       render()
     })
-    container.querySelector('#wizBack3')?.addEventListener('click', () => void goToStep(2))
-    container.querySelector('#wizNext3')?.addEventListener('click', () => void goToStep(4))
+    container.querySelector('#wizBack4')?.addEventListener('click', () => void goToStep(3))
+    container.querySelector('#wizNext4')?.addEventListener('click', () => void goToStep(5))
 
-    // Step 4 handlers
+    // Step 5 handlers (Preferences & Finish)
+    container.querySelectorAll<HTMLButtonElement>('[data-wiz-glang]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.wizGlang as ArabicMode | undefined
+        if (!mode || mode === gameLangMode || busy || prepBusy) return
+        gameLangMode = mode
+        render()
+      })
+    })
+    container.querySelector<HTMLSelectElement>('#wizArabicFont')?.addEventListener('change', (ev) => {
+      const val = (ev.currentTarget as HTMLSelectElement).value as ArabicFont
+      if (val) arabicFont = val
+    })
+    container.querySelectorAll<HTMLButtonElement>('[data-wiz-input]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.wizInput as InputMode | undefined
+        if (!mode || mode === inputMode || busy || prepBusy) return
+        inputMode = mode
+        render()
+      })
+    })
     container.querySelectorAll<HTMLButtonElement>('[data-wiz-tier]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = btn.dataset.wizTier as Exclude<LmbPresetId, 'custom'> | undefined
@@ -1356,7 +1518,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       optSteam = (e.currentTarget as HTMLInputElement).checked
     })
     container.querySelector('#wizPrepAllBtn')?.addEventListener('click', () => void prepareEverything())
-    container.querySelector('#wizBack4')?.addEventListener('click', () => void goToStep(3))
+    container.querySelector('#wizBack5')?.addEventListener('click', () => void goToStep(4))
     container.querySelector('#wizLaunchNowBtn')?.addEventListener('click', () => void finishOnboarding(true))
   }
 
@@ -1429,13 +1591,15 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
     }
 
     const pendingSavedStep = savedWizardStep
-    if (pendingSavedStep !== null && pendingSavedStep === 1) {
-      step = 1
+    if (pendingSavedStep !== null && pendingSavedStep >= 1 && pendingSavedStep <= 5) {
+      step = pendingSavedStep
+      if (step > 1) langConfirmed = true
       savedWizardStep = null
     } else if (pendingSavedStep === null && activationValid && existingGameDetected) {
+      langConfirmed = true
       dlDone = true
       pcCheckDone = true
-      step = 4
+      step = 5
     } else if (pendingSavedStep === null) {
       step = 1
     }
@@ -1485,7 +1649,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       step = canVisitStep(pendingSavedStep) ? pendingSavedStep : 1
       savedWizardStep = null
     }
-    if (step === 1 && targetGameDir && !preflight) {
+    if (step === 2 && targetGameDir && !preflight) {
       void refreshPreflight(targetGameDir)
     }
 
@@ -1527,7 +1691,7 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
         lmbMismatchHint = false
         selectedTier = recommendedTier
       }
-      if (step === 4 && !disposed) {
+      if (step === 5 && !disposed) {
         patchStep4Presets()
         patchStepStatus()
       }
@@ -1588,6 +1752,8 @@ export function mountFirstUpdatePrefsSheet(
   let recommendedPreset: Exclude<LmbPresetId, 'custom'> = recId
   let selectedPreset: Exclude<LmbPresetId, 'custom'> = recId
   let initialActivePreset: string = ''
+  let userChangedPreset = false
+  let langSwitching = false
   let presets: LmbPresetWithVram[] = []
 
   let gameLangMode: ArabicMode = ctx.config.arabicMode ?? 'off'
@@ -1646,6 +1812,9 @@ export function mountFirstUpdatePrefsSheet(
             <span class="vc-badge vc-badge-accent">${bdi('v3.1.0')}</span>
             <h2 id="v31PrefsTitle" class="v31-prefs-title">${esc(t('ovh.prefs.prefsSheetTitle'))}</h2>
             <p class="v31-prefs-subtitle">${t('ovh.prefs.prefsSheetSubtitle')}</p>
+          </div>
+          <div class="v31-prefs-head-actions">
+            <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="v31PrefsLangBtn" ${saving ? 'disabled' : ''}>${isAr ? 'English' : 'العربية'}</button>
           </div>
         </header>
 
@@ -1758,17 +1927,35 @@ export function mountFirstUpdatePrefsSheet(
       </div>
     `
 
+    overlay.querySelector('#v31PrefsLangBtn')?.addEventListener('click', async () => {
+      if (saving || disposed || langSwitching) return
+      langSwitching = true
+      const next = getLang() === 'ar' ? 'en' : 'ar'
+      try {
+        await invoke('set_language', { language: next })
+        setLang(next)
+        ctx.refreshLang()
+        if (!disposed) render()
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message : String(err)
+        if (!disposed) render()
+      } finally {
+        langSwitching = false
+      }
+    })
     overlay.querySelectorAll<HTMLButtonElement>('[data-v31-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = normalizeTierId(btn.dataset.v31Preset)
         if (!id || id === selectedPreset || saving) return
         selectedPreset = id
+        userChangedPreset = true
         render()
       })
     })
     overlay.querySelector('#v31PrefsUseRec')?.addEventListener('click', () => {
       if (selectedPreset === recommendedPreset || saving) return
       selectedPreset = recommendedPreset
+      userChangedPreset = true
       render()
     })
     overlay.querySelectorAll<HTMLButtonElement>('[data-v31-lang]').forEach((btn) => {
@@ -1800,8 +1987,8 @@ export function mountFirstUpdatePrefsSheet(
     errorMsg = ''
     render()
     try {
-      // Only overwrite preset if user changed it from current active preset (never touches bindings.ini or saves).
-      if (initialActivePreset && selectedPreset !== initialActivePreset) {
+      // Apply preset whenever user changed it or it differs from initial active preset (never touches bindings.ini or saves).
+      if (userChangedPreset || (initialActivePreset && selectedPreset !== initialActivePreset)) {
         await invoke('lmb_apply_preset', { presetId: selectedPreset })
       }
       const prevMode = ctx.config.arabicMode ?? 'off'
@@ -1827,8 +2014,8 @@ export function mountFirstUpdatePrefsSheet(
         launch: { ...ctx.config.launch, inputMode },
       }
       ctx.setConfig(nextConfig)
-      await ctx.saveConfig().catch(() => undefined)
-      const updatedCfg = await invoke<typeof nextConfig>('mark_prefs_wizard_seen').catch(() => null)
+      await ctx.saveConfig()
+      const updatedCfg = await invoke<typeof nextConfig>('mark_prefs_wizard_seen')
       if (updatedCfg && typeof updatedCfg === 'object' && 'paths' in updatedCfg) {
         ctx.setConfig(updatedCfg)
       }

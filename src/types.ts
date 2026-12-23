@@ -775,6 +775,14 @@ export interface LegacyCompatResult {
   bindingsPreserved: boolean
 }
 
+export interface LegacyCompatProgress {
+  stage: string
+  bytes: number
+  total: number | null
+  percent: number | null
+  message: string
+}
+
 export interface LmbChoiceDto {
   value: string
   label: string

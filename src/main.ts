@@ -927,6 +927,11 @@ function renderApp(): void {
   applyThemeToDocument(state.config.theme)
   applyDir(getLang())
   document.body.dataset.mode = state.appMode
+  if (state.appMode !== 'full' && prefsSheetCleanup) {
+    const cleanup = prefsSheetCleanup
+    prefsSheetCleanup = null
+    cleanup()
+  }
 
   if (state.appMode === 'quick-play') {
     document.title = 'Grand Theft Auto VI'
@@ -963,6 +968,11 @@ async function init(): Promise<void> {
           return
         }
         state.appMode = nextMode
+        if (nextMode !== 'full' && prefsSheetCleanup) {
+          const cleanup = prefsSheetCleanup
+          prefsSheetCleanup = null
+          cleanup()
+        }
         if (typeof ev.payload?.fromSteam === 'boolean') {
           state.launchModeInfo = state.launchModeInfo
             ? { ...state.launchModeInfo, fromSteam: ev.payload.fromSteam }
@@ -1068,6 +1078,10 @@ async function init(): Promise<void> {
               renderApp()
             },
           )
+        } else if (state.appMode !== 'full' && prefsSheetCleanup) {
+          const cleanup = prefsSheetCleanup
+          prefsSheetCleanup = null
+          cleanup()
         }
       } catch (err) {
         console.warn('[prefs-sheet] get_upgrader_prefs_summary failed:', err)

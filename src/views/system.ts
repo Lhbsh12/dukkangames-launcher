@@ -9,6 +9,7 @@ import type {
   BatchFixReport,
   EngineEnsureResult,
   GameUpdateStatus,
+  LegacyCompatProgress,
   LegacyCompatResult,
   LegacyCompatStatus,
   Package,
@@ -102,6 +103,9 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
   let compatBusy = false
   let compatError: string | null = null
   let compatNotice: string | null = null
+  let compatProgress: LegacyCompatProgress | null = null
+  let compatDrawerOpen = false
+  let unlistenCompat: UnlistenFn | null = null
   let launcherUpdate: SetupSelfUpdateInfo | null = null
   let launcherUpdateBusy = false
   let gameUpdate: GameUpdateStatus | null = null
@@ -452,7 +456,7 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
                   </div>
                 </div>`
           }
-          <details class="v31-compat-drawer">
+          <details class="v31-compat-drawer" id="sysCompatDrawer" ${compatDrawerOpen ? 'open' : ''}>
             <summary>${t('ovh.compat.compatSummary')}</summary>
             <div class="v31-compat-body">
               <p class="v31-compat-desc">${t('ovh.compat.compatDesc')}</p>
@@ -468,6 +472,16 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
                     : `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCompatDownloadBtn" ${busy || compatBusy ? 'disabled' : ''}>${compatBusy ? t('ovh.compat.compatDownloading') : `${t('ovh.compat.compatDownloadBtn')} (${bdi('Ed25519')})`}</button>`
                 }
               </div>
+              ${
+                compatBusy
+                  ? `<div class="v31-compat-progress" id="sysCompatProgress">
+                      <div class="vc-progress-track">
+                        <div class="vc-progress-fill" id="sysCompatProgressFill" style="width:${Math.max(4, Math.min(100, compatProgress?.percent ?? 12))}%;"></div>
+                      </div>
+                      <p class="v31-compat-progress-msg" id="sysCompatProgressMsg">${esc(compatProgress?.message || compatProgress?.stage || (isAr ? 'جارٍ التنزيل…' : 'Downloading…'))}</p>
+                    </div>`
+                  : ''
+              }
               ${compatNotice ? `<div class="vc-banner is-ok v31-compat-msg">${compatNotice}</div>` : ''}
               ${compatError ? `<div class="vc-banner is-warn v31-compat-msg">${compatError}</div>` : ''}
             </div>
@@ -1052,8 +1066,15 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
       }
     })
 
+    const compatDrawerEl = container.querySelector<HTMLDetailsElement>('#sysCompatDrawer')
+    compatDrawerEl?.addEventListener('toggle', () => {
+      compatDrawerOpen = compatDrawerEl.open
+    })
+
     container.querySelector('#sysCompatDownloadBtn')?.addEventListener('click', async () => {
       compatBusy = true
+      compatDrawerOpen = true
+      compatProgress = null
       compatError = null
       compatNotice = null
       render()
@@ -1087,6 +1108,7 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
         }
       } finally {
         compatBusy = false
+        compatProgress = null
         if (!disposed) render()
       }
     })
@@ -1161,6 +1183,27 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
       return
     }
     unlistenEngine = engListener
+    const compatListener = await listen<LegacyCompatProgress>('legacy-compat-progress', (ev) => {
+      if (disposed || !ev.payload) return
+      compatProgress = ev.payload
+      if (!compatBusy) return
+      const fillEl = container.querySelector<HTMLElement>('#sysCompatProgressFill')
+      const msgEl = container.querySelector<HTMLElement>('#sysCompatProgressMsg')
+      if (fillEl && msgEl) {
+        const pct = typeof ev.payload.percent === 'number' && Number.isFinite(ev.payload.percent)
+          ? Math.max(4, Math.min(100, ev.payload.percent))
+          : 12
+        fillEl.style.width = `${pct}%`
+        msgEl.textContent = ev.payload.message || ev.payload.stage || ''
+      } else {
+        render()
+      }
+    }).catch(() => null)
+    if (disposed) {
+      compatListener?.()
+      return
+    }
+    unlistenCompat = compatListener
     const [actRes, steamRes, rtRes, rbRes, compatRes] = await Promise.allSettled([
       invoke<ActivationStatus>('activation_status'),
       invoke<SteamStatus>('steam_status'),
@@ -1186,6 +1229,10 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
     if (unlistenEngine) {
       unlistenEngine()
       unlistenEngine = null
+    }
+    if (unlistenCompat) {
+      unlistenCompat()
+      unlistenCompat = null
     }
   }
 }

@@ -141,13 +141,29 @@ export function createLaunchPipeline(
   let currentLang: 'en' | 'ar' = getLang()
   let customDetail = false
 
+  const formatLocalizedProgressDetail = (
+    phase: LaunchPhase,
+    isAr: boolean,
+    done: number | null,
+    total: number | null,
+  ): string | null => {
+    if (phase === 'shaders' && done !== null && total !== null && total > 0) {
+      return isAr
+        ? `تجهيز المظللات (${done} / ${total}) — مرة واحدة فقط للعب بدون تقطيع.`
+        : `Preparing shaders (${done} / ${total}) — one-time setup for stutter-free play.`
+    }
+    return phaseDefaultDetail(phase, isAr)
+  }
+
   const relocalizeSnapshot = () => {
     const lang = getLang()
     if (lang === currentLang) return
     currentLang = lang
     const isAr = lang === 'ar'
     const nextTitle = phaseTitle(current.phase, isAr)
-    const nextDetail = !customDetail ? phaseDefaultDetail(current.phase, isAr) : null
+    const nextDetail = !customDetail
+      ? formatLocalizedProgressDetail(current.phase, isAr, current.done, current.total)
+      : null
     if (nextTitle !== null || nextDetail !== null) {
       current = {
         ...current,
@@ -228,12 +244,21 @@ export function createLaunchPipeline(
         const pct = done !== null && total !== null ? Math.min(100, Math.round((done / total) * 100)) : null
         if (st.active) {
           const isAr = getLang() === 'ar'
-          customDetail = Boolean(st.message)
+          const rawMsg = (st.message ?? '').trim()
+          const isGenericProgressMsg =
+            !rawMsg ||
+            (done !== null &&
+              total !== null &&
+              new RegExp(`\\b${done}\\s*\\/\\s*${total}\\b`).test(rawMsg))
+          customDetail = !isGenericProgressMsg
+          const detail = isGenericProgressMsg
+            ? (formatLocalizedProgressDetail('shaders', isAr, done, total) ?? '')
+            : rawMsg
           emit({
             phase: 'shaders',
             stageIndex: 2,
             title: phaseTitle('shaders', isAr) ?? '',
-            detail: st.message || (phaseDefaultDetail('shaders', isAr) ?? ''),
+            detail,
             done,
             total,
             percent: pct,

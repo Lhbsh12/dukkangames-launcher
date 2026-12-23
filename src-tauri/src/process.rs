@@ -842,10 +842,6 @@ fn should_allow_mimalloc_large_pages(ram_mib: u64) -> bool {
     ram_mib > 16_384
 }
 
-fn should_default_subrender_workers_8(logical_cores: usize) -> bool {
-    logical_cores >= 20
-}
-
 #[cfg(test)]
 thread_local! {
     static TEST_HW_OVERRIDE: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
@@ -994,9 +990,6 @@ fn prepare_play_command_with_ram(
         .env("LARP_CACHE_DIR", &resolved_cache)
         .env("LARP_DATA_DIR", &data_dir)
         .env("LARP_DEFER_LISTS", "0");
-    if should_default_subrender_workers_8(hw.logical_cores) {
-        child.env("LARP_SUBRENDER_WORKERS", "8");
-    }
 
     if should_allow_mimalloc_large_pages(ram_mib) {
         child.env("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1");
@@ -1275,15 +1268,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         if paths.data_dir.is_absolute() {
             child.env("LARP_DATA_DIR", &paths.data_dir);
         }
-        let (logical_cores, ram_mib) = current_hw_cores_and_ram();
+        let (_, ram_mib) = current_hw_cores_and_ram();
         if crate::lmb_settings::is_low_memory_for_ram(&lmb_doc, ram_mib) {
             child
                 .env("LARP_LOW_MEMORY", "1")
                 .env("LARP_HOST_RAM_FLOOR_MB", "512");
         }
-        if launch.subrender_workers == 0 && should_default_subrender_workers_8(logical_cores) {
-            child.env("LARP_SUBRENDER_WORKERS", "8");
-        } else if launch.subrender_workers > 0 {
+        if launch.subrender_workers > 0 {
             child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
         }
         if launch.prepare_mode != "balanced"
@@ -1482,10 +1473,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         apply_unmanaged_user_launch_env(&mut child, config);
     }
     if launch.subrender_workers == 0 {
-        let (logical_cores, _) = current_hw_cores_and_ram();
-        if !(kind == Kind::Shaders && should_default_subrender_workers_8(logical_cores)) {
-            child.env_remove("LARP_SUBRENDER_WORKERS");
-        }
+        child.env_remove("LARP_SUBRENDER_WORKERS");
     } else {
         child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
     }
@@ -3822,21 +3810,33 @@ mod tests {
         };
         config.launch.prepare_mode = "full".into();
 
-        TEST_HW_OVERRIDE.with(|cell| cell.set(Some((20, 32_768))));
-        let cmd_20 = prepare_command(&config, &root, Kind::Shaders).unwrap();
-        TEST_HW_OVERRIDE.with(|cell| cell.set(None));
-        let envs_20: std::collections::HashMap<_, _> = cmd_20
+        TEST_HW_OVERRIDE.with(|cell| cell.set(Some((22, 32_768))));
+        let cmd_22 = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        let envs_22: std::collections::HashMap<_, _> = cmd_22
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
             .collect();
-        assert_eq!(envs_20.get("LARP_LOW_MEMORY").map(String::as_str), Some("1"));
+        assert_eq!(envs_22.get("LARP_LOW_MEMORY").map(String::as_str), Some("1"));
         assert_eq!(
-            envs_20.get("LARP_HOST_RAM_FLOOR_MB").map(String::as_str),
+            envs_22.get("LARP_HOST_RAM_FLOOR_MB").map(String::as_str),
             Some("512")
         );
+        assert!(
+            !envs_22.contains_key("LARP_SUBRENDER_WORKERS"),
+            "22-LP CPU must defer subrender workers to engine thread_policy.rs when subrender_workers == 0"
+        );
+
+        let mut explicit_cfg = config.clone();
+        explicit_cfg.launch.subrender_workers = 6;
+        let cmd_explicit = prepare_command(&explicit_cfg, &root, Kind::Shaders).unwrap();
+        TEST_HW_OVERRIDE.with(|cell| cell.set(None));
+        let envs_explicit: std::collections::HashMap<_, _> = cmd_explicit
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
         assert_eq!(
-            envs_20.get("LARP_SUBRENDER_WORKERS").map(String::as_str),
-            Some("8")
+            envs_explicit.get("LARP_SUBRENDER_WORKERS").map(String::as_str),
+            Some("6")
         );
 
         // 8-core CPU with low_memory = "off" and 32 GB RAM must omit both.

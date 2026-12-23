@@ -118,7 +118,7 @@ export const overhaulEn = {
     },
     wizard: {
       welcomeTitle: 'Welcome to DukkanGames',
-      welcomeSub: 'A quick 4-step setup to get you into the game with the best settings for your PC.',
+      welcomeSub: 'A quick 5-step setup to get you into the game with the best settings for your PC.',
       back: 'Back',
       next: 'Continue',
       finish: 'Finish & Open Launcher',
