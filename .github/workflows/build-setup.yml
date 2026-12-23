@@ -53,8 +53,10 @@ jobs:
           }
           Write-Host 'Pre-build guardrails PASSED: hooks.nsh UTF-8 BOM valid, Ed25519 public keys match (32 bytes).'
 
-      - name: Verify Manifest v2 tests
-        run: node --test tools/manifest/manifest.test.mjs
+      - name: Verify Manifest v2 and i18n tests
+        run: |
+          node --test tools/manifest/manifest.test.mjs
+          node --test src/i18n/i18n.test.mjs
 
       - name: Run DukkanGames Launcher Rust test suites
         run: |

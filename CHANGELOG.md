@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.1.0
+
+- Introduced a calm 5-step fresh-install wizard (`Language -> PC Check & SSD -> Activation Code -> Download Game -> Your Preferences`) alongside a 1-screen First-Update Preferences sheet for upgraders that preserves existing saves and `bindings.ini`.
+- Added mid-shader `EN <-> AR` pipeline survival via the `LaunchPipelineController` exit guard, XSS escaping helpers (`t`/`tText`/`tHtml`), `ltr-isolate` RTL parity, a Step-1 fallback banner, and a `submitActivation()` double-submit guard.
+- Added 1-click local rollback plus a collapsed `Advanced -> Compatibility Version (v0.8.0 Stable)` option performing Ed25519-verified side-by-side installs using isolated `cache-v06`.
+- Added 2 manual-opt-in Experimental preset cards (`Crisp RT` tuned to `CAS 0.3` and `Ray Reconstruction`) with RTX/VRAM warnings while keeping `presets.rs` parity untouched.
+- Updated engine release fallback URLs to `engine-v1.0.3` and added `src/i18n/i18n.test.mjs` to CI verification.
+
+## 3.0.0 - 3.0.3
+
+- Unified single-installer Tauri v2 launcher with `DukkanGamesEngine.exe` (`cache-v08` isolated outside `Game Files`).
+- Bundled offline MangoMenu and VISE Menu with `enable_luau_watch = false`, plus a built-in Arabic selector and 4 bundled fonts.
+- Added guaranteed Desktop/Start Menu `Grand Theft Auto VI.lnk` shortcut creation and `game-icon.ico` bundling, fixed `pre-v3-backup` timing, enabled safe 1-click previous-port rollback, and set the 6 GB VRAM `2880 MiB` FG stream budget.
+
 ## 2.4.3
 
 - Stabilize R2 edge download throughput and prevent endless slow-chunk reconnect loops: align chunk size to Cloudflare Edge 16 MiB cache blocks (`16 MiB` chunks), tune parallel HTTP/1.1 connections to `8` streams with a `128 KiB/s` slow-chunk floor, and add per-host slow-fallback mode (`180s` cooldown after 2 slow events, `max_slow_swaps = 1`) so genuinely slow or throttled connections finish smoothly without repeatedly aborting active transfers.

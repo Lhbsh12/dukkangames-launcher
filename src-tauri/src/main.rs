@@ -322,7 +322,7 @@ async fn install_port(
     _game_path: Option<String>,
     _create_shortcuts: bool,
 ) -> Result<PortInstallResult, String> {
-    Err("Deprecated in v3.0.0: use engine_ensure_installed to install or verify DukkanGamesEngine.exe.".to_owned())
+    Err("Deprecated in v3: use engine_ensure_installed to install or verify DukkanGamesEngine.exe.".to_owned())
 }
 
 #[tauri::command]
