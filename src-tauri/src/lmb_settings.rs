@@ -710,9 +710,18 @@ fn normalize_experimental_to_low_spec_8gb(
                 return false;
             }
 
+            let sharp_is_03 = doc
+                .get("graphics", "sharpening")
+                .and_then(LmbValue::scalar_text)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .is_some_and(|v| (v - 0.3).abs() < 1e-6);
+            if !sharp_is_03 {
+                return false;
+            }
             normalized.set("graphics", "upscaler", "dlss");
             normalized.set("graphics", "rt_ultra", "off");
             normalized.set("graphics", "dlss_preset", "default");
+            normalized.set("graphics", "sharpening", "0.2");
             normalized.set("graphics", "ray_reconstruction", LmbValue::Bool(false));
             normalized.remove("graphics", "rr_raw");
             normalized.set("graphics", "fg_backend", "auto");
@@ -921,6 +930,7 @@ fn apply_preset_to_doc_for_ram(
             doc.set("graphics", "upscaler", upscaler);
             doc.set("graphics", "rt_ultra", "crisp");
             doc.set("graphics", "rr_mode", "default");
+            doc.set("graphics", "sharpening", "0.3");
             doc.set(
                 "graphics",
                 "dlss_preset",
@@ -2425,6 +2435,7 @@ mod tests {
                 assert_eq!(doc.get("meta", "console").and_then(LmbValue::as_str), Some("series-s"));
                 assert_eq!(doc.get("graphics", "upscaler").and_then(LmbValue::as_str), Some(exp_up));
                 assert_eq!(doc.get("graphics", "rt_ultra").and_then(LmbValue::as_str), Some("crisp"));
+                assert_eq!(doc.get("graphics", "sharpening").and_then(LmbValue::as_str), Some("0.3"));
                 assert_eq!(
                     doc.get("graphics", "dlss_preset").and_then(LmbValue::as_str),
                     Some(exp_dlss_preset)
