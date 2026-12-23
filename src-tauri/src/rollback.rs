@@ -1104,8 +1104,12 @@ pub fn download_and_install_legacy_compat_from_base_url_with_progress(
         None
     };
 
-    let bindings_preserved = !config.paths.game_dir.as_os_str().is_empty()
-        && config.paths.game_dir.join("bindings.ini").is_file();
+    let game_bindings = config.paths.game_dir.join("bindings.ini");
+    let data_bindings = active_data_dir.join("bindings.ini");
+    let bindings_preserved = (!config.paths.game_dir.as_os_str().is_empty()
+        && game_bindings.is_file()
+        && !storage::is_reparse_point(&game_bindings))
+        || (data_bindings.is_file() && !storage::is_reparse_point(&data_bindings));
 
     emit_legacy_progress(on_progress, "extract", 0, None, "Extracting Legacy Compatibility v0.8.0...");
     let parent_dir = dest_dir

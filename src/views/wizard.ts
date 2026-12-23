@@ -609,14 +609,24 @@ export function mountWizardView(container: HTMLElement, ctx: ShellViewContext): 
       let nextFont = prevFont
       if (gameLangMode !== prevMode || (gameLangMode !== 'off' && arabicFont !== prevFont)) {
         const resolvedLarpExe = baseCfg.paths.larpExe || res?.larpExe || ctx.config.paths.larpExe
-        const arStatus = await invoke<ArabicModStatus>('set_arabic_mod', {
-          larpExe: resolvedLarpExe,
-          mode: gameLangMode,
-          font: arabicFont,
-          downloadIfMissing: true,
-        })
-        nextMode = arStatus?.activeMode ?? gameLangMode
-        nextFont = arStatus?.activeFont ?? arabicFont
+        try {
+          const arStatus = await invoke<ArabicModStatus>('set_arabic_mod', {
+            larpExe: resolvedLarpExe,
+            mode: gameLangMode,
+            font: arabicFont,
+            downloadIfMissing: true,
+          })
+          nextMode = arStatus?.activeMode ?? gameLangMode
+          nextFont = arStatus?.activeFont ?? arabicFont
+        } catch (arErr) {
+          // Onboarding is already committed on disk; preserve selected Arabic mode so Play retries automatically.
+          nextMode = gameLangMode
+          nextFont = arabicFont
+          statusKind = 'warn'
+          statusMsg = isAr
+            ? `تم إكمال الإعداد، وسيتم تنزيل حزمة اللغة العربية تلقائياً عند التشغيل (${String(arErr)})`
+            : `Setup finished; the Arabic pack will retry automatically when you press Play (${String(arErr)})`
+        }
       }
       ctx.setConfig({
         ...baseCfg,

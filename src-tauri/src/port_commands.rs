@@ -384,6 +384,12 @@ pub fn start_process(
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
+    let op_kind = match kind {
+        process::Kind::Play => ops_lock::OpKind::Play,
+        process::Kind::Shaders | process::Kind::Profile => ops_lock::OpKind::ShaderPrep,
+    };
+    let op_guard = ops_lock::try_acquire_owned(&state.op_lock, op_kind)
+        .map_err(|conflict| format!("LAUNCHER_BUSY: {conflict}"))?;
     let _operation = state
         .operations
         .try_lock()
@@ -416,12 +422,6 @@ pub fn start_process(
                 );
             }
         }
-        let op_kind = match kind {
-            process::Kind::Play => ops_lock::OpKind::Play,
-            process::Kind::Shaders | process::Kind::Profile => ops_lock::OpKind::ShaderPrep,
-        };
-        let op_guard = ops_lock::try_acquire_owned(&state.op_lock, op_kind)
-            .map_err(|conflict| anyhow::anyhow!("LAUNCHER_BUSY: {conflict}"))?;
         if kind == process::Kind::Play {
             ensure!(
                 !is_legacy_compat_running(&state.legacy_compat_child),
@@ -1150,10 +1150,6 @@ pub async fn download_legacy_compat_v080(
 #[tauri::command]
 pub fn launch_legacy_compat_v080(state: State<'_, Launcher>) -> Reply<bool> {
     reply((|| {
-        ensure!(
-            !state.runner.busy(),
-            "Close GTA VI before launching Legacy Compatibility v0.8.0."
-        );
         let _op_guard = state
             .op_lock
             .try_acquire(ops_lock::OpKind::Play)
@@ -1163,13 +1159,14 @@ pub fn launch_legacy_compat_v080(state: State<'_, Launcher>) -> Reply<bool> {
                     c.blocked_by.label()
                 )
             })?;
-        let mut child_slot = lock_unpoisoned(&state.legacy_compat_child);
-        if let Some(child) = child_slot.as_mut() {
-            match child.try_wait() {
-                Ok(None) => anyhow::bail!("Legacy Compatibility v0.8.0 is already running."),
-                Ok(Some(_)) | Err(_) => *child_slot = None,
-            }
-        }
+        ensure!(
+            !state.runner.busy(),
+            "Close GTA VI before launching Legacy Compatibility v0.8.0."
+        );
+        ensure!(
+            !is_legacy_compat_running(&state.legacy_compat_child),
+            "Legacy Compatibility v0.8.0 is already running."
+        );
         let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
         let status = rollback::inspect_legacy_compat_v080(&state.base, &cfg);
         ensure!(
@@ -1198,6 +1195,7 @@ pub fn launch_legacy_compat_v080(state: State<'_, Launcher>) -> Reply<bool> {
             exe_path.display()
         );
         let child = rollback::spawn_previous_port_clean_handle(&exe_path, &install_dir)?;
+        let mut child_slot = lock_unpoisoned(&state.legacy_compat_child);
         *child_slot = Some(child);
         Ok(true)
     })())

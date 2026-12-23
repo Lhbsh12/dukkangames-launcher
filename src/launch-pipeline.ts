@@ -294,7 +294,7 @@ export function createLaunchPipeline(
     cancelledByUser = false
     const myRun = ++runToken
     const isStale = () => cancelledByUser || disposed || myRun !== runToken
-    const isAr = getLang() === 'ar'
+    const isAr = () => getLang() === 'ar'
 
     try {
       customDetail = false
@@ -302,8 +302,8 @@ export function createLaunchPipeline(
         ...IDLE_PIPELINE_STATE,
         phase: 'checking',
         stageIndex: 1,
-        title: phaseTitle('checking', isAr) ?? '',
-        detail: phaseDefaultDetail('checking', isAr) ?? '',
+        title: phaseTitle('checking', isAr()) ?? '',
+        detail: phaseDefaultDetail('checking', isAr()) ?? '',
         canCancel: false,
       })
 
@@ -323,9 +323,9 @@ export function createLaunchPipeline(
         emit({
           phase: 'error',
           stageIndex: 0,
-          title: isAr ? 'لم يتم العثور على ملفات اللعبة' : 'Game Files Not Found',
-          detail: isAr ? 'افتح معالج الإعداد لاختيار مجلد اللعبة أو تحميلها.' : 'Open the Setup Wizard to locate or download GTA VI.',
-          error: isAr ? 'ملفات اللعبة غير محددة بعد.' : 'Game folder is not configured yet.',
+          title: isAr() ? 'لم يتم العثور على ملفات اللعبة' : 'Game Files Not Found',
+          detail: isAr() ? 'افتح معالج الإعداد لاختيار مجلد اللعبة أو تحميلها.' : 'Open the Setup Wizard to locate or download GTA VI.',
+          error: isAr() ? 'ملفات اللعبة غير محددة بعد.' : 'Game folder is not configured yet.',
           needsWizard: true,
           canCancel: false,
         })
@@ -338,16 +338,16 @@ export function createLaunchPipeline(
       if (!act?.valid) {
         const msg =
           act.reason === 'pc_mismatch'
-            ? isAr
+            ? isAr()
               ? 'رمز التفعيل مرتبط بجهاز آخر. تواصل مع واتساب لإعادة الربط.'
               : 'Activation code is linked to another PC. Contact WhatsApp support.'
-            : isAr
+            : isAr()
               ? 'يرجى إدخال رمز التفعيل أولاً في معالج الإعداد.'
               : 'Please enter your activation code first in Setup.'
         emit({
           phase: 'error',
           stageIndex: 0,
-          title: isAr ? 'التفعيل مطلوب' : 'Activation Required',
+          title: isAr() ? 'التفعيل مطلوب' : 'Activation Required',
           detail: msg,
           error: msg,
           needsWizard: true,
@@ -361,7 +361,7 @@ export function createLaunchPipeline(
         config: cfg,
       }).catch((err) => {
         throw new Error(
-          isAr ? `تعذر التحقق من ملف المحرك: ${String(err)}` : `Could not verify DukkanGamesEngine.exe: ${String(err)}`,
+          isAr() ? `تعذر التحقق من ملف المحرك: ${String(err)}` : `Could not verify DukkanGamesEngine.exe: ${String(err)}`,
         )
       })
       if (isStale()) return
@@ -387,11 +387,11 @@ export function createLaunchPipeline(
         emit({
           phase: 'error',
           stageIndex: 0,
-          title: isAr ? 'المحرك غير جاهز بعد' : 'Engine Not Ready Yet',
-          detail: isAr
+          title: isAr() ? 'المحرك غير جاهز بعد' : 'Engine Not Ready Yet',
+          detail: isAr()
             ? 'تعذر تجهيز ملف المحرك DukkanGamesEngine.exe تلقائياً. افتح معالج الإعداد لإكمال التثبيت.'
             : 'Could not prepare DukkanGamesEngine.exe automatically. Open Setup Wizard to finish install.',
-          error: isAr ? 'المحرك غير مثبت.' : 'Engine executable is missing.',
+          error: isAr() ? 'المحرك غير مثبت.' : 'Engine executable is missing.',
           needsWizard: true,
           canCancel: false,
         })
@@ -401,7 +401,7 @@ export function createLaunchPipeline(
       // 3. Auto-download ALL missing required runtimes (do NOT silently swallow errors).
       const runtimes = await invoke<Package[]>('runtime_status', { larpExe: cfg.paths.larpExe }).catch((err) => {
         throw new Error(
-          isAr ? `تعذر فحص حزم التشغيل: ${String(err)}` : `Could not check required runtimes: ${String(err)}`,
+          isAr() ? `تعذر فحص حزم التشغيل: ${String(err)}` : `Could not check required runtimes: ${String(err)}`,
         )
       })
       if (isStale()) return
@@ -412,8 +412,8 @@ export function createLaunchPipeline(
         emit({
           phase: 'runtimes',
           stageIndex: 1,
-          title: phaseTitle('runtimes', isAr) ?? '',
-          detail: isAr
+          title: phaseTitle('runtimes', isAr()) ?? '',
+          detail: isAr()
             ? `جارٍ تحميل والتحقق من ${missingRequired.length} حزم مطلوبة (DLSS / XeSS / Streamline / D3D12)…`
             : `Downloading & verifying ${missingRequired.length} required runtime pack(s)…`,
           percent: null,
@@ -446,7 +446,7 @@ export function createLaunchPipeline(
           : []
         if (stillMissing.length > 0) {
           throw new Error(
-            isAr
+            isAr()
               ? `تعذّر التحقق من ${stillMissing.length} حزم مطلوبة.`
               : `Could not verify ${stillMissing.length} required runtime pack(s).`,
           )
@@ -473,8 +473,8 @@ export function createLaunchPipeline(
           emit({
             phase: 'arabic',
             stageIndex: 1,
-            title: phaseTitle('arabic', isAr) ?? '',
-            detail: phaseDefaultDetail('arabic', isAr) ?? '',
+            title: phaseTitle('arabic', isAr()) ?? '',
+            detail: phaseDefaultDetail('arabic', isAr()) ?? '',
             percent: null,
             canCancel: false,
           })
@@ -511,13 +511,13 @@ export function createLaunchPipeline(
       if (isStale()) return
       if (!shaderStatus.verified) {
         if (shaderStatus.reason === 'missing_paths') {
-          const msg = isAr
+          const msg = isAr()
             ? 'ملف محرك التشغيل (DukkanGamesEngine.exe) غير موجود بعد. افتح معالج الإعداد لإكمال التثبيت.'
             : 'DukkanGamesEngine.exe is not installed yet. Open Setup Wizard to finish setup.'
           emit({
             phase: 'error',
             stageIndex: 0,
-            title: isAr ? 'المحرك غير جاهز بعد' : 'Engine Not Ready Yet',
+            title: isAr() ? 'المحرك غير جاهز بعد' : 'Engine Not Ready Yet',
             detail: msg,
             error: msg,
             needsWizard: true,
@@ -528,13 +528,13 @@ export function createLaunchPipeline(
         if (shaderStatus.spaceOk === false) {
           const drive = shaderStatus.spaceDrive ?? ''
           const need = fmtGbShort(shaderStatus.spaceShortageBytes ?? shaderStatus.spaceRequiredBytes)
-          const msg = isAr
+          const msg = isAr()
             ? `المساحة غير كافية على القرص ${drive} لتجهيز المظللات. المطلوب تحرير ${need} تقريباً.`
             : `Not enough free space on ${drive} to prepare shaders. Please free about ${need}.`
           emit({
             phase: 'error',
             stageIndex: 2,
-            title: isAr ? 'مساحة القرص منخفضة' : 'Low Disk Space',
+            title: isAr() ? 'مساحة القرص منخفضة' : 'Low Disk Space',
             detail: msg,
             error: msg,
             canCancel: false,
@@ -547,8 +547,8 @@ export function createLaunchPipeline(
         emit({
           phase: 'shaders',
           stageIndex: 2,
-          title: phaseTitle('shaders', isAr) ?? '',
-          detail: phaseDefaultDetail('shaders', isAr) ?? '',
+          title: phaseTitle('shaders', isAr()) ?? '',
+          detail: phaseDefaultDetail('shaders', isAr()) ?? '',
           done: 0,
           total: null,
           percent: null,
@@ -565,13 +565,13 @@ export function createLaunchPipeline(
             return
           }
           const msg = formatPipelineError(
-            shaderRes.error || (isAr ? 'تعذر تجهيز المظللات.' : 'Shader preparation failed.'),
-            isAr,
+            shaderRes.error || (isAr() ? 'تعذر تجهيز المظللات.' : 'Shader preparation failed.'),
+            isAr(),
           )
           emit({
             phase: 'error',
             stageIndex: 2,
-            title: isAr ? 'توقف تجهيز المظللات' : 'Shader Preparation Stopped',
+            title: isAr() ? 'توقف تجهيز المظللات' : 'Shader Preparation Stopped',
             detail: msg,
             error: msg,
             canCancel: false,
@@ -587,8 +587,8 @@ export function createLaunchPipeline(
       emit({
         phase: 'launching',
         stageIndex: 3,
-        title: phaseTitle('launching', isAr) ?? '',
-        detail: phaseDefaultDetail('launching', isAr) ?? '',
+        title: phaseTitle('launching', isAr()) ?? '',
+        detail: phaseDefaultDetail('launching', isAr()) ?? '',
         percent: 100,
         canCancel: false,
       })
