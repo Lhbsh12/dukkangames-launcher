@@ -764,11 +764,7 @@ export interface UpgraderPrefsSummary {
   saveFileCount: number
   hasBindingsIni: boolean
   bindingsPath: string | null
-  rollback: {
-    available?: boolean
-    version?: string | null
-    previousExePath?: string | null
-  }
+  rollback: PreviousPortRollbackStatus
   gpuVramGib: number | null
   recommendedPresetId: string
   prefsWizardVersion: number

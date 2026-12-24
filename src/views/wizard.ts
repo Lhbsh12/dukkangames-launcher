@@ -97,7 +97,7 @@ export interface UpgraderPrefsSummaryLike {
   saveFileCount: number
   hasBindingsIni: boolean
   bindingsPath?: string | null
-  rollback?: { available?: boolean; version?: string | null; [k: string]: unknown }
+  rollback?: { available?: boolean; sourceVersion?: string | null; portDir?: string | null; portExe?: string | null; [k: string]: unknown }
   gpuVramGib: number | null
   recommendedPresetId: string
   prefsWizardVersion: number
