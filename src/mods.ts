@@ -127,6 +127,8 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
   let healthInFlightSessionId: string | undefined
   let healthCompletedSessionId: string | undefined
   const healthByModId = new Map<string, ModHealthEntry>()
+  let preflightIssues: ModHealthIssue[] = []
+  let preflightRequest = 0
   let toastTimer: number | undefined
   let toastMessage = ''
   let toastIsError = false
@@ -256,6 +258,73 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           <ul class="mods-health-issues">${items}</ul>
         </details>
       </div>`
+  }
+
+  function describePreflightIssue(issue: ModHealthIssue, isAr: boolean): string {
+    const src = (issue.source || '').toLowerCase()
+    const line = (issue.line || '').toLowerCase()
+    if (src.includes('vise.ini') || line.includes('vise.ini')) {
+      return isAr
+        ? 'ملف إعدادات القائمة مفقود أو يحتاج إلى مراجعة.'
+        : 'Menu configuration file is missing or needs attention.'
+    }
+    if (
+      src.includes('vise-bundle') ||
+      src.includes('vise_core') ||
+      line.includes('vise_core') ||
+      line.includes('host')
+    ) {
+      return isAr
+        ? 'ملف دعم أساسي للقائمة مفقود أو غير متطابق.'
+        : 'A required menu support file is missing or mismatched.'
+    }
+    if (
+      src.includes('manifest') ||
+      src.includes('builtin-menus') ||
+      line.includes('preset file') ||
+      line.includes('size mismatch') ||
+      line.includes('sha-256')
+    ) {
+      return isAr
+        ? 'ملفات القوائم المدمجة غير مكتملة أو غير محدّثة.'
+        : 'Built-in menu files are incomplete or out of date.'
+    }
+    if (line.includes('flat') || line.includes('layout') || line.includes('plugins')) {
+      return isAr
+        ? 'بعض ملفات المودات موجودة في مجلد غير صحيح.'
+        : 'Some mod files are placed in the wrong folder.'
+    }
+    if (line.includes('require') || line.includes('luau')) {
+      return isAr
+        ? 'أحد سكربتات المودات يفتقد ملفاً مطلوباً.'
+        : 'A mod script is missing a required file.'
+    }
+    if (issue.severity === 'failed') {
+      return isAr
+        ? 'تم اكتشاف مشكلة في إعداد المودات. جرّب التحديث أو إعادة تفعيل القائمة.'
+        : 'A mod setup issue was detected. Try refreshing or re-enabling the menu.'
+    }
+    return isAr
+      ? 'تم اكتشاف تنبيه بسيط في إعدادات المودات.'
+      : 'A minor mod configuration warning was detected.'
+  }
+
+  function renderPreflightMarkup(): string {
+    if (preflightIssues.length === 0) return ''
+    const isAr = getLang() === 'ar'
+    const hasFailed = preflightIssues.some(i => i.severity === 'failed')
+    const title = hasFailed
+      ? (isAr ? 'فحص إعداد المودات اكتشف مشكلة' : 'Mod setup check found an issue')
+      : (isAr ? 'تنبيه من فحص إعداد المودات' : 'Mod setup check notice')
+    const uniqueMessages = Array.from(
+      new Set(preflightIssues.map(issue => describePreflightIssue(issue, isAr))),
+    )
+    return renderCallout('warn', esc(title), esc(uniqueMessages.join(' ')))
+  }
+
+  function updatePreflightCalloutInPlace(): void {
+    const slot = container.querySelector<HTMLElement>('[data-preflight-slot]')
+    if (slot) slot.innerHTML = renderPreflightMarkup()
   }
 
   function updateHealthBadgesInPlace(): void {
@@ -446,6 +515,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
         ${list?.envOff ? renderCallout('warn', esc(tText('mods.envOffTitle')), esc(tText('mods.envOffBody'))) : ''}
         ${list && list.allOff && !list.envOff ? renderCallout('info', esc(tText('mods.allOffTitle')), esc(tText('mods.allOffBody'))) : ''}
         ${list?.gameFolder ? renderCallout('warn', esc(tText('mods.readOnlyTitle')), esc(tText('mods.readOnlyBody'))) : ''}
+        <div data-preflight-slot>${renderPreflightMarkup()}</div>
         ${body}
       </div>`
 
@@ -469,10 +539,12 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       healthPending = false
       healthChecked = true
       healthCompletedSessionId = sessionId
+      preflightIssues = Array.isArray(report.preflightIssues) ? report.preflightIssues : []
       healthByModId.clear()
       for (const entry of report.mods) {
         healthByModId.set(entry.id.toLowerCase(), entry)
       }
+      updatePreflightCalloutInPlace()
       updateHealthBadgesInPlace()
     } catch (error) {
       if (healthInFlightSessionId === sessionId) healthInFlightSessionId = undefined
@@ -483,6 +555,22 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     }
   }
 
+  async function fetchPreflightHealth(config: Config): Promise<void> {
+    const reqId = ++preflightRequest
+    try {
+      const report = await invoke<HealthReport>('mod_catalog_health', {
+        config,
+        launchSessionId: activeLaunchSessionId ?? 'preflight',
+        launchStartUnixMs: activeLaunchStartUnixMs ?? null,
+      })
+      if (unmounted || reqId !== preflightRequest) return
+      preflightIssues = Array.isArray(report.preflightIssues) ? report.preflightIssues : []
+      updatePreflightCalloutInPlace()
+    } catch {
+      if (unmounted || reqId !== preflightRequest) return
+    }
+  }
+
   async function refresh(): Promise<void> {
     if (isBusy()) {
       pendingRefresh = true
@@ -490,14 +578,20 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     }
     const reqList = ++modsRequest
     const reqBuiltin = ++builtinRequest
+    const reqPreflight = ++preflightRequest
     try {
       const config = getConfig()
-      const [nextList, nextBuiltin] = await Promise.all([
+      const [nextList, nextBuiltin, nextPreflight] = await Promise.all([
         fetchModList(config),
         invoke<BuiltinMenuStatus[]>('builtin_menus_list', { config }).catch(error => {
           builtinError = String(error)
           return undefined
         }),
+        invoke<HealthReport>('mod_catalog_health', {
+          config,
+          launchSessionId: activeLaunchSessionId ?? 'preflight',
+          launchStartUnixMs: activeLaunchStartUnixMs ?? null,
+        }).catch(() => undefined),
       ])
       if (unmounted) return
       if (reqList === modsRequest) {
@@ -507,6 +601,11 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       if (reqBuiltin === builtinRequest && nextBuiltin) {
         builtinMenus = nextBuiltin
         builtinError = undefined
+      }
+      if (reqPreflight === preflightRequest && nextPreflight) {
+        preflightIssues = Array.isArray(nextPreflight.preflightIssues)
+          ? nextPreflight.preflightIssues
+          : []
       }
       emitCounts()
     } catch (error) {
@@ -613,6 +712,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       await refresh()
     } else {
       render()
+      void fetchPreflightHealth(getConfig())
     }
   }
 

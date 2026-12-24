@@ -11,7 +11,7 @@ import {
   frameGenLabel,
   hardwareSummaryPill,
 } from '../hardware-caps'
-import { getLang, setLang } from '../i18n/index'
+import { getLang, setLang, tText } from '../i18n/index'
 import { bindUpdateButtons, renderUpdateButtonHtml } from '../update-ui'
 import {
   formatElapsed,
@@ -858,7 +858,7 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
             <button type="button" class="qp-tier-chip" id="qpTierChipBtn" title="${isAr ? 'تغيير مستوى الأداء' : 'Change optimization tier'}">${isAr ? formatBidiTokens(tierLabel) : esc(tierLabel)}</button>
           </div>
           <div class="qp-win-btns">
-            <button type="button" class="qp-icon-btn" id="qpDiscordBtn" title="${isAr ? 'انضم إلى مجتمعنا على Discord' : 'Join our Discord community'}" aria-label="Discord">${ICON_DISCORD}</button>
+            <button type="button" class="qp-icon-btn" id="qpDiscordBtn" title="${esc(tText('ovh.quickPlay.discordTooltip'))}" aria-label="Discord">${ICON_DISCORD}</button>
             ${renderUpdateButtonHtml('qpUpdateBtn', true)}
             <button type="button" class="qp-sub-btn" id="qpLangBtn" style="height:28px;font-size:11px;padding:0 9px;">${isAr ? 'English' : 'العربية'}</button>
             <div class="win-controls">

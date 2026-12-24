@@ -665,7 +665,7 @@ fn strip_inline_ini_comment(value: &str) -> &str {
     value[..end].trim()
 }
 
-fn set_luau_watch_enabled(ini_path: &Path, enabled: bool) -> Result<()> {
+pub(crate) fn set_luau_watch_enabled(ini_path: &Path, enabled: bool) -> Result<()> {
     let raw = if ini_path.is_file() {
         fs::read_to_string(ini_path)
             .with_context(|| format!("Reading {}", ini_path.display()))?

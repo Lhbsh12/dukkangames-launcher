@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import heroUrl from '../assets/gta-vi-hero.webp'
 import { arabicFontOptions } from '../controls'
-import { getLang } from '../i18n/index'
+import { getLang, tHtml, tText } from '../i18n/index'
 import { formatElapsed, getSharedLaunchPipeline, type LaunchPipelineState } from '../launch-pipeline'
 import { mountMigrationView } from './migration'
 import type {
@@ -479,8 +479,8 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
               type="button"
               id="playDiscordBtn"
               class="vc-social-btn"
-              aria-label="${esc(isAr ? 'سيرفر ديسكورد' : 'Discord Community')}"
-              title="${esc(isAr ? 'سيرفر ديسكورد' : 'Discord Community')}"
+              aria-label="${esc(tText('ovh.quickPlay.discordTooltip'))}"
+              title="${esc(tText('ovh.quickPlay.discordTooltip'))}"
               style="width:36px;height:36px;display:inline-flex;align-items:center;justify-content:center;border-radius:10px;cursor:pointer;"
             >${DISCORD_SVG}</button>
           </div>
@@ -613,7 +613,7 @@ export function mountPlayView(container: HTMLElement, ctx: ShellViewContext): ()
           >
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <h2 id="playWhatsNewTitle" style="margin:0;font-size:1.15rem;font-weight:800;">
-                ${isAr ? `ما الجديد في ${bdi('v3.1.0')}` : "What's New in v3.1.0"}
+                ${tHtml('ovh.system.whatsNewBtn')}
               </h2>
               <span class="vc-badge vc-badge-accent">${bdi('v3.1.0')}</span>
             </div>

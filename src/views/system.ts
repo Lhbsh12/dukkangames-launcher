@@ -7,14 +7,14 @@ import type { SetupSelfUpdateInfo } from '../update-ui'
 import type {
   ActivationStatus,
   BatchFixReport,
+  ClassicSwitchOptions,
+  ClassicSwitchResult,
   EngineEnsureResult,
   GameUpdateStatus,
   LegacyCompatProgress,
-  LegacyCompatResult,
   LegacyCompatStatus,
   Package,
   PreviousPortRollbackStatus,
-  RollbackResult,
   RuntimeProgress,
   SaveSource,
   SetupCheck,
@@ -97,35 +97,16 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
   let engineProgressPct: number | null = null
   let unlistenEngine: UnlistenFn | null = null
   let rollbackStatus: PreviousPortRollbackStatus | null = null
-  let rollbackBusy = false
-  let rollbackRestoreShortcuts = true
   let compatStatus: LegacyCompatStatus | null = null
-  let compatBusy = false
-  let compatError: string | null = null
-  let compatNotice: string | null = null
-  let compatProgress: LegacyCompatProgress | null = null
-  let compatDrawerOpen = false
+  let classicBusy = false
+  let classicRestoreShortcuts = true
+  let classicErrorHtml: string | null = null
+  let classicNotice: string | null = null
+  let classicProgress: LegacyCompatProgress | null = null
   let unlistenCompat: UnlistenFn | null = null
   let launcherUpdate: SetupSelfUpdateInfo | null = null
   let launcherUpdateBusy = false
   let gameUpdate: GameUpdateStatus | null = null
-
-  const rollbackUnavailableText = (rb: PreviousPortRollbackStatus | null, isAr: boolean): string => {
-    switch (rb?.reasonCode) {
-      case 'engine_missing':
-        return isAr
-          ? `تم العثور على ${bdi('DukkanGamesPort.exe')} السابق لكن ملف المحرك المرافق ${bdi('DukkanGamesEngine.exe')} مفقود. يمكنك نسخ الحفظ وتنزيل الإصدار السابق بأمان من الروابط أدناه.`
-          : `Previous ${bdi('DukkanGamesPort.exe')} was found, but its companion ${bdi('DukkanGamesEngine.exe')} is missing. Back up your saves and download a clean previous release below.`
-      case 'engine_v3_mixed':
-        return isAr
-          ? `ملف المحرك الموجود بجانب ${bdi('DukkanGamesPort.exe')} يتبع لإصدار v3 (${bdi('cache-v08')}). لتجنب تعارض الإصدارات، انسخ الحفظ ونزّل إصداراً سابقاً نظيفاً من الروابط أدناه.`
-          : `The companion engine beside ${bdi('DukkanGamesPort.exe')} belongs to v3 (${bdi('cache-v08')}). Back up your saves and download a clean previous release below to avoid mixing versions.`
-      default:
-        return isAr
-          ? 'لم يتم العثور على مجلد الإصدار السابق على القرص — هذا طبيعي في التثبيت الجديد. يمكنك دائماً نسخ الحفظ أو تنزيل الإصدار السابق من الروابط أدناه.'
-          : 'No previous DukkanGamesPort.exe install was detected on disk (normal for fresh v3 installs). You can always back up saves or download a previous release below.'
-    }
-  }
 
   const notify = (msg: string, isErr = false) => {
     if (isErr) {
@@ -366,7 +347,7 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCheckEngine" ${busy || engineBusy ? 'disabled' : ''}>${isAr ? 'فحص تحديث المحرك' : 'Check Engine Update'}</button>
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysEnsureEngine" ${busy || engineBusy ? 'disabled' : ''}>${engineBusy ? (isAr ? 'جارٍ تحديث المحرك…' : 'Updating Engine…') : (isAr ? 'تحديث / إصلاح المحرك' : 'Update / Repair Engine')}</button>
               <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenWizard">${isAr ? 'إعادة فتح المعالج' : 'Re-open Setup Wizard'}</button>
-              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysWhatsNew">${isAr ? `ما الجديد في ${bdi('v3.1.0')}` : "What's New in v3.1.0"}</button>
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysWhatsNew">${tHtml('ovh.system.whatsNewBtn')}</button>
             </div>
             ${engineBusy ? `<div><div class="vc-progress-track"><div class="vc-progress-fill" style="width:${engineProgressPct ?? 38}%"></div></div><div style="font-size:11px;color:#cbd5e1;margin-top:3px;">${esc(engineProgressMsg || (isAr ? 'جارٍ تنزيل والتحقق من المحرك…' : 'Downloading & verifying engine…'))}</div></div>` : ''}
             <div class="vc-row" style="gap:6px;flex-wrap:wrap;">
@@ -417,75 +398,43 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
           }
         </section>
 
-        <!-- 6. Safe 1-Click Rollback to Previous Port -->
+        <!-- 6. Switch to Classic (v0.8.0) -->
         <section class="vc-card is-wide">
           <div class="vc-card-head">
             <div>
-              <h2 class="vc-card-title">${isAr ? `الرجوع الآمن للإصدار السابق (${bdi('v0.8.x / v0.9.x')})` : 'Safe 1-Click Rollback to Previous Port (v0.8.x / v0.9.x)'}</h2>
-              <p class="vc-card-sub">${isAr ? `عُد إلى مشغّل البورت السابق بضغطة واحدة مع نسخة احتياطية تلقائية لتقدمك، ودون حذف ملفات الحفظ أو اللعبة أو كاش ${bdi('v3')}.` : 'Switch back to your intact previous DukkanGamesPort.exe anytime — automatically backs up newer saves and keeps Game Files & v3 cache untouched.'}</p>
+              <h2 class="vc-card-title">${tHtml('ovh.compat.classicTitle')}</h2>
+              <p class="vc-card-sub">${tHtml('ovh.compat.classicSubtitle')}</p>
             </div>
-            <span class="vc-badge ${rollbackStatus?.available ? 'vc-badge-ok' : 'vc-badge-muted'}">${rollbackStatus === null ? (isAr ? 'جارٍ الفحص…' : 'Checking…') : rollbackStatus.available ? (isAr ? 'جاهز للرجوع' : 'Ready') : (isAr ? 'دليل يدوي' : 'Manual Fallback')}</span>
+            <span class="vc-badge ${rollbackStatus?.available || compatStatus?.installed ? 'vc-badge-ok' : 'vc-badge-muted'}">${rollbackStatus === null && compatStatus === null ? (isAr ? 'جارٍ الفحص…' : 'Checking…') : bdi(rollbackStatus?.sourceVersion || compatStatus?.tag || 'v0.8.0')}</span>
           </div>
-          ${
-            rollbackStatus?.available
-              ? `<div class="vc-stack" style="gap:6px;">
-                  <div class="vc-banner is-ok" style="font-size:12px;">
-                    <div><strong>${isAr ? 'تم العثور على الإصدار السابق سليماً:' : 'Intact previous port found:'}</strong> ${bdi(rollbackStatus.portDir ?? '')}${rollbackStatus.sourceVersion ? ` · ${bdi(rollbackStatus.sourceVersion)}` : ''}</div>
-                    <div style="opacity:0.9;margin-top:2px;">${
-                      rollbackStatus.hasLegacyCache
-                        ? (isAr
-                            ? `كاش المظللات القديم (${bdi(rollbackStatus.legacyCacheName ?? 'cache')}) محفوظ وجاهز دون إعادة تجميع · سيتم نسخ تقدمك الحالي احتياطياً في ملف ${bdi('.zip')} قبل الرجوع.`
-                            : `Warm legacy shader cache (${bdi(rollbackStatus.legacyCacheName ?? 'cache')}) is intact · current saves will be backed up to a .zip automatically before switching.`)
-                        : (isAr
-                            ? `سيتم نسخ تقدمك الحالي احتياطياً في ملف ${bdi('.zip')} والحفاظ على أحدث ملفات الحفظ عند فتح البورت السابق.`
-                            : 'Current saves will be backed up to a .zip and newest progress stays preserved when launching the previous port.')
-                    }</div>
-                  </div>
-                  <div class="vc-row" style="gap:6px;flex-wrap:wrap;">
-                    <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="sysOpenRollbackDialog" ${busy || rollbackBusy ? 'disabled' : ''}>${rollbackBusy ? (isAr ? 'جارٍ الرجوع…' : 'Switching Back…') : (isAr ? 'الرجوع إلى الإصدار السابق' : 'Switch Back to Previous Port')}</button>
-                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" data-open-folder="previous-port">${isAr ? 'فتح مجلد الإصدار السابق' : 'Open Previous Port Folder'}</button>
-                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenRollbackGuide">${isAr ? 'دليل الرجوع ↗' : 'Rollback Guide ↗'}</button>
-                  </div>
-                </div>`
-              : `<div class="vc-stack" style="gap:6px;">
-                  <p class="vc-card-sub" style="margin:0;">${rollbackUnavailableText(rollbackStatus, isAr)}</p>
-                  <div class="vc-row" style="gap:6px;flex-wrap:wrap;">
-                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysRollbackBackupSaves" ${busy ? 'disabled' : ''}>${isAr ? 'نسخ الحفظ (.zip)' : 'Backup Saves (.zip)'}</button>
-                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenPrevReleases">${isAr ? 'تنزيل الإصدار السابق ↗' : 'Previous Port Releases ↗'}</button>
-                    <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysOpenRollbackGuide">${isAr ? 'دليل الرجوع ↗' : 'Rollback Guide ↗'}</button>
-                  </div>
-                </div>`
-          }
-          <details class="v31-compat-drawer" id="sysCompatDrawer" ${compatDrawerOpen ? 'open' : ''}>
-            <summary>${tHtml('ovh.compat.compatSummary')}</summary>
-            <div class="v31-compat-body">
-              <p class="v31-compat-desc">${tHtml('ovh.compat.compatDesc')}</p>
-              <div class="v31-compat-warns">
-                <div class="v31-compat-warn">${tHtml('ovh.compat.compatSpaceWarn')} <span class="v31-compat-meta">${bdi(`~${(compatStatus?.approxCacheGb || '3.5–4 GB').replace(/\s*GB$/i, '')} GB cache-v06 + ~650 MB runtime`)}</span></div>
-                <div class="v31-compat-warn">${tHtml('ovh.compat.compatSettingsWarn')} <span class="v31-compat-meta">${isAr ? `(${bdi('settings.ini')} مقابل ${bdi('lmb.toml')} · ملفات الحفظ و${bdi('bindings.ini')} تبقى مشتركة ومحمية)` : `(${bdi('settings.ini')} vs ${bdi('lmb.toml')} · saves & ${bdi('bindings.ini')} kept shared & protected)`}</span></div>
-              </div>
-              <div class="vc-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
-                ${
-                  compatStatus?.installed
-                    ? `<span class="vc-badge vc-badge-ok">${tHtml('ovh.compat.compatInstalled')}${compatStatus.tag ? ` · ${bdi(compatStatus.tag)}` : ''}</span>
-                       <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="sysCompatLaunchBtn" ${busy || compatBusy ? 'disabled' : ''}>${tHtml('ovh.compat.compatLaunchBtn')}</button>`
-                    : `<button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysCompatDownloadBtn" ${busy || compatBusy ? 'disabled' : ''}>${compatBusy ? tHtml('ovh.compat.compatDownloading') : `${tHtml('ovh.compat.compatDownloadBtn')} (${bdi('Ed25519')})`}</button>`
-                }
-              </div>
-              ${
-                compatBusy
-                  ? `<div class="v31-compat-progress" id="sysCompatProgress">
-                      <div class="vc-progress-track">
-                        <div class="vc-progress-fill" id="sysCompatProgressFill" style="width:${Math.max(4, Math.min(100, compatProgress?.percent ?? 12))}%;"></div>
-                      </div>
-                      <p class="v31-compat-progress-msg" id="sysCompatProgressMsg">${esc(compatProgress?.message || compatProgress?.stage || (isAr ? 'جارٍ التنزيل…' : 'Downloading…'))}</p>
-                    </div>`
-                  : ''
-              }
-              ${compatNotice ? `<div class="vc-banner is-ok v31-compat-msg">${compatNotice}</div>` : ''}
-              ${compatError ? `<div class="vc-banner is-warn v31-compat-msg">${compatError}</div>` : ''}
+          <div class="vc-stack" style="gap:8px;">
+            <div class="vc-row" style="gap:8px;flex-wrap:wrap;align-items:center;">
+              <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="sysOpenClassicDialog" ${busy || classicBusy ? 'disabled' : ''}>${classicBusy ? tHtml('ovh.compat.classicBusy') : rollbackStatus?.available && rollbackStatus.sourceVersion ? tHtml('ovh.compat.classicBtnDetected', { ver: rollbackStatus.sourceVersion }) : tHtml('ovh.compat.classicBtn')}</button>
             </div>
-          </details>
+            ${
+              classicBusy
+                ? `<div class="v31-compat-progress" id="sysClassicProgress">
+                    <div class="vc-progress-track">
+                      <div class="vc-progress-fill" id="sysClassicProgressFill" style="width:${Math.max(4, Math.min(100, classicProgress?.percent ?? 12))}%;"></div>
+                    </div>
+                    <p class="v31-compat-progress-msg" id="sysClassicProgressMsg">${esc(classicProgress?.message || classicProgress?.stage || (isAr ? 'جارٍ التجهيز…' : 'Preparing…'))}</p>
+                  </div>`
+                : ''
+            }
+            ${classicNotice ? `<div class="vc-banner is-ok v31-compat-msg">${classicNotice}</div>` : ''}
+            ${
+              classicErrorHtml
+                ? `<div class="vc-banner is-warn v31-compat-msg">
+                    <div>${classicErrorHtml}</div>
+                    <div class="vc-row" style="gap:10px;flex-wrap:wrap;align-items:center;margin-top:6px;">
+                      <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysClassicRetryBtn" ${busy || classicBusy ? 'disabled' : ''}>${tHtml('ovh.compat.classicRetry')}</button>
+                      <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysClassicFallbackReleases" style="opacity:0.85;">${tHtml('ovh.compat.classicFallbackLink')}</button>
+                      <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="sysClassicFallbackGuide" style="opacity:0.85;">${tHtml('ovh.compat.classicFallbackGuide')}</button>
+                    </div>
+                  </div>`
+                : ''
+            }
+          </div>
         </section>
 
         <!-- 7. Appearance Theme -->
@@ -512,20 +461,20 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
         </section>
         </div>
       </div>
-      <dialog id="sysRollbackDialog" class="vc-confirm-dialog" dir="${isAr ? 'rtl' : 'ltr'}" aria-labelledby="sysRollbackDialogTitle">
-        <h1 id="sysRollbackDialogTitle">${isAr ? 'تأكيد الرجوع إلى الإصدار السابق' : 'Confirm Rollback to Previous Port'}</h1>
+      <dialog id="sysClassicDialog" class="vc-confirm-dialog" dir="${isAr ? 'rtl' : 'ltr'}" aria-labelledby="sysClassicDialogTitle">
+        <h1 id="sysClassicDialogTitle">${tHtml('ovh.compat.classicDialogTitle')}</h1>
         <ul class="vc-confirm-dialog-list">
-          <li>${isAr ? `سيتم حفظ نسخة احتياطية فورية من ملفات الحفظ في ملف ${bdi('.zip')} وضمان عدم استبدال تقدمك الأحدث.` : 'Your latest saves are backed up automatically to a timestamped .zip and kept active (newer progress is never masked).'}</li>
-          <li>${isAr ? `لن يتم حذف ${bdi('Game Files')} أو ${bdi('SavesVault')} أو ${bdi('bindings.ini')} أو كاش ${bdi('cache-v08')} — يمكنك العودة لـ ${bdi('v3')} في أي وقت.` : 'Game Files, SavesVault, bindings.ini, and cache-v08 stay 100% untouched — you can return to v3 anytime.'}</li>
-          <li>${isAr ? `سيتم تشغيل ${bdi(rollbackStatus?.portExe ?? 'DukkanGamesPort.exe')} وإغلاق مشغّل ${bdi('v3')}.` : `Launches ${bdi(rollbackStatus?.portExe ?? 'DukkanGamesPort.exe')} cleanly and closes Launcher v3.`}</li>
+          <li>${tHtml('ovh.compat.classicAcceptSaves')}</li>
+          <li>${tHtml('ovh.compat.classicAcceptKeepV3')}</li>
+          ${!rollbackStatus?.available && !compatStatus?.installed ? `<li>${tHtml('ovh.compat.classicAcceptSpace')}</li>` : ''}
         </ul>
         <label class="vc-confirm-dialog-check">
-          <input type="checkbox" id="sysRollbackShortcutsChk" ${rollbackRestoreShortcuts ? 'checked' : ''} />
-          <span>${isAr ? `إعادة توجيه اختصارات سطح المكتب وقائمة ابدأ إلى ${bdi('DukkanGamesPort.exe')} (لن يحذفها إلغاء تثبيت ${bdi('v3')} لاحقاً)` : 'Restore Desktop & Start Menu shortcuts to DukkanGamesPort.exe (safe even if you later uninstall v3)'}</span>
+          <input type="checkbox" id="sysClassicShortcutsChk" ${classicRestoreShortcuts ? 'checked' : ''} />
+          <span>${tHtml('ovh.compat.classicShortcutLabel')}</span>
         </label>
         <form method="dialog" class="vc-confirm-dialog-actions">
-          <button type="submit" value="cancel" class="vc-btn vc-btn-ghost vc-btn-sm" autofocus>${isAr ? 'إلغاء' : 'Cancel'}</button>
-          <button type="submit" value="confirm" class="vc-btn vc-btn-primary vc-btn-sm">${isAr ? 'نعم، ارجع وشغّل الإصدار السابق' : 'Yes, Roll Back & Launch'}</button>
+          <button type="submit" value="cancel" class="vc-btn vc-btn-ghost vc-btn-sm" autofocus>${tHtml('ovh.compat.classicCancel')}</button>
+          <button type="submit" value="confirm" class="vc-btn vc-btn-primary vc-btn-sm">${tHtml('ovh.compat.classicAcceptConfirm')}</button>
         </form>
       </dialog>
     `
@@ -882,59 +831,77 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
       }
     })
 
-    const rollbackDialog = container.querySelector<HTMLDialogElement>('#sysRollbackDialog')
-    container.querySelector('#sysOpenRollbackDialog')?.addEventListener('click', () => {
-      if (!rollbackStatus?.available || rollbackBusy || busy) return
-      if (rollbackDialog && typeof rollbackDialog.showModal === 'function') {
-        rollbackDialog.returnValue = ''
-        rollbackDialog.showModal()
+    const runClassicSwitch = async () => {
+      if (classicBusy || busy || disposed) return
+      classicBusy = true
+      classicProgress = null
+      classicErrorHtml = null
+      classicNotice = null
+      render()
+      try {
+        const options: ClassicSwitchOptions = {
+          restoreShortcuts: classicRestoreShortcuts,
+          launchNow: true,
+        }
+        const res = await invoke<ClassicSwitchResult>('switch_to_classic_port', { options })
+        const ver = bdi(res.sourceVersion || 'v0.8.0')
+        const warnTail = res.warnings.length > 0 ? ` (${esc(res.warnings.join('; '))})` : ''
+        classicNotice = isAr
+          ? `تم تشغيل الإصدار الكلاسيكي (${ver}) بنجاح وحفظ نسخة احتياطية لتقدمك${warnTail}.`
+          : `Classic (${ver}) launched and your progress was backed up${warnTail}.`
+      } catch (e) {
+        const raw = e instanceof Error ? e.message : String(e)
+        const low = raw.toLowerCase()
+        if (low.includes('asset_not_published')) {
+          classicErrorHtml = tHtml('ovh.compat.compatNotPublished')
+        } else if (
+          low.includes('signature') ||
+          low.includes('checksum') ||
+          low.includes('sha256') ||
+          low.includes('ed25519')
+        ) {
+          classicErrorHtml = tHtml('ovh.compat.compatVerifyError')
+        } else {
+          classicErrorHtml = esc(raw)
+        }
+      } finally {
+        classicBusy = false
+        classicProgress = null
+        if (!disposed) render()
+      }
+    }
+
+    const classicDialog = container.querySelector<HTMLDialogElement>('#sysClassicDialog')
+    container.querySelector('#sysOpenClassicDialog')?.addEventListener('click', () => {
+      if (classicBusy || busy) return
+      if (classicDialog && typeof classicDialog.showModal === 'function') {
+        classicDialog.returnValue = ''
+        classicDialog.showModal()
       }
     })
 
-    container.querySelector<HTMLInputElement>('#sysRollbackShortcutsChk')?.addEventListener('change', (ev) => {
-      rollbackRestoreShortcuts = (ev.currentTarget as HTMLInputElement).checked
+    container.querySelector<HTMLInputElement>('#sysClassicShortcutsChk')?.addEventListener('change', (ev) => {
+      classicRestoreShortcuts = (ev.currentTarget as HTMLInputElement).checked
     })
 
-    rollbackDialog?.addEventListener('close', () => {
-      const choice = rollbackDialog.returnValue
-      rollbackDialog.returnValue = ''
-      if (choice !== 'confirm' || rollbackBusy || disposed) return
-      void (async () => {
-        rollbackBusy = true
-        render()
-        try {
-          const res = await invoke<RollbackResult>('rollback_to_previous_port', {
-            options: {
-              restoreShortcuts: rollbackRestoreShortcuts,
-              launchNow: true,
-            },
-          })
-          const warnTail = res.warnings.length > 0 ? ` (${res.warnings.join('; ')})` : ''
-          notify(
-            isAr
-              ? `تم تشغيل الإصدار السابق بنجاح وحفظ نسخة احتياطية للحفظ${warnTail}.`
-              : `Previous port launched and saves backed up${warnTail}.`,
-          )
-        } catch (e) {
-          notify(String(e), true)
-        } finally {
-          rollbackBusy = false
-          if (!disposed) render()
-        }
-      })()
+    classicDialog?.addEventListener('close', () => {
+      const choice = classicDialog.returnValue
+      classicDialog.returnValue = ''
+      if (choice !== 'confirm' || classicBusy || disposed) return
+      void runClassicSwitch()
     })
 
-    container.querySelector('#sysRollbackBackupSaves')?.addEventListener('click', () => {
-      container.querySelector<HTMLButtonElement>('#sysBackupSaves')?.click()
+    container.querySelector('#sysClassicRetryBtn')?.addEventListener('click', () => {
+      void runClassicSwitch()
     })
 
-    container.querySelector('#sysOpenRollbackGuide')?.addEventListener('click', () => {
+    container.querySelector('#sysClassicFallbackGuide')?.addEventListener('click', () => {
       void invoke('open_link', { name: 'rollback-guide' })
         .catch(() => invoke('open_external_url', { url: 'https://dukkangames.com/launcher-guide#rollback' }))
         .catch((e) => notify(String(e), true))
     })
 
-    container.querySelector('#sysOpenPrevReleases')?.addEventListener('click', () => {
+    container.querySelector('#sysClassicFallbackReleases')?.addEventListener('click', () => {
       void invoke('open_link', { name: 'previous-port-releases' })
         .catch(() => invoke('open_external_url', { url: 'https://github.com/Lhbsh12/dukkangames-port/releases/latest' }))
         .catch((e) => notify(String(e), true))
@@ -1066,79 +1033,6 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
       }
     })
 
-    const compatDrawerEl = container.querySelector<HTMLDetailsElement>('#sysCompatDrawer')
-    compatDrawerEl?.addEventListener('toggle', () => {
-      compatDrawerOpen = compatDrawerEl.open
-    })
-
-    container.querySelector('#sysCompatDownloadBtn')?.addEventListener('click', async () => {
-      if (compatBusy || disposed) return
-      compatBusy = true
-      compatDrawerOpen = true
-      compatProgress = null
-      compatError = null
-      compatNotice = null
-      render()
-      try {
-        const res = await invoke<LegacyCompatResult>('download_legacy_compat_v080')
-        compatStatus = {
-          installed: Boolean(res?.ok),
-          installDir: res?.installDir ?? null,
-          exePath: res?.exePath ?? null,
-          tag: res?.tag ?? 'v0.8.0',
-          repo: res?.repo ?? '',
-          approxCacheGb: compatStatus?.approxCacheGb ?? '3.5–4 GB',
-        }
-        compatNotice = `${tHtml('ovh.compat.compatInstalled')}${res?.tag ? ` (${bdi(res.tag)})` : ''}${res?.bindingsPreserved ? (isAr ? ` · تم الحفاظ على ${bdi('bindings.ini')}` : ` · ${bdi('bindings.ini')} preserved`) : ''}`
-      } catch (e) {
-        const raw = String(e)
-        const lower = raw.toLowerCase()
-        if (lower.includes('asset_not_published')) {
-          compatNotice = tHtml('ovh.compat.compatNotPublished')
-        } else if (
-          lower.includes('verify') ||
-          lower.includes('signature') ||
-          lower.includes('ed25519') ||
-          lower.includes('hash') ||
-          lower.includes('checksum') ||
-          lower.includes('sha256')
-        ) {
-          compatError = `${tHtml('ovh.compat.compatVerifyError')} ${bdi(raw)}`
-        } else {
-          compatError = esc(raw)
-        }
-      } finally {
-        compatBusy = false
-        compatProgress = null
-        if (!disposed) render()
-      }
-    })
-
-    container.querySelector('#sysCompatLaunchBtn')?.addEventListener('click', async () => {
-      if (compatBusy || disposed) return
-      compatBusy = true
-      compatError = null
-      compatNotice = null
-      render()
-      try {
-        await invoke<boolean>('launch_legacy_compat_v080')
-        const tag = compatStatus?.tag || 'v0.8.0-dukkangames.7'
-        compatNotice = isAr
-          ? `تم تشغيل إصدار التوافق ${bdi(tag)}.`
-          : `Launched compatibility build ${bdi(tag)}.`
-      } catch (e) {
-        const raw = String(e)
-        const lower = raw.toLowerCase()
-        if (lower.includes('asset_not_published')) {
-          compatNotice = tHtml('ovh.compat.compatNotPublished')
-        } else {
-          compatError = esc(raw)
-        }
-      } finally {
-        compatBusy = false
-        if (!disposed) render()
-      }
-    })
 
     container.querySelector('#sysToggleLog')?.addEventListener('click', () => {
       logOpen = !logOpen
@@ -1187,10 +1081,10 @@ export function mountSystemView(container: HTMLElement, ctx: ShellViewContext): 
     unlistenEngine = engListener
     const compatListener = await listen<LegacyCompatProgress>('legacy-compat-progress', (ev) => {
       if (disposed || !ev.payload) return
-      compatProgress = ev.payload
-      if (!compatBusy) return
-      const fillEl = container.querySelector<HTMLElement>('#sysCompatProgressFill')
-      const msgEl = container.querySelector<HTMLElement>('#sysCompatProgressMsg')
+      classicProgress = ev.payload
+      if (!classicBusy) return
+      const fillEl = container.querySelector<HTMLElement>('#sysClassicProgressFill')
+      const msgEl = container.querySelector<HTMLElement>('#sysClassicProgressMsg')
       if (fillEl && msgEl) {
         const pct = typeof ev.payload.percent === 'number' && Number.isFinite(ev.payload.percent)
           ? Math.max(4, Math.min(100, ev.payload.percent))

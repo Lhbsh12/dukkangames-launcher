@@ -1148,6 +1148,172 @@ pub async fn download_legacy_compat_v080(
 }
 
 #[tauri::command]
+pub async fn switch_to_classic_port(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    options: Option<rollback::ClassicSwitchOptions>,
+) -> Reply<rollback::ClassicSwitchResult> {
+    let state = state.inner().clone();
+    let opts = options.unwrap_or(rollback::ClassicSwitchOptions {
+        restore_shortcuts: false,
+        launch_now: true,
+    });
+    let app_for_exit = app.clone();
+    let result = async_runtime::spawn_blocking(move || {
+        reply((|| {
+            ensure!(
+                !state.runner.busy(),
+                "Close GTA VI before switching to Classic Port."
+            );
+            let _op_guard = state
+                .op_lock
+                .try_acquire(ops_lock::OpKind::BackupRestore)
+                .map_err(|c| {
+                    anyhow::anyhow!(
+                        "Cannot switch to Classic Port while {} is active",
+                        c.blocked_by.label()
+                    )
+                })?;
+            let _ops = state
+                .operations
+                .try_lock()
+                .map_err(|_| {
+                    anyhow::anyhow!("Wait for the current operation to finish before switching.")
+                })?;
+            let _io = lock_unpoisoned(&state.settings_io);
+            ensure!(
+                !is_legacy_compat_running(&state.legacy_compat_child),
+                "Close Legacy Compatibility v0.8.0 before switching."
+            );
+
+            let cfg = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
+            let branch = rollback::decide_classic_switch_branch(&state.base, &cfg);
+
+            let (port_dir, port_exe, source_version, is_compat, mut saves_backup_zip) = match branch {
+                rollback::ClassicSwitchBranch::PreviousPort => {
+                    let status = rollback::inspect_previous_port_rollback(&state.base, &cfg);
+                    ensure!(
+                        status.available,
+                        "{}",
+                        status
+                            .reason
+                            .unwrap_or_else(|| "No intact previous DukkanGamesPort.exe installation found.".to_owned())
+                    );
+                    let dir = PathBuf::from(
+                        status
+                            .port_dir
+                            .as_deref()
+                            .context("Missing previous port directory")?,
+                    );
+                    let exe = PathBuf::from(
+                        status
+                            .port_exe
+                            .as_deref()
+                            .context("Missing previous port executable")?,
+                    );
+                    (dir, exe, status.source_version, false, None)
+                }
+                rollback::ClassicSwitchBranch::CompatInstalled => {
+                    let status = rollback::inspect_legacy_compat_v080(&state.base, &cfg);
+                    ensure!(
+                        status.installed,
+                        "Legacy Compatibility v0.8.0 is not installed."
+                    );
+                    let dir = PathBuf::from(
+                        status
+                            .install_dir
+                            .as_deref()
+                            .context("Missing Legacy Compatibility v0.8.0 install directory")?,
+                    );
+                    let exe = PathBuf::from(
+                        status
+                            .exe_path
+                            .as_deref()
+                            .context("Missing Legacy Compatibility v0.8.0 executable")?,
+                    );
+                    (dir, exe, Some(status.tag), true, None)
+                }
+                rollback::ClassicSwitchBranch::CompatDownloaded => {
+                    ensure!(
+                        !cfg.paths.game_dir.as_os_str().is_empty(),
+                        "Set your GTA 6 Game Files folder before downloading Legacy Compatibility v0.8.0."
+                    );
+                    let dest = rollback::default_legacy_compat_dir(&state.base, &cfg);
+                    rollback::check_legacy_compat_free_space(&dest)?;
+                    let dl = rollback::download_and_install_legacy_compat_v080_with_progress(
+                        &state.base,
+                        &cfg,
+                        &|progress| {
+                            let _ = app.emit("legacy-compat-progress", progress);
+                        },
+                    )?;
+                    (
+                        PathBuf::from(dl.install_dir),
+                        PathBuf::from(dl.exe_path),
+                        Some(dl.tag),
+                        true,
+                        dl.saves_backup_zip,
+                    )
+                }
+            };
+
+            ensure!(
+                !storage::has_reparse_component(&port_dir) && !storage::is_reparse_point(&port_exe),
+                "Refusing to launch Classic Port through a reparse point or symlink"
+            );
+            ensure!(
+                port_exe.is_file(),
+                "Classic Port executable is missing: {}",
+                port_exe.display()
+            );
+
+            let prep = rollback::prepare_classic_port_launch(
+                &state.base,
+                &cfg,
+                &port_dir,
+                &port_exe,
+                is_compat,
+                opts.restore_shortcuts,
+                installer::restore_previous_port_shortcuts,
+            )?;
+            if saves_backup_zip.is_none() {
+                saves_backup_zip = prep.saves_backup_zip;
+            }
+
+            let launched = if opts.launch_now {
+                rollback::spawn_previous_port_clean(&port_exe, &port_dir)?;
+                true
+            } else {
+                false
+            };
+
+            Ok(rollback::ClassicSwitchResult {
+                ok: true,
+                branch: branch.as_str().to_owned(),
+                port_dir: port_dir.to_string_lossy().into_owned(),
+                port_exe: port_exe.to_string_lossy().into_owned(),
+                source_version,
+                saves_backup_zip,
+                restored_files: prep.restored_files,
+                shortcuts_restored: prep.shortcuts_restored,
+                launched,
+                warnings: prep.warnings,
+            })
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+
+    if result.launched {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            app_for_exit.exit(0);
+        });
+    }
+    Ok(result)
+}
+
+#[tauri::command]
 pub fn launch_legacy_compat_v080(state: State<'_, Launcher>) -> Reply<bool> {
     reply((|| {
         let _op_guard = state
@@ -1194,6 +1360,15 @@ pub fn launch_legacy_compat_v080(state: State<'_, Launcher>) -> Reply<bool> {
             "Legacy Compatibility v0.8.0 executable is missing: {}",
             exe_path.display()
         );
+        let _prep = rollback::prepare_classic_port_launch(
+            &state.base,
+            &cfg,
+            &install_dir,
+            &exe_path,
+            true,
+            false,
+            installer::restore_previous_port_shortcuts,
+        )?;
         let child = rollback::spawn_previous_port_clean_handle(&exe_path, &install_dir)?;
         let mut child_slot = lock_unpoisoned(&state.legacy_compat_child);
         *child_slot = Some(child);

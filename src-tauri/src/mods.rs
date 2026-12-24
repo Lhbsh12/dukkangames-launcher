@@ -2901,7 +2901,32 @@ fn copy_enabled_vault_to_staging(vault: &Path, staging: &Path) -> Result<(bool, 
     if staging.join("plugins/vise-menu.asi").exists() {
         has_vise = true;
     }
+    // Normalize MangoMenu.asi if placed at vault/staging root while vise.ini uses plugins_dir = plugins.
+    let _ = relocate_builtin_root_plugins(staging);
     Ok((has_reshade, has_vise))
+}
+
+fn has_active_luau_watcher(mods_dir: &Path) -> bool {
+    let luau_asi = mods_dir.join("plugins").join("vise-luau.asi");
+    if luau_asi.is_file() {
+        return true;
+    }
+    let scripts_dir = mods_dir.join("scripts");
+    if scripts_dir.is_dir() && !is_reparse_or_symlink(&scripts_dir) {
+        if let Ok(entries) = fs::read_dir(&scripts_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("luau"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn link_or_copy_file(src: &Path, dst: &Path) -> Result<()> {
@@ -3040,6 +3065,18 @@ fn prepare_launch_isolation_with_expected_sha(
     }
 
     let (_has_reshade, has_vise) = copy_enabled_vault_to_staging(&vault, &staging)?;
+    if !has_active_luau_watcher(&staging) {
+        let ini = staging.join("vise.ini");
+        if ini.is_file() && !is_reparse_or_symlink(&ini) {
+            let _ = crate::mod_catalog::set_luau_watch_enabled(&ini, false);
+        }
+    }
+    if !has_active_luau_watcher(&vault) {
+        let ini = vault.join("vise.ini");
+        if ini.is_file() && !is_reparse_or_symlink(&ini) {
+            let _ = crate::mod_catalog::set_luau_watch_enabled(&ini, false);
+        }
+    }
     if let Some(ref dll) = arabic_dll {
         stage_active_arabic_into_staging(&arab, &staging, dll)?;
     }

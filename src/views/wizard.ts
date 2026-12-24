@@ -1833,8 +1833,8 @@ export function mountFirstUpdatePrefsSheet(
     overlay.dir = isAr ? 'rtl' : 'ltr'
     const rollbackAvail = Boolean(summary.rollback?.available)
     const rollbackVer =
-      typeof summary.rollback?.version === 'string' && summary.rollback.version
-        ? summary.rollback.version
+      typeof summary.rollback?.sourceVersion === 'string' && summary.rollback.sourceVersion
+        ? summary.rollback.sourceVersion
         : null
     const safeCount = Math.max(0, Math.floor(Number(summary.saveFileCount) || 0))
 

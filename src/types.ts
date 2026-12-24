@@ -322,6 +322,24 @@ export interface RollbackResult {
   warnings: string[]
 }
 
+export interface ClassicSwitchOptions {
+  restoreShortcuts: boolean
+  launchNow: boolean
+}
+
+export interface ClassicSwitchResult {
+  ok: boolean
+  branch: 'previous_port' | 'compat_installed' | 'compat_downloaded'
+  portDir: string
+  portExe: string
+  sourceVersion: string | null
+  savesBackupZip: string | null
+  restoredFiles: string[]
+  shortcutsRestored: string[]
+  launched: boolean
+  warnings: string[]
+}
+
 export type GpuArch = 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
 
 export interface Hardware {

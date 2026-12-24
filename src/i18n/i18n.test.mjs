@@ -126,3 +126,96 @@ test('tHtml() preserves trusted <bdi dir="ltr" class="ltr-isolate"> and <b> mark
 
   assert.equal(mod.tHtml('missing.<script>key</script>'), 'missing.&lt;script&gt;key&lt;/script&gt;')
 })
+
+test('ovh.compat.classic* and ovh.system.whatsNewBtn have EN/AR parity, zero jargon, and ltr-isolate version wrapping', () => {
+  const classicKeys = [
+    'ovh.compat.classicTitle',
+    'ovh.compat.classicSubtitle',
+    'ovh.compat.classicBtn',
+    'ovh.compat.classicBtnDetected',
+    'ovh.compat.classicBusy',
+    'ovh.compat.classicDialogTitle',
+    'ovh.compat.classicAcceptSaves',
+    'ovh.compat.classicAcceptKeepV3',
+    'ovh.compat.classicAcceptSpace',
+    'ovh.compat.classicShortcutLabel',
+    'ovh.compat.classicCancel',
+    'ovh.compat.classicAcceptConfirm',
+    'ovh.compat.classicRetry',
+    'ovh.compat.classicFallbackLink',
+    'ovh.compat.classicFallbackGuide',
+  ]
+  const jargonTerms = [
+    'Ed25519',
+    'settings.ini',
+    'lmb.toml',
+    'cache-v06',
+    'runtime',
+    'DukkanGamesPort.exe',
+  ]
+  const bdiVersionKeys = [
+    'ovh.compat.classicTitle',
+    'ovh.compat.classicSubtitle',
+    'ovh.compat.classicBtn',
+    'ovh.compat.classicBusy',
+    'ovh.compat.classicDialogTitle',
+    'ovh.compat.classicAcceptKeepV3',
+    'ovh.compat.classicAcceptSpace',
+    'ovh.compat.classicAcceptConfirm',
+    'ovh.system.whatsNewBtn',
+  ]
+
+  for (const lang of ['en', 'ar']) {
+    mod.setLang(lang)
+
+    for (const key of [...classicKeys, 'ovh.system.whatsNewBtn']) {
+      const rendered = mod.tHtml(key, { ver: 'v0.8.0' })
+      assert.notEqual(rendered, key, `${lang} missing translation for ${key}`)
+      assert.ok(rendered.trim().length > 0, `${lang} empty translation for ${key}`)
+      assert.ok(
+        !/<bdi\s+dir="ltr">/.test(rendered),
+        `${lang} ${key} has bare <bdi dir="ltr"> without class="ltr-isolate"`,
+      )
+    }
+
+    for (const key of classicKeys) {
+      const text = mod.tText(key, { ver: 'v0.8.0' })
+      for (const jargon of jargonTerms) {
+        assert.ok(
+          !text.toLowerCase().includes(jargon.toLowerCase()),
+          `${lang} ${key} must not contain jargon "${jargon}"`,
+        )
+      }
+    }
+
+    for (const key of bdiVersionKeys) {
+      const rendered = mod.tHtml(key)
+      assert.ok(
+        rendered.includes('<bdi dir="ltr" class="ltr-isolate">'),
+        `${lang} ${key} missing <bdi dir="ltr" class="ltr-isolate"> wrapping`,
+      )
+    }
+
+    const detected = mod.tHtml('ovh.compat.classicBtnDetected', { ver: 'v0.8.0' })
+    assert.ok(
+      detected.includes('<bdi dir="ltr" class="ltr-isolate">v0.8.0</bdi>'),
+      `${lang} classicBtnDetected must wrap {ver} in ltr-isolate`,
+    )
+
+    const space = mod.tHtml('ovh.compat.classicAcceptSpace')
+    assert.ok(
+      space.includes('<bdi dir="ltr" class="ltr-isolate">~650 MB</bdi>'),
+      `${lang} classicAcceptSpace must wrap ~650 MB in ltr-isolate`,
+    )
+    assert.ok(
+      space.includes('<bdi dir="ltr" class="ltr-isolate">~3.5–4 GB</bdi>'),
+      `${lang} classicAcceptSpace must wrap ~3.5–4 GB in ltr-isolate`,
+    )
+
+    const whatsNew = mod.tHtml('ovh.system.whatsNewBtn')
+    assert.ok(
+      whatsNew.includes('<bdi dir="ltr" class="ltr-isolate">v3.1.0</bdi>'),
+      `${lang} whatsNewBtn must wrap v3.1.0 in ltr-isolate`,
+    )
+  }
+})

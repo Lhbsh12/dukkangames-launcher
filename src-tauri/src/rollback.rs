@@ -67,6 +67,67 @@ pub struct RollbackResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClassicSwitchOptions {
+    pub restore_shortcuts: bool,
+    pub launch_now: bool,
+}
+
+impl Default for ClassicSwitchOptions {
+    fn default() -> Self {
+        Self {
+            restore_shortcuts: false,
+            launch_now: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassicSwitchResult {
+    pub ok: bool,
+    pub branch: String,
+    pub port_dir: String,
+    pub port_exe: String,
+    pub source_version: Option<String>,
+    pub saves_backup_zip: Option<String>,
+    pub restored_files: Vec<String>,
+    pub shortcuts_restored: Vec<String>,
+    pub launched: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClassicSwitchBranch {
+    PreviousPort,
+    CompatInstalled,
+    CompatDownloaded,
+}
+
+impl ClassicSwitchBranch {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreviousPort => "previous_port",
+            Self::CompatInstalled => "compat_installed",
+            Self::CompatDownloaded => "compat_downloaded",
+        }
+    }
+}
+
+pub const LEGACY_COMPAT_MIN_FREE_BYTES: u64 = 4_800_000_000;
+
+/// Selects which Classic Port branch to use for 1-click "Use Both" switching.
+pub fn decide_classic_switch_branch(base: &Path, config: &Config) -> ClassicSwitchBranch {
+    if inspect_previous_port_rollback(base, config).available {
+        return ClassicSwitchBranch::PreviousPort;
+    }
+    if inspect_legacy_compat_v080(base, config).installed {
+        return ClassicSwitchBranch::CompatInstalled;
+    }
+    ClassicSwitchBranch::CompatDownloaded
+}
+
 fn read_json_strip_bom(path: &Path) -> Option<serde_json::Value> {
     let raw = fs::read(path).ok()?;
     let stripped = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
@@ -346,12 +407,21 @@ fn newest_file_mtime(dir: &Path, depth: usize) -> Option<SystemTime> {
 }
 
 fn choose_active_saves_dir(base: &Path, config: &Config, port_dir: &Path) -> PathBuf {
-    let candidates = [
+    let mut candidates = vec![
         config.paths.data_dir.clone(),
         base.join("data"),
         port_dir.join("data"),
         config.paths.game_dir.join("data"),
     ];
+    if let Some(gta_root) = config
+        .paths
+        .game_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        candidates.push(gta_root.join(LEGACY_COMPAT_DIR_NAME).join("data"));
+        candidates.push(gta_root.join("DukkanGames Port").join("data"));
+    }
     let mut best: Option<(PathBuf, Option<SystemTime>)> = None;
     let mut seen = std::collections::HashSet::new();
     for dir in candidates {
@@ -400,11 +470,32 @@ fn copy_if_missing_safe(src: &Path, dst: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn ensure_v3_onboarding_preserved(base: &Path, config: &Config) {
+    if !config.onboarding_completed {
+        return;
+    }
+    let v3_cfg = base.join("launcher-config.json");
+    if !v3_cfg.is_file() || storage::is_reparse_point(&v3_cfg) {
+        return;
+    }
+    if let Some(mut val) = read_json_strip_bom(&v3_cfg)
+        && let Some(obj) = val.as_object_mut()
+        && obj.get("onboardingCompleted").and_then(|v| v.as_bool()) != Some(true)
+    {
+        obj.insert("onboardingCompleted".to_owned(), serde_json::Value::Bool(true));
+        if let Ok(mut encoded) = serde_json::to_vec_pretty(&val) {
+            encoded.push(b'\n');
+            let _ = atomic_write_bytes(&v3_cfg, &encoded);
+        }
+    }
+}
+
 fn update_port_launcher_config_safely(
     base: &Path,
     config: &Config,
     port_dir: &Path,
     latest_data_dir: &Path,
+    is_compat: bool,
 ) -> Result<Option<String>> {
     let dest_cfg = port_dir.join("launcher-config.json");
     let backup_cfg = base.join("pre-v3-backup").join("launcher-config.json");
@@ -468,6 +559,13 @@ fn update_port_launcher_config_safely(
             paths_obj.insert(
                 "gameDir".to_owned(),
                 serde_json::Value::String(clean_display_path(&config.paths.game_dir)),
+            );
+        }
+        if is_compat {
+            let compat_cache = port_dir.join("cache-v06");
+            paths_obj.insert(
+                "cacheDir".to_owned(),
+                serde_json::Value::String(clean_display_path(&compat_cache)),
             );
         }
         // Always ensure newer saves are never masked by an older or empty dataDir.
@@ -548,71 +646,19 @@ where
     let mut warnings: Vec<String> = Vec::new();
     let mut restored_files: Vec<String> = Vec::new();
 
-    // 1. Protect latest saves FIRST (mirror to SavesVault + timestamped ZIP backup).
-    let latest_data_dir = choose_active_saves_dir(base, config, &port_dir);
-    let mut saves_backup_zip = None;
-    if pcsetup::has_saved_game_data(&latest_data_dir) {
-        if let Err(err) = pcsetup::sync_saves_to_vault(&latest_data_dir) {
-            warnings.push(format!("SavesVault sync note: {err:#}"));
-        }
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let backup_zip = base
-            .join("save-backups")
-            .join(format!("pre-rollback-{ts}.zip"));
-        pcsetup::backup_saves_zip(&latest_data_dir, &backup_zip)
-            .context("Backing up your current saves before rollback")?;
-        saves_backup_zip = Some(clean_display_path(&backup_zip));
-    }
-
-    // 2. Restore pre-v3 config safely without overwriting newer saves or Game Files\bindings.ini.
-    if let Some(label) =
-        update_port_launcher_config_safely(base, config, &port_dir, &latest_data_dir)?
-    {
-        restored_files.push(label);
-    }
-
-    let backup_dir = base.join("pre-v3-backup");
-    if backup_dir.is_dir() && !storage::has_reparse_component(&backup_dir) {
-        for fname in [
-            "bindings.ini",
-            "controls.ini",
-            "shader-prep-receipt.json",
-            "shader-prep-receipt-v07.json",
-        ] {
-            if copy_if_missing_safe(&backup_dir.join(fname), &port_dir.join(fname))? {
-                restored_files.push(fname.to_owned());
-            }
-        }
-    }
-
-    if copy_if_missing_safe(
-        &base.join("activation-receipt.json"),
-        &port_dir.join("activation-receipt.json"),
-    )? {
-        restored_files.push("activation-receipt.json".to_owned());
-    }
-
-    // 3. Optionally repoint Desktop & Start Menu shortcuts back to DukkanGamesPort.exe.
-    let shortcuts_restored = if opts.restore_shortcuts {
-        let icon = crate::installer::ensure_game_icon_extracted(base).unwrap_or_else(|_| port_exe.clone());
-        match restore_shortcuts_fn(&port_exe, &icon) {
-            Ok(list) => {
-                // Prevent a later v3 boot from silently overwriting the user's rolled-back shortcut.
-                if !list.is_empty() {
-                    let _ = atomic_write_bytes(&base.join(GTA_SHORTCUT_MARKER), b"1\n");
-                }
-                list
-            }
-            Err(err) => {
-                warnings.push(format!("Shortcut update note: {err:#}"));
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
+    let prep = prepare_classic_port_launch(
+        base,
+        config,
+        &port_dir,
+        &port_exe,
+        false,
+        opts.restore_shortcuts,
+        restore_shortcuts_fn,
+    )?;
+    let saves_backup_zip = prep.saves_backup_zip;
+    restored_files.extend(prep.restored_files);
+    warnings.extend(prep.warnings);
+    let shortcuts_restored = prep.shortcuts_restored;
 
     // 4. Optionally spawn DukkanGamesPort.exe with a clean environment.
     let launched = if opts.launch_now {
@@ -787,17 +833,129 @@ pub fn default_legacy_compat_dir(base: &Path, config: &Config) -> PathBuf {
         .join(LEGACY_COMPAT_DIR_NAME)
 }
 
-fn find_legacy_compat_exe(dir: &Path) -> Option<PathBuf> {
+pub fn inspect_legacy_compat_exes(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     if !dir.is_dir() || storage::has_reparse_component(dir) {
         return None;
     }
-    for name in [PORT_EXE_NAME, ENGINE_EXE_NAME] {
-        let candidate = dir.join(name);
-        if candidate.is_file() && !storage::is_reparse_point(&candidate) {
-            return Some(candidate);
-        }
+    if is_v3_engine_meta_present(dir) {
+        return None;
+    }
+    let port_exe = dir.join(PORT_EXE_NAME);
+    let engine_exe = dir.join(ENGINE_EXE_NAME);
+    if port_exe.is_file()
+        && !storage::is_reparse_point(&port_exe)
+        && engine_exe.is_file()
+        && !storage::is_reparse_point(&engine_exe)
+    {
+        return Some((port_exe, engine_exe));
     }
     None
+}
+
+fn find_legacy_compat_exe(dir: &Path) -> Option<PathBuf> {
+    inspect_legacy_compat_exes(dir).map(|(port_exe, _engine_exe)| port_exe)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClassicLaunchPrepResult {
+    pub saves_backup_zip: Option<String>,
+    pub restored_files: Vec<String>,
+    pub shortcuts_restored: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Unified safe pre-launch preparation for any Classic Port launch (`previous_port`,
+/// `compat_installed`, `compat_downloaded`).
+pub fn prepare_classic_port_launch<FShort>(
+    base: &Path,
+    config: &Config,
+    port_dir: &Path,
+    port_exe: &Path,
+    is_compat: bool,
+    restore_shortcuts: bool,
+    restore_shortcuts_fn: FShort,
+) -> Result<ClassicLaunchPrepResult>
+where
+    FShort: FnOnce(&Path, &Path) -> Result<Vec<String>>,
+{
+    let mut warnings: Vec<String> = Vec::new();
+    let mut restored_files: Vec<String> = Vec::new();
+
+    // 1. Protect latest saves FIRST (mirror to SavesVault + timestamped ZIP backup).
+    let latest_data_dir = choose_active_saves_dir(base, config, port_dir);
+    let mut saves_backup_zip = None;
+    if pcsetup::has_saved_game_data(&latest_data_dir) {
+        if let Err(err) = pcsetup::sync_saves_to_vault(&latest_data_dir) {
+            warnings.push(format!("SavesVault sync note: {err:#}"));
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let backup_zip = base
+            .join("save-backups")
+            .join(format!("pre-rollback-{ts}.zip"));
+        pcsetup::backup_saves_zip(&latest_data_dir, &backup_zip)
+            .context("Backing up your current saves before switching to Classic Port")?;
+        saves_backup_zip = Some(clean_display_path(&backup_zip));
+    }
+
+    // 2. Write/update target launcher-config.json safely without overwriting Game Files\bindings.ini.
+    if let Some(label) =
+        update_port_launcher_config_safely(base, config, port_dir, &latest_data_dir, is_compat)?
+    {
+        restored_files.push(label);
+    }
+
+    // 3. Ensure v3's own launcher-config.json keeps onboardingCompleted = true.
+    ensure_v3_onboarding_preserved(base, config);
+
+    // 4. Copy receipt / binding / shader receipt files IF MISSING ONLY.
+    let backup_dir = base.join("pre-v3-backup");
+    if backup_dir.is_dir() && !storage::has_reparse_component(&backup_dir) {
+        for fname in [
+            "bindings.ini",
+            "controls.ini",
+            "shader-prep-receipt.json",
+            "shader-prep-receipt-v07.json",
+        ] {
+            if copy_if_missing_safe(&backup_dir.join(fname), &port_dir.join(fname))? {
+                restored_files.push(fname.to_owned());
+            }
+        }
+    }
+    if copy_if_missing_safe(
+        &base.join("activation-receipt.json"),
+        &port_dir.join("activation-receipt.json"),
+    )? {
+        restored_files.push("activation-receipt.json".to_owned());
+    }
+
+    // 5. Optionally repoint Desktop & Start Menu shortcuts to target DukkanGamesPort.exe.
+    let shortcuts_restored = if restore_shortcuts {
+        let icon =
+            crate::installer::ensure_game_icon_extracted(base).unwrap_or_else(|_| port_exe.to_path_buf());
+        match restore_shortcuts_fn(port_exe, &icon) {
+            Ok(list) => {
+                if !list.is_empty() {
+                    let _ = atomic_write_bytes(&base.join(GTA_SHORTCUT_MARKER), b"1\n");
+                }
+                list
+            }
+            Err(err) => {
+                warnings.push(format!("Shortcut update note: {err:#}"));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    Ok(ClassicLaunchPrepResult {
+        saves_backup_zip,
+        restored_files,
+        shortcuts_restored,
+        warnings,
+    })
 }
 
 /// Inspects the side-by-side `DukkanGames Port v0.8` compatibility folder (read-only).
@@ -1014,6 +1172,9 @@ pub fn download_and_install_legacy_compat_from_base_url_with_progress(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_legacy_compat_dir(base, config));
     validate_legacy_compat_dest(&dest_dir, base, config)?;
+    if dest_override.is_none() {
+        check_legacy_compat_free_space(&dest_dir)?;
+    }
 
     let tmp = tempfile::Builder::new()
         .prefix("dukkan-legacy-v080-")
@@ -1170,6 +1331,11 @@ pub fn download_and_install_legacy_compat_from_base_url_with_progress(
         dest_dir.display()
     );
     if dest_dir.exists() {
+        if let Some(running) = running_exe_in_dir(&dest_dir) {
+            bail!(
+                "Close the running Classic Port executable ({running}) before updating Legacy Compatibility v0.8.0."
+            );
+        }
         let old_dir = parent_dir.join(format!(".dukkan-legacy-v080-old-{pid}-{stamp}"));
         ensure!(
             !old_dir.exists(),
@@ -1311,11 +1477,116 @@ pub fn download_and_install_legacy_compat_v080(
     download_and_install_legacy_compat_v080_with_progress(base, config, &|_| {})
 }
 
+pub fn check_legacy_compat_free_space(dest_dir: &Path) -> Result<()> {
+    if let Some(free) = pcsetup::free_bytes(dest_dir)
+        && free < LEGACY_COMPAT_MIN_FREE_BYTES
+    {
+        let need_gb = LEGACY_COMPAT_MIN_FREE_BYTES as f64 / 1_000_000_000.0;
+        let free_gb = free as f64 / 1_000_000_000.0;
+        let drive = pcsetup::drive_label(dest_dir);
+        bail!(
+            "Not enough free space on {drive} for Legacy Compatibility v0.8.0 (need {need_gb:.1} GB free, found {free_gb:.1} GB). Free up space on that drive and try again."
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn running_exe_in_dir(dir: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+    };
+    use windows::core::PWSTR;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let dir_key = norm_key(dir);
+    if dir_key.is_empty() {
+        return None;
+    }
+    let tasklist_path = std::env::var_os("SystemRoot")
+        .map(|root| std::path::PathBuf::from(root).join("System32").join("tasklist.exe"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let fallback = std::path::PathBuf::from(r"C:\Windows\System32\tasklist.exe");
+            fallback.is_file().then_some(fallback)
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("tasklist.exe"));
+    let output = std::process::Command::new(tasklist_path)
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let mut cols = line.split("\",\"");
+        let Some(raw_name) = cols.next() else {
+            continue;
+        };
+        let name = raw_name.trim_matches('"');
+        if !name.eq_ignore_ascii_case(PORT_EXE_NAME)
+            && !name.eq_ignore_ascii_case(ENGINE_EXE_NAME)
+        {
+            continue;
+        }
+        let Some(raw_pid) = cols.next() else {
+            continue;
+        };
+        let Ok(pid) = raw_pid.trim_matches('"').parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let image_path = unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                continue;
+            };
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(handle);
+            if ok && len > 0 {
+                Some(String::from_utf16_lossy(&buf[..len as usize]))
+            } else {
+                None
+            }
+        };
+        if let Some(full) = image_path {
+            let exe_key = norm_key(Path::new(&full));
+            if exe_key.starts_with(&format!("{dir_key}\\")) {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn running_exe_in_dir(_dir: &Path) -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn make_signed_fixture(entry_name: &str, entry_bytes: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]) {
+    fn make_signed_fixture_files(
+        files: &[(&str, &[u8])],
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]) {
         use ring::rand::SystemRandom;
         use ring::signature::{Ed25519KeyPair, KeyPair};
         use sha2::{Digest, Sha256};
@@ -1325,8 +1596,10 @@ mod tests {
         {
             let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
             let opts = zip::write::SimpleFileOptions::default();
-            zw.start_file(entry_name, opts).unwrap();
-            zw.write_all(entry_bytes).unwrap();
+            for (name, bytes) in files {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(bytes).unwrap();
+            }
             zw.finish().unwrap();
         }
         let hash_hex = hex::encode(Sha256::digest(&zip_buf));
@@ -1341,6 +1614,17 @@ mod tests {
         let pubkey: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
         let sig = kp.sign(&sums).as_ref().to_vec();
         (sums, sig, zip_buf, pubkey)
+    }
+
+    fn make_signed_fixture(entry_name: &str, entry_bytes: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]) {
+        if entry_name == PORT_EXE_NAME {
+            make_signed_fixture_files(&[
+                (PORT_EXE_NAME, entry_bytes),
+                (ENGINE_EXE_NAME, b"MZ-legacy-engine"),
+            ])
+        } else {
+            make_signed_fixture_files(&[(entry_name, entry_bytes)])
+        }
     }
 
     fn spawn_mock_release_server(
@@ -2002,5 +2286,132 @@ mod tests {
         assert!(res.ok);
         let live = read_json_strip_bom(&legacy.join("launcher-config.json")).unwrap();
         assert_eq!(live["customFlag"].as_str(), Some("user-live-edit"));
+    }
+
+    #[test]
+    fn inspect_legacy_compat_requires_both_exes_and_rejects_v3_meta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("v3-base");
+        fs::create_dir_all(&base).unwrap();
+        let game = seed_game_dir(tmp.path());
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+
+        let compat = default_legacy_compat_dir(&base, &cfg);
+        fs::create_dir_all(&compat).unwrap();
+
+        // Only DukkanGamesPort.exe -> rejected.
+        fs::write(compat.join(PORT_EXE_NAME), b"MZ-port").unwrap();
+        assert!(!inspect_legacy_compat_v080(&base, &cfg).installed);
+
+        // Only DukkanGamesEngine.exe -> rejected.
+        fs::remove_file(compat.join(PORT_EXE_NAME)).unwrap();
+        fs::write(compat.join(ENGINE_EXE_NAME), b"MZ-engine").unwrap();
+        assert!(!inspect_legacy_compat_v080(&base, &cfg).installed);
+
+        // Both exes present -> accepted.
+        fs::write(compat.join(PORT_EXE_NAME), b"MZ-port").unwrap();
+        assert!(inspect_legacy_compat_v080(&base, &cfg).installed);
+
+        // v3 engine-meta.json with cache_dir = cache-v08 -> rejected.
+        fs::write(
+            compat.join(ENGINE_META_FILE),
+            r#"{"version":"3.1.0","cache_dir":"cache-v08","sha256":"abcd"}"#,
+        )
+        .unwrap();
+        assert!(!inspect_legacy_compat_v080(&base, &cfg).installed);
+    }
+
+    #[test]
+    fn choose_active_saves_dir_picks_newest_in_sibling_compat_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("v3-base");
+        let game = seed_game_dir(tmp.path());
+        let port = tmp.path().join("GTA 6").join("DukkanGames Port");
+        let compat = tmp.path().join("GTA 6").join(LEGACY_COMPAT_DIR_NAME);
+
+        let old_saves = base.join("data").join("7952987A").join("saves").join("slot1");
+        let compat_saves = compat.join("data").join("7952987A").join("saves").join("slot1");
+        fs::create_dir_all(&old_saves).unwrap();
+        fs::create_dir_all(&compat_saves).unwrap();
+        fs::write(old_saves.join("save.dat"), b"older-v3").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        fs::write(compat_saves.join("save.dat"), b"newer-compat").unwrap();
+
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game;
+        cfg.paths.data_dir = base.join("data");
+        let chosen = choose_active_saves_dir(&base, &cfg, &port);
+        assert_eq!(norm_key(&chosen), norm_key(&compat.join("data")));
+    }
+
+    #[test]
+    fn prepare_classic_port_launch_respects_shortcut_marker_onboarding_and_cache_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("v3-base");
+        fs::create_dir_all(base.join("cache-v08")).unwrap();
+        fs::create_dir_all(base.join("classic-backup")).unwrap();
+        fs::write(base.join("cache-v08/keep.bin"), b"keep-v08").unwrap();
+        fs::write(base.join("classic-backup/keep.txt"), b"keep-classic").unwrap();
+
+        let game = seed_game_dir(tmp.path());
+        let compat = tmp.path().join("GTA 6").join(LEGACY_COMPAT_DIR_NAME);
+        seed_legacy_port(&compat);
+
+        let mut cfg = Config::initial(&base);
+        cfg.paths.game_dir = game.clone();
+        cfg.paths.cache_dir = base.join("cache-v08");
+        cfg.onboarding_completed = true;
+        cfg.save(&base).unwrap();
+
+        // restore_shortcuts = false, is_compat = false:
+        // must NOT write gta-shortcut-ensured.v1 and must NOT force cacheDir = cache-v06.
+        prepare_classic_port_launch(
+            &base,
+            &cfg,
+            &compat,
+            &compat.join(PORT_EXE_NAME),
+            false,
+            false,
+            |_, _| Ok(vec!["Desktop\\Grand Theft Auto VI.lnk".to_owned()]),
+        )
+        .unwrap();
+        assert!(!base.join(GTA_SHORTCUT_MARKER).exists());
+        let cfg_non_compat = read_json_strip_bom(&compat.join("launcher-config.json")).unwrap();
+        assert!(cfg_non_compat["paths"].get("cacheDir").is_none());
+
+        // restore_shortcuts = true, is_compat = true:
+        // MUST write gta-shortcut-ensured.v1, set cacheDir = <dest>\cache-v06,
+        // preserve onboardingCompleted = true in v3 config, and leave protected files untouched.
+        prepare_classic_port_launch(
+            &base,
+            &cfg,
+            &compat,
+            &compat.join(PORT_EXE_NAME),
+            true,
+            true,
+            |_, _| Ok(vec!["Desktop\\Grand Theft Auto VI.lnk".to_owned()]),
+        )
+        .unwrap();
+        assert!(base.join(GTA_SHORTCUT_MARKER).is_file());
+        let cfg_compat = read_json_strip_bom(&compat.join("launcher-config.json")).unwrap();
+        assert_eq!(
+            norm_key(Path::new(cfg_compat["paths"]["cacheDir"].as_str().unwrap())),
+            norm_key(&compat.join("cache-v06"))
+        );
+
+        let v3_cfg = read_json_strip_bom(&base.join("launcher-config.json")).unwrap();
+        assert_eq!(v3_cfg["onboardingCompleted"].as_bool(), Some(true));
+        assert_eq!(fs::read(game.join("bindings.ini")).unwrap(), b"[keys]\njump = Space\n");
+        assert_eq!(fs::read(base.join("cache-v08/keep.bin")).unwrap(), b"keep-v08");
+        assert_eq!(fs::read(base.join("classic-backup/keep.txt")).unwrap(), b"keep-classic");
+    }
+
+    #[test]
+    fn classic_switch_options_partial_json_defaults_launch_now_true() {
+        let opts: ClassicSwitchOptions =
+            serde_json::from_str(r#"{"restoreShortcuts":true}"#).unwrap();
+        assert!(opts.restore_shortcuts);
+        assert!(opts.launch_now);
     }
 }
