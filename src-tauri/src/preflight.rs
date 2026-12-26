@@ -13,7 +13,19 @@ pub const NVIDIA_DRIVER_DOWNLOAD_URL: &str = "https://www.nvidia.com/en-us/gefor
 pub const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
 pub const MAX_DISK_HEADROOM_BYTES: u64 = 24 * 1024 * 1024 * 1024; // 24 GiB cap
 pub const RESUME_MIN_DISK_HEADROOM_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12 GiB floor for Cohort D resume
+pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+pub const CACHE_V08_RESERVE_BYTES: u64 = 6 * GIB_BYTES;
+pub const PORT_DIR_RESERVE_BYTES: u64 = 2 * GIB_BYTES;
+pub const EXTRA_INSTALL_RESERVE_BYTES: u64 = CACHE_V08_RESERVE_BYTES + PORT_DIR_RESERVE_BYTES; // 8 GiB
 const MAX_VCPP_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+pub fn extra_install_reserve_for_size(total_bytes: u64) -> u64 {
+    if total_bytes >= GIB_BYTES {
+        EXTRA_INSTALL_RESERVE_BYTES
+    } else {
+        0
+    }
+}
 
 pub trait FilesystemChecker: Send + Sync {
     fn filesystem_name(&self, path: &Path) -> Result<String>;
@@ -528,7 +540,9 @@ pub struct PreflightReport {
 }
 
 pub fn required_space_with_headroom_cap(total_bytes: u64, headroom_cap_bytes: u64) -> u64 {
-    total_bytes.saturating_add(total_bytes.div_ceil(10).min(headroom_cap_bytes))
+    total_bytes
+        .saturating_add(total_bytes.div_ceil(10).min(headroom_cap_bytes))
+        .saturating_add(extra_install_reserve_for_size(total_bytes))
 }
 
 pub fn required_space_with_headroom(total_bytes: u64) -> u64 {
@@ -2150,15 +2164,16 @@ mod tests {
     #[test]
     fn disk_gate_caps_headroom_at_twenty_four_gib_and_accounts_for_journal_bytes() {
         // 209 GiB manifest gets +24 GiB headroom for fresh installs (capped from +20.9 GiB at 240+ GiB)
+        // plus shared 8 GiB reserve (6 GiB cache + 2 GiB port dir) for installs >= 1 GiB.
         let gib = 1024u64 * 1024 * 1024;
-        assert_eq!(required_space_with_headroom(260 * gib), (260 + 24) * gib);
+        assert_eq!(required_space_with_headroom(260 * gib), (260 + 24 + 8) * gib);
         assert_eq!(
             remaining_space_needed_with_cap(260 * gib, 100 * gib, RESUME_MIN_DISK_HEADROOM_BYTES),
-            (160 + 12) * gib
+            (160 + 12 + 8) * gib
         );
         assert_eq!(
             remaining_space_needed_with_cap(260 * gib, 100 * gib, MAX_DISK_HEADROOM_BYTES),
-            (160 + 24) * gib
+            (160 + 24 + 8) * gib
         );
 
         // total = 1000 -> required = 1100

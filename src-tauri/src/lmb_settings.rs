@@ -1611,6 +1611,119 @@ pub fn migrate_legacy_settings_ini_once(
     Ok(true)
 }
 
+/// Returns `true` when `raw` identifies a 6 GB-class preset, tier, or profile that
+/// intentionally pins `stream_budget = 2880` and `low_memory = "on"`.
+pub(crate) fn is_6gb_tier_or_preset(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "ultra_low_6gb"
+            | "6gb-weak-cpu"
+            | "6gb-vram"
+            | "6gb_vram"
+            | "6gb"
+            | "low-pc"
+            | "low_pc"
+            | "low-end"
+            | "low"
+    )
+}
+
+/// Returns `true` when detected GPU VRAM meets the 8 GB+ tier threshold (`>= 7.5 GiB`).
+pub fn has_8gb_plus_vram(hw: &Hardware) -> bool {
+    hw.vram_bytes
+        .is_some_and(|bytes| (bytes as f64 / (1u64 << 30) as f64) >= crate::pcsetup::LOW_VRAM_GB)
+}
+
+/// Repairs a stale/throttled 8 GB `lmb.toml` (`stream_budget == 2880` and `low_memory == "on"`)
+/// to `stream_budget = 3600` and `low_memory = "auto"` ONLY when:
+/// - VRAM `>= 7.5 GiB`
+/// - System RAM `> 16_384 MiB`
+/// - `hardware_tier`, `active_profile`, `auto_tune_mode`, `meta.profile`, and the detected
+///   active preset are NOT `ultra_low_6gb` / `6gb-weak-cpu` (never clobbering intentional 6 GB
+///   presets or benchmarks).
+///
+/// Returns `true` if `doc` was modified.
+pub fn repair_stale_8gb_memory_in_doc_for_ram(
+    doc: &mut LmbDoc,
+    hw: &Hardware,
+    ram_mib: u64,
+    hardware_tier: &str,
+    active_profile: Option<&str>,
+    auto_tune_mode: &str,
+) -> bool {
+    if !has_8gb_plus_vram(hw) || ram_mib <= LOW_RAM_LIMIT_MIB {
+        return false;
+    }
+    if is_6gb_tier_or_preset(hardware_tier)
+        || active_profile.is_some_and(is_6gb_tier_or_preset)
+        || is_6gb_tier_or_preset(auto_tune_mode)
+    {
+        return false;
+    }
+    if doc
+        .get("meta", "profile")
+        .and_then(LmbValue::scalar_text)
+        .is_some_and(|v| is_6gb_tier_or_preset(&v))
+    {
+        return false;
+    }
+    let stream_is_2880 = doc
+        .get("graphics", "stream_budget")
+        .and_then(LmbValue::scalar_text)
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        == Some(ULTRA_LOW_6GB_STREAM_BUDGET);
+    let low_mem_is_on = doc
+        .get("graphics", "low_memory")
+        .and_then(LmbValue::scalar_text)
+        .is_some_and(|v| {
+            v.trim().eq_ignore_ascii_case("on") || parse_tolerant_bool(&v) == Some(true)
+        });
+    if !(stream_is_2880 && low_mem_is_on) {
+        return false;
+    }
+    if detect_active_preset_with_overlay_for_ram(doc, hw, ram_mib) == ULTRA_LOW_6GB_ID {
+        return false;
+    }
+    doc.set("graphics", "stream_budget", LmbValue::Int(3600));
+    doc.set("graphics", "low_memory", "auto");
+    true
+}
+
+/// Atomically repairs a stale/throttled `lmb.toml` on disk when eligible for 8 GB+ VRAM &
+/// >16 GiB RAM systems, returning `Ok(true)` if `lmb.toml` was updated.
+pub fn repair_stale_8gb_memory_settings(
+    port_root: &Path,
+    hw: &Hardware,
+    hardware_tier: &str,
+    active_profile: Option<&str>,
+    auto_tune_mode: &str,
+    is_engine_running: bool,
+) -> Result<bool> {
+    let _guard = lock_io();
+    let path = lmb_toml_path(port_root);
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let lock = probe_lmb_lock(port_root, is_engine_running);
+    if lock.locked {
+        return Ok(false);
+    }
+    let mut doc = load_doc(port_root)?;
+    if !repair_stale_8gb_memory_in_doc_for_ram(
+        &mut doc,
+        hw,
+        total_ram_mib(),
+        hardware_tier,
+        active_profile,
+        auto_tune_mode,
+    ) {
+        return Ok(false);
+    }
+    save_doc_atomic(&path, &doc)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2655,5 +2768,179 @@ mod tests {
             detect_active_preset_with_overlay_for_ram(&bad_bool_doc, &rtx3070, 16_384),
             "custom"
         );
+    }
+
+    #[test]
+    fn stale_8gb_memory_settings_repaired_on_8gb_vram_32gb_ram_when_not_6gb_preset() {
+        let mut hw_8gb = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+        // Simulate real Windows DXGI reported VRAM (~7.8 GiB >= 7.5 GiB).
+        hw_8gb.vram_bytes = Some((78u64 * (1 << 30)) / 10);
+
+        let mut doc = LmbDoc::new();
+        apply_preset_to_doc_for_ram(&mut doc, "low_spec_8gb", &hw_8gb, 16_384).unwrap();
+        doc.set("graphics", "stream_budget", LmbValue::Int(2880));
+        doc.set("graphics", "low_memory", "on");
+
+        // 16 GiB RAM must NOT trigger repair.
+        assert!(!repair_stale_8gb_memory_in_doc_for_ram(
+            &mut doc,
+            &hw_8gb,
+            16_384,
+            "low_spec_8gb",
+            Some("optimized-rtx-20-30"),
+            "profile",
+        ));
+        assert_eq!(
+            doc.get("graphics", "stream_budget")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("2880")
+        );
+
+        // 6 GB VRAM (< 7.5 GiB) must NOT trigger repair even on 32 GiB RAM.
+        let hw_6gb = sample_hw(
+            "NVIDIA GeForce GTX 1660 Super",
+            "turing",
+            6,
+            "Intel Core i5-12400F",
+            12,
+        );
+        assert!(!repair_stale_8gb_memory_in_doc_for_ram(
+            &mut doc,
+            &hw_6gb,
+            32_768,
+            "low_spec_8gb",
+            Some("optimized-rtx-20-30"),
+            "profile",
+        ));
+
+        // 8 GB (>= 7.5 GiB) + 32 GiB RAM + non-6GB tier repairs to 3600 + auto.
+        let repaired = repair_stale_8gb_memory_in_doc_for_ram(
+            &mut doc,
+            &hw_8gb,
+            32_768,
+            "low_spec_8gb",
+            Some("optimized-rtx-20-30"),
+            "profile",
+        );
+        assert!(repaired);
+        assert_eq!(
+            doc.get("graphics", "stream_budget")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("3600")
+        );
+        assert_eq!(
+            doc.get("graphics", "low_memory")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("auto")
+        );
+        assert!(!is_low_memory_for_ram(&doc, 32_768));
+        // Visual quality keys remain untouched.
+        assert_eq!(
+            doc.get("raw_block", "texture_quality")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("high")
+        );
+
+        // Re-running repair is idempotent.
+        assert!(!repair_stale_8gb_memory_in_doc_for_ram(
+            &mut doc,
+            &hw_8gb,
+            32_768,
+            "low_spec_8gb",
+            Some("optimized-rtx-20-30"),
+            "profile",
+        ));
+    }
+
+    #[test]
+    fn ultra_low_6gb_and_6gb_tiers_are_never_clobbered_by_8gb_repair() {
+        let dir = tempdir().unwrap();
+        let hw_8gb = sample_hw(
+            "NVIDIA GeForce RTX 3070",
+            "ampere",
+            8,
+            "Intel Core i5-14400F",
+            16,
+        );
+        // Even if ultra_low_6gb is explicitly applied on an 8 GB + 32 GB machine,
+        // repair MUST preserve stream_budget=2880 and low_memory="on".
+        apply_preset(dir.path(), ULTRA_LOW_6GB_ID, &hw_8gb, false).unwrap();
+        let mut ultra_doc = load_doc(dir.path()).unwrap();
+        assert!(!repair_stale_8gb_memory_in_doc_for_ram(
+            &mut ultra_doc,
+            &hw_8gb,
+            32_768,
+            "low_spec_8gb",
+            Some("optimized-rtx-20-30"),
+            "auto",
+        ));
+        assert_eq!(
+            ultra_doc
+                .get("graphics", "stream_budget")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("2880")
+        );
+        assert_eq!(
+            ultra_doc
+                .get("graphics", "low_memory")
+                .and_then(LmbValue::scalar_text)
+                .as_deref(),
+            Some("on")
+        );
+        assert_eq!(
+            detect_active_preset_with_overlay_for_ram(&ultra_doc, &hw_8gb, 32_768),
+            ULTRA_LOW_6GB_ID
+        );
+
+        // Explicit 6 GB hardware_tier / active_profile / auto_tune_mode also block repair.
+        let mut custom_doc = LmbDoc::new();
+        apply_preset_to_doc_for_ram(&mut custom_doc, "low_spec_8gb", &hw_8gb, 16_384).unwrap();
+        custom_doc.set("graphics", "stream_budget", LmbValue::Int(2880));
+        custom_doc.set("graphics", "low_memory", "on");
+
+        for (tier, prof, tune) in [
+            ("ultra_low_6gb", None, "auto"),
+            ("6gb-weak-cpu", None, "auto"),
+            ("low_spec_8gb", Some("6gb-weak-cpu"), "auto"),
+            ("low_spec_8gb", Some("ultra_low_6gb"), "auto"),
+            ("low_spec_8gb", None, "6gb-weak-cpu"),
+        ] {
+            assert!(
+                !repair_stale_8gb_memory_in_doc_for_ram(
+                    &mut custom_doc,
+                    &hw_8gb,
+                    32_768,
+                    tier,
+                    prof,
+                    tune,
+                ),
+                "tier={tier} prof={prof:?} tune={tune}"
+            );
+            assert_eq!(
+                custom_doc
+                    .get("graphics", "stream_budget")
+                    .and_then(LmbValue::scalar_text)
+                    .as_deref(),
+                Some("2880")
+            );
+            assert_eq!(
+                custom_doc
+                    .get("graphics", "low_memory")
+                    .and_then(LmbValue::scalar_text)
+                    .as_deref(),
+                Some("on")
+            );
+        }
     }
 }

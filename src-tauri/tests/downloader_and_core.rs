@@ -2574,3 +2574,129 @@ async fn slow_multi_chunk_enters_host_fallback_without_repeating_aborts() {
     assert_eq!(defaults.max_concurrency, 8);
     assert_eq!(defaults.slow_chunk_min_bps, 128 * 1024);
 }
+
+#[tokio::test]
+async fn verify_or_repair_preserves_custom_bindings_ini_while_repairing_other_files() {
+    let default_bindings = b"# default cdn bindings\nA = Shift, Enter\n".to_vec();
+    let custom_bindings = b"# customer custom bindings\nA = E, Enter\n".to_vec();
+    let good_data = deterministic_bytes(42, 4096);
+
+    let files_map: Arc<std::collections::HashMap<String, Vec<u8>>> =
+        Arc::new(std::collections::HashMap::from([
+            ("/data/bindings.ini".to_owned(), default_bindings.clone()),
+            ("/data/game.bin".to_owned(), good_data.clone()),
+        ]));
+    let hits: Arc<tokio::sync::Mutex<Vec<String>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let files_srv = Arc::clone(&files_map);
+    let hits_srv = Arc::clone(&hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let f = Arc::clone(&files_srv);
+            let h = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_owned();
+                h.lock().await.push(path.clone());
+                if let Some(body) = f.get(&path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                } else {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.14".to_owned(),
+        total_bytes: (default_bindings.len() + good_data.len()) as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![
+            ManifestFile {
+                path: "bindings.ini".to_owned(),
+                size: default_bindings.len() as u64,
+                sha256: sha256_hex(&default_bindings),
+                critical: true,
+                mirrors: vec![ManifestMirror {
+                    url: format!("http://127.0.0.1:{port}/data/bindings.ini"),
+                    priority: 1,
+                }],
+            },
+            ManifestFile {
+                path: "game.bin".to_owned(),
+                size: good_data.len() as u64,
+                sha256: sha256_hex(&good_data),
+                critical: true,
+                mirrors: vec![ManifestMirror {
+                    url: format!("http://127.0.0.1:{port}/data/game.bin"),
+                    priority: 1,
+                }],
+            },
+        ],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+    fs::write(dest.path().join("bindings.ini"), &custom_bindings).unwrap();
+    fs::write(dest.path().join("game.bin"), b"corrupt").unwrap();
+
+    let cfg = DownloaderConfig {
+        chunk_size: 4096,
+        max_concurrency: 2,
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    let rep = verify_and_repair(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        &cfg,
+        true,
+        None,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    srv.abort();
+
+    assert!(rep.ok, "repair report should succeed: {}", rep.message_en);
+    assert_eq!(rep.verified_ok, 1, "custom bindings.ini must count as preserved");
+    assert_eq!(rep.repaired, 1, "corrupt game.bin must still be repaired");
+    assert_eq!(
+        fs::read(dest.path().join("bindings.ini")).unwrap(),
+        custom_bindings,
+        "custom bindings.ini must NEVER be overwritten during repair"
+    );
+    assert_eq!(fs::read(dest.path().join("game.bin")).unwrap(), good_data);
+    let requested = hits.lock().await;
+    assert!(
+        !requested.iter().any(|p| p.contains("bindings.ini")),
+        "repair must never re-fetch bindings.ini when already present: {requested:?}"
+    );
+}

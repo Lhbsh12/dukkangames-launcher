@@ -713,6 +713,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_BINDINGS_INI",
     "LARP_CONTROLS_INI",
     "LARP_CONTROLS",
+    "LARP_MIXED_INPUT",
     "LARP_PROMPTS",
     "LARP_RR_RAW",
     "LARP_RR_RAW_TITLE",
@@ -911,6 +912,45 @@ fn prepare_play_command(
     )
 }
 
+fn mixed_input_env_value(doc: &larp_settings_core::toml::LmbDoc) -> &'static str {
+    match doc
+        .get("controls", "mixed_input")
+        .and_then(larp_settings_core::toml::LmbValue::as_bool)
+    {
+        Some(false) => "0",
+        _ => "1",
+    }
+}
+
+fn apply_input_mode_env(
+    child: &mut Command,
+    input_mode: &str,
+    doc: &larp_settings_core::toml::LmbDoc,
+) {
+    child.env("LARP_MIXED_INPUT", mixed_input_env_value(doc));
+    match crate::config::normalize_input_mode(input_mode) {
+        "auto" => {
+            child.env_remove("LARP_CONTROLS");
+            child.env_remove("LARP_PROMPTS");
+        }
+        "playstation" => {
+            child
+                .env("LARP_CONTROLS", "auto")
+                .env("LARP_PROMPTS", "playstation");
+        }
+        "xbox" => {
+            child
+                .env("LARP_CONTROLS", "auto")
+                .env("LARP_PROMPTS", "xbox");
+        }
+        _ => {
+            child
+                .env("LARP_CONTROLS", "auto")
+                .env("LARP_PROMPTS", "keys");
+        }
+    }
+}
+
 fn prepare_play_command_with_ram(
     config: &Config,
     root: &Path,
@@ -1073,24 +1113,7 @@ fn prepare_play_command_with_ram(
     }
 
     let launch = &config.launch;
-    match crate::config::normalize_input_mode(&launch.input_mode) {
-        "auto" => {}
-        "playstation" => {
-            child
-                .env("LARP_CONTROLS", "pad")
-                .env("LARP_PROMPTS", "playstation");
-        }
-        "xbox" => {
-            child
-                .env("LARP_CONTROLS", "pad")
-                .env("LARP_PROMPTS", "xbox");
-        }
-        _ => {
-            child
-                .env("LARP_CONTROLS", "mnk")
-                .env("LARP_PROMPTS", "keys");
-        }
-    }
+    apply_input_mode_env(&mut child, &launch.input_mode, doc);
     match launch.ds_input {
         PlayStationInput::Auto => {}
         PlayStationInput::Native => {
@@ -1320,28 +1343,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             child.env("LARP_MNK_BINDINGS", &bindings);
             child.env("LARP_CONTROLS_INI", &bindings);
         }
-        match crate::config::normalize_input_mode(&launch.input_mode) {
-            "auto" => {
-                // Honor live device switching and bindings.ini Prompts setting.
-                child.env_remove("LARP_CONTROLS");
-                child.env_remove("LARP_PROMPTS");
-            }
-            "playstation" => {
-                child
-                    .env("LARP_CONTROLS", "pad")
-                    .env("LARP_PROMPTS", "playstation");
-            }
-            "xbox" => {
-                child
-                    .env("LARP_CONTROLS", "pad")
-                    .env("LARP_PROMPTS", "xbox");
-            }
-            _ => {
-                child
-                    .env("LARP_CONTROLS", "mnk")
-                    .env("LARP_PROMPTS", "keys");
-            }
-        }
+        apply_input_mode_env(&mut child, &launch.input_mode, &lmb_doc);
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }
 
@@ -2067,6 +2069,7 @@ impl Runner {
             false
         };
         let mut staging_guard: Option<StagingCleanupGuard> = None;
+        let mut staging_summary: Option<String> = None;
         let mut truekeys_applied = false;
         let first = if kind == Kind::Play {
             let hw = crate::hardware::detect();
@@ -2089,6 +2092,7 @@ impl Runner {
                 &config.arabic_font,
                 custom_mods_dir.as_deref(),
             )?;
+            staging_summary = Some(format_mod_staging_summary(&effective_mods_dir, &mod_plan));
             let guard = StagingCleanupGuard {
                 port_root: root.clone(),
                 custom_mods_dir: custom_mods_dir.clone(),
@@ -2152,6 +2156,9 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            if let Some(summary) = staging_summary {
+                output.note(summary);
+            }
             let mut staging_guard = staging_guard;
             let result = runner.run(
                 first,
@@ -3424,6 +3431,7 @@ mod tests {
         assert!(is_managed_larp_env("LARP_HIDE_PIPELINE_BANNER"));
         assert!(is_managed_larp_env("LARP_GAME_LANGUAGE"));
         assert!(is_managed_larp_env("LARP_MODS_DIR"));
+        assert!(is_managed_larp_env("LARP_MIXED_INPUT"));
     }
 
     #[test]
@@ -3976,11 +3984,12 @@ mod tests {
         std::fs::write(game.join(GAME_EXE), b"game").unwrap();
 
         for (mode, expected_controls, expected_prompts) in [
-            ("mnk", "mnk", "keys"),
-            ("playstation", "pad", "playstation"),
-            ("ps5", "pad", "playstation"),
-            ("xbox", "pad", "xbox"),
-            ("pad", "pad", "xbox"),
+            ("mnk", Some("auto"), Some("keys")),
+            ("playstation", Some("auto"), Some("playstation")),
+            ("ps5", Some("auto"), Some("playstation")),
+            ("xbox", Some("auto"), Some("xbox")),
+            ("pad", Some("auto"), Some("xbox")),
+            ("auto", None, None),
         ] {
             let mut config = Config {
                 paths: crate::config::Paths {
@@ -4002,18 +4011,41 @@ mod tests {
                 .collect();
             assert_eq!(
                 envs.get("LARP_CONTROLS").map(String::as_str),
-                Some(expected_controls),
+                expected_controls,
+                "mode={mode}"
+            );
+            assert_eq!(
+                envs.get("LARP_MIXED_INPUT").map(String::as_str),
+                Some("1"),
                 "mode={mode}"
             );
             assert_eq!(
                 envs.get("LARP_PROMPTS").map(String::as_str),
-                Some(expected_prompts),
+                expected_prompts,
                 "mode={mode}"
             );
         }
+
+        // Verify lmb.toml [controls].mixed_input = false overrides Launcher default.
+        let mut doc = larp_settings_core::toml::LmbDoc::default();
+        doc.set("controls", "mixed_input", larp_settings_core::toml::LmbValue::Bool(false));
+        let mut child = Command::new("cmd");
+        apply_input_mode_env(&mut child, "playstation", &doc);
+        let envs: std::collections::HashMap<_, _> = child
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned()))
+            })
+            .collect();
+        assert_eq!(envs.get("LARP_CONTROLS").map(String::as_str), Some("auto"));
+        assert_eq!(envs.get("LARP_MIXED_INPUT").map(String::as_str), Some("0"));
+        assert_eq!(
+            envs.get("LARP_PROMPTS").map(String::as_str),
+            Some("playstation")
+        );
     }
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn play_syncs_dukkan_config_language_unless_overridden_in_settings_ini() {
@@ -4098,10 +4130,10 @@ mod tests {
         )
         .unwrap();
         let prev_cfg = std::env::var_os("DUKKAN_PORT_CONFIG");
-        let prev_no_mods = std::env::var_os(UNMANAGED_NO_MODS);
+        let prev_no_mods = std::env::var_os(super::UNMANAGED_NO_MODS);
         unsafe {
             std::env::set_var("DUKKAN_PORT_CONFIG", &cfg_path);
-            std::env::remove_var(UNMANAGED_NO_MODS);
+            std::env::remove_var(super::UNMANAGED_NO_MODS);
         }
 
         let mut config = Config {
@@ -4175,8 +4207,8 @@ mod tests {
             None => unsafe { std::env::remove_var("DUKKAN_PORT_CONFIG") },
         }
         match prev_no_mods {
-            Some(v) => unsafe { std::env::set_var(UNMANAGED_NO_MODS, v) },
-            None => unsafe { std::env::remove_var(UNMANAGED_NO_MODS) },
+            Some(v) => unsafe { std::env::set_var(super::UNMANAGED_NO_MODS, v) },
+            None => unsafe { std::env::remove_var(super::UNMANAGED_NO_MODS) },
         }
     }
 
@@ -4473,6 +4505,67 @@ mod tests {
     }
 }
 
+fn is_v3_engine_root(port_root: &Path) -> bool {
+    port_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(config::ENGINE_SUBDIR_NAME))
+        || (port_root.join(crate::engine_mgr::ENGINE_EXE_NAME).is_file()
+            && !config::is_legacy_port_dir(port_root))
+}
+
+fn format_mod_staging_summary(vault: &Path, plan: &crate::mods::ModLaunchPlan) -> String {
+    match plan {
+        crate::mods::ModLaunchPlan::Vanilla => {
+            format!("Mods staging: vanilla (vault={})", vault.display())
+        }
+        crate::mods::ModLaunchPlan::ArabicOnlyClean { mods_dir, .. } => format!(
+            "Mods staging: arabic-only (vault={}, staging={})",
+            vault.display(),
+            mods_dir.display()
+        ),
+        crate::mods::ModLaunchPlan::ModsOn {
+            mods_dir, has_vise, ..
+        } => {
+            let has_xinput = mods_dir.join("xinput1_4.dll").is_file();
+            let mut asi_files = Vec::new();
+            for dir in [mods_dir.to_path_buf(), mods_dir.join("plugins")] {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("asi"))
+                    {
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            asi_files.push(name.to_owned());
+                        }
+                    }
+                }
+            }
+            asi_files.sort();
+            let warning = if !*has_vise && !has_xinput && asi_files.is_empty() {
+                " (warning: no active mod DLL/ASI files staged)"
+            } else {
+                ""
+            };
+            format!(
+                "Mods staging: vault={}, staging={}, has_vise={}, xinput1_4={}, asi=[{}]{}",
+                vault.display(),
+                mods_dir.display(),
+                has_vise,
+                has_xinput,
+                asi_files.join(", "),
+                warning
+            )
+        }
+    }
+}
+
 fn resolve_effective_ui_language(
     config: &Config,
     root: &Path,
@@ -4493,35 +4586,55 @@ fn resolve_effective_ui_language(
     if crate::arabic_mod::normalize_mode(&config.arabic_mode) != crate::arabic_mod::MODE_OFF
         && !larp_modman::env_off()
     {
-        let mut candidate_roots: Vec<PathBuf> = Vec::new();
-        if !config.paths.mods_dir.as_os_str().is_empty() {
-            if let Some(parent) = config.paths.mods_dir.parent() {
-                candidate_roots.push(parent.to_path_buf());
-            }
-        } else {
-            candidate_roots.push(root.to_path_buf());
-            if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
-                candidate_roots.push(local.join("DukkanGames").join("Port"));
-            }
-        }
-        let custom_mods = (!config.paths.mods_dir.as_os_str().is_empty())
-            .then_some(config.paths.mods_dir.as_path());
-        let arabic_active = candidate_roots.iter().any(|r| {
-            let arab_dir = crate::mods::arabic_dir(r);
+        let arabic_active = if is_v3_engine_root(root) {
+            let arab_dir = crate::mods::arabic_dir(root);
             if crate::arabic_mod::active_dll_path_in_arabic_dir(&arab_dir, &config.arabic_mode)
                 .is_some()
             {
-                return true;
+                true
+            } else {
+                let auth_mods = crate::mods::authoritative_mods_dir(root);
+                let status =
+                    crate::arabic_mod::inspect_in_dir(Some(&auth_mods), &config.arabic_font);
+                status.active_mode != crate::arabic_mod::MODE_OFF
+                    || larp_modman::active_arabic_mods(&auth_mods)
+                        .ok()
+                        .is_some_and(|mods| !mods.is_empty())
             }
-            let mods_dir = crate::arabic_mod::resolve_mods_dir(Some(r), custom_mods);
-            let status =
-                crate::arabic_mod::inspect_in_dir(mods_dir.as_deref(), &config.arabic_font);
-            status.active_mode != crate::arabic_mod::MODE_OFF
-                || mods_dir
-                    .as_deref()
-                    .and_then(|dir| larp_modman::active_arabic_mods(dir).ok())
-                    .is_some_and(|mods| !mods.is_empty())
-        });
+        } else {
+            let mut candidate_roots: Vec<PathBuf> = Vec::new();
+            if !config.paths.mods_dir.as_os_str().is_empty() {
+                if let Some(parent) = config.paths.mods_dir.parent() {
+                    candidate_roots.push(parent.to_path_buf());
+                }
+            } else {
+                candidate_roots.push(root.to_path_buf());
+                if let Some(local) = std::env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                {
+                    candidate_roots.push(local.join("DukkanGames").join("Port"));
+                }
+            }
+            let custom_mods = (!config.paths.mods_dir.as_os_str().is_empty())
+                .then_some(config.paths.mods_dir.as_path());
+            candidate_roots.iter().any(|r| {
+                let arab_dir = crate::mods::arabic_dir(r);
+                if crate::arabic_mod::active_dll_path_in_arabic_dir(&arab_dir, &config.arabic_mode)
+                    .is_some()
+                {
+                    return true;
+                }
+                let mods_dir = crate::arabic_mod::resolve_mods_dir(Some(r), custom_mods);
+                let status =
+                    crate::arabic_mod::inspect_in_dir(mods_dir.as_deref(), &config.arabic_font);
+                status.active_mode != crate::arabic_mod::MODE_OFF
+                    || mods_dir
+                        .as_deref()
+                        .and_then(|dir| larp_modman::active_arabic_mods(dir).ok())
+                        .is_some_and(|mods| !mods.is_empty())
+            })
+        };
         if arabic_active {
             return Some("ar".to_owned());
         }
@@ -4534,6 +4647,7 @@ fn resolve_custom_mods_dir(configured: &Path, port_root: &Path) -> Option<PathBu
         return None;
     }
     let staging = crate::mods::mods_staging_dir(port_root);
+    let vault = crate::mods::mods_vault_dir(port_root);
     let arab = crate::mods::arabic_dir(port_root);
     let aliases = |other: &Path| {
         if configured == other {
@@ -4541,29 +4655,128 @@ fn resolve_custom_mods_dir(configured: &Path, port_root: &Path) -> Option<PathBu
         }
         same_file::is_same_file(configured, other).unwrap_or(false)
     };
-    if aliases(&staging) || aliases(&arab) {
+    if aliases(&staging) || aliases(&vault) || aliases(&arab) {
         return None;
+    }
+    let leaf = configured.file_name().and_then(|n| n.to_str());
+    let is_mods_leaf = leaf.is_some_and(|n| n.eq_ignore_ascii_case("mods"));
+    let is_vault_leaf = leaf.is_some_and(|n| n.eq_ignore_ascii_case("mods-vault"));
+    if is_mods_leaf || is_vault_leaf {
+        if let Some(parent) = configured.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if is_v3_engine_root(port_root) && config::is_legacy_port_dir(parent) {
+                return None;
+            }
+            if is_mods_leaf {
+                return Some(crate::mods::authoritative_mods_dir(parent));
+            }
+        }
     }
     Some(configured.to_path_buf())
 }
 
 #[cfg(test)]
 mod tests_custom_mods_alias {
-    use super::resolve_custom_mods_dir;
+    use super::{resolve_custom_mods_dir, resolve_effective_ui_language};
+    use crate::config::{Config, ENGINE_SUBDIR_NAME};
+    use crate::settings::Values;
 
     #[test]
     fn ignores_legacy_port_mods_and_arabic_dirs_while_keeping_external_custom() {
         let tmp = tempfile::tempdir().unwrap();
         let port = tmp.path().join("port");
         let staging = port.join("mods");
+        let vault = port.join("mods-vault");
         let arab = port.join("arabic");
         let external = tmp.path().join("external-mods");
         std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&vault).unwrap();
         std::fs::create_dir_all(&arab).unwrap();
         std::fs::create_dir_all(&external).unwrap();
 
         assert_eq!(resolve_custom_mods_dir(&staging, &port), None);
+        assert_eq!(resolve_custom_mods_dir(&vault, &port), None);
         assert_eq!(resolve_custom_mods_dir(&arab, &port), None);
         assert_eq!(resolve_custom_mods_dir(&external, &port), Some(external));
+    }
+
+    #[test]
+    fn rejects_legacy_port_mods_and_maps_external_mods_via_authoritative_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine_root = tmp.path().join(ENGINE_SUBDIR_NAME);
+        let legacy_port = tmp.path().join("DukkanGames Port");
+        let legacy_mods = legacy_port.join("mods");
+        let legacy_vault = legacy_port.join("mods-vault");
+        std::fs::create_dir_all(&engine_root).unwrap();
+        std::fs::create_dir_all(&legacy_mods).unwrap();
+        std::fs::create_dir_all(&legacy_vault).unwrap();
+        std::fs::write(legacy_port.join("DukkanGamesPort.exe"), b"").unwrap();
+
+        assert_eq!(resolve_custom_mods_dir(&legacy_mods, &engine_root), None);
+        assert_eq!(resolve_custom_mods_dir(&legacy_vault, &engine_root), None);
+
+        let ext_root = tmp.path().join("custom-root");
+        let ext_mods = ext_root.join("mods");
+        let ext_vault = ext_root.join("mods-vault");
+        std::fs::create_dir_all(&ext_mods).unwrap();
+        std::fs::create_dir_all(&ext_vault).unwrap();
+        std::fs::write(ext_vault.join(".migrated-v3-isolation"), b"1").unwrap();
+
+        assert_eq!(
+            resolve_custom_mods_dir(&ext_mods, &engine_root),
+            Some(ext_vault)
+        );
+    }
+
+    #[test]
+    fn resolve_effective_ui_language_ignores_stale_legacy_port_mods_for_v3_engine() {
+        let _guard = super::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("dukkan-config.json");
+        crate::dukkan_config::save_to_path(
+            &cfg_path,
+            &crate::dukkan_config::DukkanConfig {
+                language: "en".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let prev_cfg = std::env::var_os("DUKKAN_PORT_CONFIG");
+        let prev_no_mods = std::env::var_os(super::UNMANAGED_NO_MODS);
+        unsafe {
+            std::env::set_var("DUKKAN_PORT_CONFIG", &cfg_path);
+            std::env::remove_var(super::UNMANAGED_NO_MODS);
+        }
+
+        let engine_root = tmp.path().join(ENGINE_SUBDIR_NAME);
+        let legacy_port = tmp.path().join("DukkanGames Port");
+        let legacy_mods = legacy_port.join("mods");
+        std::fs::create_dir_all(engine_root.join("mods")).unwrap();
+        std::fs::create_dir_all(&legacy_mods).unwrap();
+        std::fs::write(legacy_port.join("DukkanGamesPort.exe"), b"").unwrap();
+        std::fs::write(legacy_mods.join("gta6_arabic_fr.dll"), b"dll").unwrap();
+
+        let mut config = Config::default();
+        config.arabic_mode = "full".into();
+        config.paths.larp_exe = engine_root.join("DukkanGamesEngine.exe");
+        config.paths.mods_dir = legacy_mods;
+
+        let saved = Values::new();
+        let before = resolve_effective_ui_language(&config, &engine_root, &saved);
+
+        // Once Arabic DLL is present inside the engine root's authoritative mods dir, it resolves to "ar".
+        std::fs::write(engine_root.join("mods").join("gta6_arabic_fr.dll"), b"dll").unwrap();
+        let after = resolve_effective_ui_language(&config, &engine_root, &saved);
+
+        match prev_cfg {
+            Some(v) => unsafe { std::env::set_var("DUKKAN_PORT_CONFIG", v) },
+            None => unsafe { std::env::remove_var("DUKKAN_PORT_CONFIG") },
+        }
+        match prev_no_mods {
+            Some(v) => unsafe { std::env::set_var(super::UNMANAGED_NO_MODS, v) },
+            None => unsafe { std::env::remove_var(super::UNMANAGED_NO_MODS) },
+        }
+
+        assert_ne!(before.as_deref(), Some("ar"));
+        assert_eq!(after.as_deref(), Some("ar"));
     }
 }

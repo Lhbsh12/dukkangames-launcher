@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { icons } from './controls'
-import { getLang, tText } from './i18n/index'
+import { getLang, tHtml, tText } from './i18n/index'
 import type { Config } from './types'
 import './styles/mods.css'
 
@@ -364,6 +364,31 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       : 'Optional built-in menu — off by default.'
   }
 
+  function resolvedMenuHotkey(menu: BuiltinMenuStatus): string {
+    if (menu.id === 'mango-menu') {
+      return menu.hotkey && menu.hotkey.includes('LB+RB')
+        ? menu.hotkey
+        : 'F4 / L1+R1+↓ (LB+RB+↓)'
+    }
+    if (menu.id === 'vise-menu') {
+      return menu.hotkey && !menu.hotkey.includes('L1+R1')
+        ? menu.hotkey
+        : 'F4 / R1+← (RB+←)'
+    }
+    return menu.hotkey
+  }
+
+  function menuControlHintHtml(menu: BuiltinMenuStatus): string {
+    if (!menu.available) return ''
+    if (menu.id === 'mango-menu') {
+      return `<p class="mods-meta" data-menu-hint="mango-menu">${tHtml('mods.mangoMenuHint')}</p>`
+    }
+    if (menu.id === 'vise-menu') {
+      return `<p class="mods-meta" data-menu-hint="vise-menu">${tHtml('mods.viseMenuHint')}</p>`
+    }
+    return ''
+  }
+
   function renderBuiltinCard(
     menu: BuiltinMenuStatus,
     locked: boolean,
@@ -378,8 +403,9 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
     const lockTitle = isBusy() ? ` title="${esc(tText('mods.busyLockNote'))}"` : ''
     const pausedByClean = menu.enabled && (allOff || envOff)
     const dotClass = !menu.enabled ? 'hollow' : pausedByClean ? 'warn' : 'ok'
-    const hotkeyBadge = menu.hotkey
-      ? `<span class="mods-hotkey-badge">${esc(isAr ? 'الاختصار:' : 'Hotkey:')} <bdi dir="ltr" class="ltr-isolate">${esc(menu.hotkey)}</bdi></span>`
+    const hotkeyText = resolvedMenuHotkey(menu)
+    const hotkeyBadge = hotkeyText
+      ? `<span class="mods-hotkey-badge">${tHtml('mods.builtinHotkeyBadge', { key: hotkeyText })}</span>`
       : ''
     const oneActiveBadge = menu.conflictGroup
       ? `<span class="mods-excl-badge${menu.enabled && !pausedByClean ? ' is-active' : ' is-peer'}">${esc(tText('mods.oneMenuActiveBadge'))}</span>`
@@ -412,6 +438,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
           </label>
         </div>
         <p class="mods-detail">${esc(menuDescription(menu))}</p>
+        ${menuControlHintHtml(menu)}
         ${pausedNote}
         <div data-health-slot="${esc(menu.id)}" data-health-active="${menu.enabled && !pausedByClean ? '1' : '0'}">${renderHealthMarkup(menu.id, menu.enabled && !pausedByClean)}</div>
       </article>`
@@ -464,7 +491,7 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       : ''
 
     const builtinTitle = tText('mods.builtinTitle')
-    const builtinSub = tText('mods.builtinSub')
+    const builtinSubHtml = tHtml('mods.builtinSub')
     const noteText = isAr
       ? 'تعمل قائمة واحدة فقط في كل مرة — تفعيل إحداهما يوقف الأخرى تلقائياً. التعريب العربي (كامل أو ترجمة فقط) يبقى منفصلاً في صفحة اللعب والتشغيل السريع ويعمل حتى مع وضع الأداء النظيف.'
       : 'Only one menu runs at a time — turning one on automatically turns the other off. Built-in Arabic (Full or Subtitles) stays separate on Play and Quick Play and keeps working in Clean Performance Mode.'
@@ -477,13 +504,16 @@ export function mountModsView(options: MountModsOptions): ModsViewController {
       <section class="mods-section" aria-label="${esc(builtinTitle)}">
         <div class="mods-section-head">
           <h2 class="mods-section-title">${esc(builtinTitle)}</h2>
-          <p class="mods-section-sub">${esc(builtinSub)}</p>
+          <p class="mods-section-sub">${builtinSubHtml}</p>
         </div>
         ${builtinErrorHtml}
         ${builtinCardsHtml}
         <div class="mods-note-strip" role="note">
           <span class="callout-icon">${icons.info}</span>
-          <span>${esc(noteText)}</span>
+          <div>
+            <div>${esc(noteText)}</div>
+            <div style="margin-top:4px;">${tHtml('mods.engineOverlayHint')}</div>
+          </div>
         </div>
       </section>`
 

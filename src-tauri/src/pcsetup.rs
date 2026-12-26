@@ -1423,6 +1423,41 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+fn check_lmb_memory_budget_with_hw(
+    config: &Config,
+    root: &Path,
+    hw: &crate::hardware::Hardware,
+    ram_mib: u64,
+) -> Option<Check> {
+    if !crate::lmb_settings::has_8gb_plus_vram(hw) || ram_mib <= 16_384 {
+        return None;
+    }
+    let path = crate::lmb_settings::lmb_toml_path(root);
+    if !path.is_file() {
+        return None;
+    }
+    let mut doc = crate::lmb_settings::load_doc(root).ok()?;
+    if !crate::lmb_settings::repair_stale_8gb_memory_in_doc_for_ram(
+        &mut doc,
+        hw,
+        ram_mib,
+        &config.hardware_tier,
+        config.active_profile.as_deref(),
+        &config.auto_tune_mode,
+    ) {
+        return None;
+    }
+    Some(
+        Check::new(
+            "lmb_memory",
+            "Texture streaming & memory mode",
+            Status::Warn,
+            "lmb.toml is pinned to 6 GB memory limits (stream_budget = 2880, low_memory = on) on an 8 GB+ GPU with >16 GB RAM, which causes texture churn and stutters.",
+        )
+        .fix("Repair 8 GB memory settings", false, false),
+    )
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
@@ -1431,6 +1466,9 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture, &config.auto_tune_mode));
+    let hw = crate::hardware::detect();
+    let ram_mib = crate::lmb_settings::total_ram_mib();
+    checks.extend(check_lmb_memory_budget_with_hw(config, root, &hw, ram_mib));
     checks.push(check_pagefile(&facts));
     if let Some(reason) = crate::cpu::incompatibility(exe) {
         checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
@@ -1547,7 +1585,7 @@ pub fn apply_batch(ids: &[String], config: &Config, root: &Path) -> BatchFixRepo
     let mut admin_steps: Vec<(String, String)> = Vec::new();
     for id in unique {
         match id.as_str() {
-            "gpupref" | "shaders" => match apply(&id, config, root) {
+            "gpupref" | "shaders" | "lmb_memory" => match apply(&id, config, root) {
                 Ok(msg) => {
                     report.messages.insert(id.clone(), msg);
                     report.applied.push(id);
@@ -1697,6 +1735,22 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 Ok(format!(
                     "Removed {removed} foreign file(s) from shader-replace. Run Prepare Shaders once if needed."
                 ))
+            }
+        }
+        "lmb_memory" => {
+            let hw = crate::hardware::detect();
+            let repaired = crate::lmb_settings::repair_stale_8gb_memory_settings(
+                root,
+                &hw,
+                &config.hardware_tier,
+                config.active_profile.as_deref(),
+                &config.auto_tune_mode,
+                false,
+            )?;
+            if repaired {
+                Ok("Upgraded lmb.toml for 8 GB+ VRAM & >16 GB RAM (stream_budget = 3600, low_memory = auto).".into())
+            } else {
+                Ok("lmb.toml memory settings are already valid for this tier.".into())
             }
         }
         other => bail!("Nothing to apply for {other}"),
@@ -3900,5 +3954,62 @@ mod tests {
             &[temp.path().join("EmptyDrive")],
         );
         assert_eq!(found_none, None);
+    }
+
+    #[test]
+    fn check_lmb_memory_budget_flags_stale_8gb_and_preserves_ultra_low_6gb() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut hw_8gb = crate::hardware::Hardware {
+            gpu: Some("NVIDIA GeForce RTX 3070".into()),
+            arch: "ampere".into(),
+            vendor_id: Some(0x10DE),
+            vram_bytes: Some((78u64 * (1 << 30)) / 10),
+            vram_budget_bytes: None,
+            vram_current_usage_bytes: None,
+            logical_cores: 16,
+            cpu: Some("Intel Core i5-14400F".into()),
+            os: "Windows 11".into(),
+            driver: Some("572.16".into()),
+            monitor_max_width: Some(1920),
+            monitor_max_height: Some(1080),
+        };
+        let mut cfg = Config::default();
+        cfg.hardware_tier = "low_spec_8gb".into();
+        cfg.active_profile = Some("optimized-rtx-20-30".into());
+        cfg.auto_tune_mode = "profile".into();
+
+        // Stale 8 GB lmb.toml -> Warn with non-admin fix.
+        crate::lmb_settings::apply_preset(temp.path(), "low_spec_8gb", &hw_8gb, false).unwrap();
+        crate::lmb_settings::set_values(
+            temp.path(),
+            &[
+                crate::lmb_settings::LmbValuePatch {
+                    section: "graphics".into(),
+                    key: "stream_budget".into(),
+                    value: Some("2880".into()),
+                },
+                crate::lmb_settings::LmbValuePatch {
+                    section: "graphics".into(),
+                    key: "low_memory".into(),
+                    value: Some("on".into()),
+                },
+            ],
+            &hw_8gb,
+            false,
+        )
+        .unwrap();
+        let check = check_lmb_memory_budget_with_hw(&cfg, temp.path(), &hw_8gb, 32_768).unwrap();
+        assert_eq!(check.id, "lmb_memory");
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.fix.is_some());
+        assert!(!check.admin);
+
+        // Explicit ultra_low_6gb -> None (never flagged or clobbered).
+        crate::lmb_settings::apply_preset(temp.path(), "ultra_low_6gb", &hw_8gb, false).unwrap();
+        assert!(check_lmb_memory_budget_with_hw(&cfg, temp.path(), &hw_8gb, 32_768).is_none());
+
+        // < 7.5 GiB VRAM -> None.
+        hw_8gb.vram_bytes = Some(6 * (1 << 30));
+        assert!(check_lmb_memory_budget_with_hw(&cfg, temp.path(), &hw_8gb, 32_768).is_none());
     }
 }

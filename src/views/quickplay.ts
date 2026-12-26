@@ -11,7 +11,7 @@ import {
   frameGenLabel,
   hardwareSummaryPill,
 } from '../hardware-caps'
-import { getLang, setLang, tText } from '../i18n/index'
+import { getLang, setLang, tHtml, tText } from '../i18n/index'
 import { bindUpdateButtons, renderUpdateButtonHtml } from '../update-ui'
 import {
   formatElapsed,
@@ -245,11 +245,19 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
     })
   }
 
+  const inputHintHtml = (mode: InputMode): string => {
+    if (mode === 'playstation') return tHtml('ovh.quickPlay.inputHintPs')
+    if (mode === 'xbox') return tHtml('ovh.quickPlay.inputHintXbox')
+    return tHtml('ovh.quickPlay.inputHintMnk')
+  }
+
   const patchInputButtons = () => {
     const mode = activeInputMode()
     container.querySelectorAll<HTMLButtonElement>('[data-qp-input]').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.qpInput === mode)
     })
+    const hintEl = container.querySelector<HTMLElement>('#qpInputHint')
+    if (hintEl) hintEl.innerHTML = inputHintHtml(mode)
   }
 
   const patchPrepOverlay = () => {
@@ -513,13 +521,19 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
     try {
       await ctx.saveConfig()
       const isAr = getLang() === 'ar'
-      const label =
+      const msg =
         mode === 'playstation'
-          ? 'PlayStation'
+          ? isAr
+            ? 'تم تثبيت رموز PlayStation (الكيبورد والماوس يعملان دائماً).'
+            : 'Button icons locked to PlayStation (keyboard & mouse still work).'
           : mode === 'xbox'
-            ? 'Xbox'
-            : isAr ? 'كيبورد وماوس' : 'Keyboard & Mouse'
-      showToast(isAr ? `تم اختيار: ${label}` : `Controls set to ${label}`)
+            ? isAr
+              ? 'تم تثبيت رموز Xbox (الكيبورد والماوس يعملان دائماً).'
+              : 'Button icons locked to Xbox (keyboard & mouse still work).'
+            : isAr
+              ? 'تم تثبيت رموز الكيبورد والماوس (اليد المتصلة تعمل دائماً).'
+              : 'Button icons locked to Keyboard & Mouse (connected controllers still work).'
+      showToast(msg)
     } catch (err) {
       ctx.setConfig(prevConfig)
       if (!disposed) patchInputButtons()
@@ -631,7 +645,7 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
           </div>
         </div>
 
-        <div class="qp-controls" style="min-width:0;">
+        <div class="qp-controls" style="min-width:0;gap:5px;">
           <div class="qp-group-row" style="flex-wrap:nowrap;gap:8px;justify-content:space-between;">
             <span class="qp-label" style="white-space:nowrap;">${isAr ? 'لغة اللعبة' : 'Game Language'}</span>
             <div class="qp-lang-seg" role="group" aria-label="${isAr ? 'لغة اللعبة' : 'Game Language'}" style="flex-wrap:nowrap;">
@@ -642,19 +656,20 @@ export function mountQuickPlayView(container: HTMLElement, ctx: ShellViewContext
           </div>
 
           <div class="qp-input-grid" role="group" aria-label="${isAr ? 'طريقة التحكم' : 'Controls'}">
-            <button type="button" class="qp-input-card${mode === 'mnk' ? ' is-active' : ''}" data-qp-input="mnk">
+            <button type="button" class="qp-input-card${mode === 'mnk' ? ' is-active' : ''}" data-qp-input="mnk" style="height:52px;" title="${esc(tText('ovh.quickPlay.inputHintMnk'))}">
               ${ICON_KB}
               <span>${isAr ? 'كيبورد وماوس' : 'Keyboard & Mouse'}</span>
             </button>
-            <button type="button" class="qp-input-card${mode === 'playstation' ? ' is-active' : ''}" data-qp-input="playstation">
+            <button type="button" class="qp-input-card${mode === 'playstation' ? ' is-active' : ''}" data-qp-input="playstation" style="height:52px;" title="${esc(isAr ? 'يثبّت رموز الأزرار ليد PlayStation مع استمرار عمل الكيبورد والماوس.' : tText('ovh.quickPlay.inputHintPs'))}">
               ${ICON_PS}
               <span>${bdi('PlayStation')}</span>
             </button>
-            <button type="button" class="qp-input-card${mode === 'xbox' ? ' is-active' : ''}" data-qp-input="xbox">
+            <button type="button" class="qp-input-card${mode === 'xbox' ? ' is-active' : ''}" data-qp-input="xbox" style="height:52px;" title="${esc(isAr ? 'يثبّت رموز الأزرار ليد Xbox مع استمرار عمل الكيبورد والماوس.' : tText('ovh.quickPlay.inputHintXbox'))}">
               ${ICON_XBOX}
               <span>${bdi('Xbox')}</span>
             </button>
           </div>
+          <p id="qpInputHint" style="margin:0;font-size:10.5px;line-height:1.25;color:var(--vc-fg-muted);">${inputHintHtml(mode)}</p>
         </div>
       </section>`
   }

@@ -63,9 +63,66 @@ pub(crate) fn resolve_mods_runtime_root(config: &Config) -> Result<PathBuf> {
     process::runtime_dir(&config.paths.larp_exe)
 }
 
+pub fn is_legacy_port_mods_or_vault_path(path: &Path, engine_root: &Path) -> bool {
+    if path.as_os_str().is_empty() || engine_root.as_os_str().is_empty() {
+        return false;
+    }
+    let path_key = crate::config::norm_path_key(path);
+    let engine_key = crate::config::norm_path_key(engine_root);
+    if path_key.is_empty() || engine_key.is_empty() {
+        return false;
+    }
+    if path_key == engine_key
+        || path_key
+            .strip_prefix(&engine_key)
+            .is_some_and(|rest| rest.starts_with('\\'))
+    {
+        return false;
+    }
+    if same_file::is_same_file(path, engine_root).unwrap_or(false) {
+        return false;
+    }
+
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let anc_key = crate::config::norm_path_key(ancestor);
+        if anc_key == engine_key {
+            continue;
+        }
+        let named_legacy_port = ancestor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("DukkanGames Port"));
+        let has_legacy_markers = crate::config::is_legacy_port_dir(ancestor);
+        if named_legacy_port || has_legacy_markers {
+            if let Ok(rel) = path.strip_prefix(ancestor) {
+                let first_comp = rel
+                    .components()
+                    .next()
+                    .and_then(|c| c.as_os_str().to_str());
+                if first_comp.is_none()
+                    || first_comp.is_some_and(|c| {
+                        c.eq_ignore_ascii_case("mods") || c.eq_ignore_ascii_case("mods-vault")
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn mods_dir(config: &Config) -> Result<PathBuf> {
     if !config.paths.mods_dir.as_os_str().is_empty() {
         let configured = config.paths.mods_dir.clone();
+        if let Ok(engine_root) = resolve_mods_runtime_root(config) {
+            if is_legacy_port_mods_or_vault_path(&configured, &engine_root) {
+                return Ok(authoritative_mods_dir(&engine_root));
+            }
+        }
         if configured
             .file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case("mods"))
@@ -162,7 +219,7 @@ pub const BUILTIN_MENUS: &[BuiltinMenuSpec] = &[
         companions_dir_rel: "mango-menu",
         companion_target_rel: "plugins",
         stash_dir_rel: ".builtin-companions/mango-menu",
-        hotkey: "F4 / L1+R1+↓",
+        hotkey: "F4 / L1+R1+↓ (LB+RB+↓)",
         requires_vise_host: true,
     },
     BuiltinMenuSpec {
@@ -174,7 +231,7 @@ pub const BUILTIN_MENUS: &[BuiltinMenuSpec] = &[
         companions_dir_rel: "vise-menu",
         companion_target_rel: "plugins",
         stash_dir_rel: ".builtin-companions/vise-menu",
-        hotkey: "F4 / L1+R1+↓",
+        hotkey: "F4 / R1+← (RB+←)",
         requires_vise_host: true,
     },
 ];
@@ -775,6 +832,11 @@ fn builtin_menu_set_enabled_inner(
         }
         return Err(anyhow::Error::new(err).context(ctx));
     }
+    if spec.id == "mango-menu" {
+        if let Err(err) = ensure_mango_menu_pad_default(mods_dir) {
+            eprintln!("Failed to seed MangoMenu menu_pad default: {err}");
+        }
+    }
 
     // 5. Reconcile mod engines now that the active plugin is in place.
     let mut warnings = Vec::new();
@@ -1195,6 +1257,9 @@ fn sync_companions_on_enable(dir: &Path, presets_dir: &Path, name: &str) -> io::
     if spec.runtime_files.is_empty() && spec.seed_files.is_empty() && master.is_dir() {
         copy_dir_missing_files(&master, dir)?;
     }
+    if name.eq_ignore_ascii_case("MangoMenu.asi") {
+        ensure_mango_menu_pad_default(dir)?;
+    }
     Ok(())
 }
 
@@ -1285,6 +1350,9 @@ fn seed_companions_on_restore(dir: &Path, presets_dir: &Path, name: &str) -> io:
     }
     if spec.runtime_files.is_empty() && spec.seed_files.is_empty() && master.is_dir() {
         copy_dir_missing_files(&master, dir)?;
+    }
+    if name.eq_ignore_ascii_case("MangoMenu.asi") {
+        ensure_mango_menu_pad_default(dir)?;
     }
     Ok(())
 }
@@ -2405,6 +2473,8 @@ pub fn mods_open_folder(config: Config) -> Reply<()> {
 // ── Physical Mod Isolation ──────────────────────────────────────────────────
 
 const MOD_ISOLATION_MARKER: &str = ".migrated-v3-isolation";
+const LEGACY_PORT_CONSOLIDATION_MARKER: &str = ".migrated-from-legacy-port";
+const MANGO_MENU_PAD_DEFAULT: &str = "LB+RB+Down";
 const ROOT_PROXY_DLLS: &[&str] = &["xinput1_4.dll", "winmm.dll", "dxgi.dll", "d3d12.dll"];
 const STAGING_SKIP_DIRS: &[&str] = &[
     "disabled",
@@ -2714,6 +2784,470 @@ pub fn migrate_mods_isolation_once(port_root: &Path) -> Result<bool> {
     migrate_mods_isolation_once_inner(port_root)
 }
 
+fn ensure_mango_menu_pad_in_ini(ini_path: &Path) -> io::Result<bool> {
+    if !ini_path.is_file() || is_reparse_or_symlink(ini_path) {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(ini_path)?;
+    let (has_bom, body_raw) = match raw.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, raw.as_str()),
+    };
+    let nl = if body_raw.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current_section: Option<String> = None;
+    let mut first_section_idx: Option<usize> = None;
+    let mut menu_key_idx: Option<usize> = None;
+    let mut pad_found = false;
+    let mut changed = false;
+
+    for line in body_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            if first_section_idx.is_none() {
+                first_section_idx = Some(lines.len());
+            }
+            current_section = Some(trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase());
+            lines.push(line.to_owned());
+            continue;
+        }
+        let in_general =
+            current_section.is_none() || current_section.as_deref() == Some("general");
+        if in_general && !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+            if let Some((raw_key, raw_val)) = trimmed.split_once('=') {
+                let key = raw_key.trim();
+                if key.eq_ignore_ascii_case("menu_key") && menu_key_idx.is_none() {
+                    menu_key_idx = Some(lines.len());
+                }
+                if key.eq_ignore_ascii_case("menu_pad") {
+                    pad_found = true;
+                    let clean_val = raw_val.split(['#', ';']).next().unwrap_or("").trim();
+                    if clean_val.is_empty() {
+                        lines.push(format!("menu_pad={MANGO_MENU_PAD_DEFAULT}"));
+                        changed = true;
+                    } else {
+                        lines.push(line.to_owned());
+                    }
+                    continue;
+                }
+            }
+        }
+        lines.push(line.to_owned());
+    }
+
+    if !pad_found {
+        let insert_idx = menu_key_idx
+            .map(|idx| idx + 1)
+            .or(first_section_idx)
+            .unwrap_or(lines.len());
+        lines.insert(insert_idx, format!("menu_pad={MANGO_MENU_PAD_DEFAULT}"));
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    let mut out = String::new();
+    if has_bom {
+        out.push('\u{feff}');
+    }
+    out.push_str(&lines.join(nl));
+    if body_raw.ends_with('\n') || !body_raw.is_empty() {
+        out.push_str(nl);
+    }
+    let tmp = ini_path.with_file_name("settings.ini.part");
+    fs::write(&tmp, out.as_bytes())?;
+    if let Err(err) = fs::rename(&tmp, ini_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(true)
+}
+
+pub fn ensure_mango_menu_pad_default(mods_dir: &Path) -> io::Result<bool> {
+    let mut updated = false;
+    for ini_path in [
+        mods_dir.join("plugins").join("MangoMenu").join("settings.ini"),
+        mods_dir.join("MangoMenu").join("settings.ini"),
+    ] {
+        if ensure_mango_menu_pad_in_ini(&ini_path)? {
+            updated = true;
+        }
+    }
+    Ok(updated)
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn file_mtime_newer(candidate: &Path, existing: &Path) -> bool {
+    let Ok(cm) = fs::metadata(candidate) else {
+        return false;
+    };
+    if !cm.is_file() || cm.len() == 0 {
+        return false;
+    }
+    let Ok(em) = fs::metadata(existing) else {
+        return true;
+    };
+    if !em.is_file() || em.len() == 0 {
+        return true;
+    }
+    match (cm.modified(), em.modified()) {
+        (Ok(ct), Ok(et)) => ct > et,
+        _ => false,
+    }
+}
+
+fn collect_active_mod_names_lower(vault: &Path) -> std::collections::HashSet<String> {
+    let mut active = std::collections::HashSet::new();
+    for dir in [vault.to_path_buf(), vault.join("plugins")] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && larp_modman::mod_kind(&p).is_some() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    active.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    active
+}
+
+pub(crate) fn deduplicate_enabled_vs_disabled(vault: &Path) -> io::Result<Vec<String>> {
+    let disabled_dir = vault.join(larp_modman::DISABLED_DIR);
+    if !disabled_dir.is_dir() || is_reparse_or_symlink(&disabled_dir) {
+        return Ok(Vec::new());
+    }
+    let active = collect_active_mod_names_lower(vault);
+    if active.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(&disabled_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() || is_reparse_or_symlink(&path) || larp_modman::mod_kind(&path).is_none()
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if active.contains(&name.to_ascii_lowercase()) {
+            fs::remove_file(&path)?;
+            removed.push(name);
+        }
+    }
+    Ok(removed)
+}
+
+fn merge_catalog_state_no_clobber(src_state_path: &Path, dst_state_path: &Path) -> Result<()> {
+    if !src_state_path.is_file() || is_reparse_or_symlink(src_state_path) {
+        return Ok(());
+    }
+    let src_bytes = fs::read(src_state_path)?;
+    if !is_non_empty_file(dst_state_path) {
+        if let Some(parent) = dst_state_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        return crate::settings::atomic_write(dst_state_path, &src_bytes);
+    }
+    let Ok(src_state) = serde_json::from_slice::<crate::mod_catalog::CatalogState>(&src_bytes) else {
+        return Ok(());
+    };
+    let dst_bytes = fs::read(dst_state_path)?;
+    let Ok(mut dst_state) = serde_json::from_slice::<crate::mod_catalog::CatalogState>(&dst_bytes)
+    else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for (id, rec) in src_state.installed {
+        if !dst_state.installed.contains_key(&id) {
+            dst_state.installed.insert(id, rec);
+            changed = true;
+        }
+    }
+    if changed {
+        let encoded = serde_json::to_vec_pretty(&dst_state)?;
+        crate::settings::atomic_write(dst_state_path, &encoded)?;
+    }
+    Ok(())
+}
+
+fn copy_file_no_clobber(src: &Path, dst: &Path) -> io::Result<bool> {
+    if !src.is_file() || is_reparse_or_symlink(src) || is_reparse_or_symlink(dst) {
+        return Ok(false);
+    }
+    if is_non_empty_file(dst) {
+        return Ok(false);
+    }
+    copy_file_atomic(src, dst)?;
+    Ok(true)
+}
+
+fn merge_dir_no_clobber(
+    src_root: &Path,
+    dst_root: &Path,
+    active_mods: &std::collections::HashSet<String>,
+    skip_legacy_disabled_orphans: bool,
+    rel_prefix: &str,
+) -> Result<()> {
+    if !src_root.is_dir() || is_reparse_or_symlink(src_root) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(src_root)? {
+        let entry = entry?;
+        let sp = entry.path();
+        if is_reparse_or_symlink(&sp) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let rel = if rel_prefix.is_empty() {
+            lower.clone()
+        } else {
+            format!("{rel_prefix}/{lower}")
+        };
+
+        if is_arabic_prefix(&name) {
+            continue;
+        }
+        if rel == MOD_ISOLATION_MARKER
+            || rel == LEGACY_PORT_CONSOLIDATION_MARKER
+            || rel == "quarantine"
+            || rel == ".downloads"
+            || rel == "removed"
+        {
+            continue;
+        }
+        if skip_legacy_disabled_orphans
+            && (rel == "disabled/xinput1_4.dll" || rel == "disabled/.companions/vise-host")
+        {
+            continue;
+        }
+        if rel == ".catalog-state.json" {
+            merge_catalog_state_no_clobber(&sp, &dst_root.join(".catalog-state.json"))?;
+            continue;
+        }
+
+        let dp = dst_root.join(&name);
+        if sp.is_dir() {
+            merge_dir_no_clobber(
+                &sp,
+                &dp,
+                active_mods,
+                skip_legacy_disabled_orphans,
+                &rel,
+            )?;
+        } else if sp.is_file() {
+            // Collision guard: never stage a disabled/<mod> copy when <mod> is active.
+            if rel_prefix == "disabled"
+                && larp_modman::mod_kind(&sp).is_some()
+                && active_mods.contains(&lower)
+            {
+                continue;
+            }
+            copy_file_no_clobber(&sp, &dp)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_arabic_missing_no_clobber(src: &Path, dst: &Path) -> Result<()> {
+    if !src.exists() || is_reparse_or_symlink(src) || is_reparse_or_symlink(dst) {
+        return Ok(());
+    }
+    if src.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let sp = entry.path();
+            if is_reparse_or_symlink(&sp) {
+                continue;
+            }
+            let dp = dst.join(entry.file_name());
+            copy_arabic_missing_no_clobber(&sp, &dp)?;
+        }
+        return Ok(());
+    }
+    if src.is_file() && !is_non_empty_file(dst) {
+        copy_file_atomic(src, dst)?;
+    }
+    Ok(())
+}
+
+fn migrate_legacy_arabic_into_engine(legacy_port_dir: &Path, engine_root: &Path) -> Result<()> {
+    let engine_arab = arabic_dir(engine_root);
+    if crate::arabic_mod::is_pack_installed(&engine_arab) {
+        return Ok(());
+    }
+    let port_arab = arabic_dir(legacy_port_dir);
+    if port_arab.is_dir() && !is_reparse_or_symlink(&port_arab) {
+        copy_arabic_missing_no_clobber(&port_arab, &engine_arab)?;
+    }
+    if !crate::arabic_mod::is_pack_installed(&engine_arab) {
+        for sub in ["", "disabled", "plugins"] {
+            let base = if sub.is_empty() {
+                legacy_port_dir.join("mods")
+            } else {
+                legacy_port_dir.join("mods").join(sub)
+            };
+            if !base.is_dir() || is_reparse_or_symlink(&base) {
+                continue;
+            }
+            for entry in fs::read_dir(&base)? {
+                let entry = entry?;
+                let sp = entry.path();
+                if is_reparse_or_symlink(&sp) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_arabic_prefix(&name) || name.to_ascii_lowercase().ends_with(".log") {
+                    continue;
+                }
+                copy_arabic_missing_no_clobber(&sp, &engine_arab.join(&name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_legacy_port_mod_orphans(legacy_port_dir: &Path) {
+    let port_disabled = legacy_port_dir.join("mods").join(larp_modman::DISABLED_DIR);
+    if !port_disabled.is_dir() || is_reparse_or_symlink(&port_disabled) {
+        return;
+    }
+    let orphan_xinput = port_disabled.join("xinput1_4.dll");
+    if orphan_xinput.is_file() && !is_reparse_or_symlink(&orphan_xinput) {
+        let _ = fs::remove_file(&orphan_xinput);
+    }
+    let companions_dir = port_disabled.join(COMPANIONS_STASH_DIR);
+    let orphan_vise_host = companions_dir.join("vise-host");
+    if orphan_vise_host.exists() {
+        let _ = remove_dir_no_reparse(&orphan_vise_host);
+    }
+    if companions_dir.is_dir() {
+        let _ = fs::remove_dir(&companions_dir);
+    }
+    let _ = fs::remove_dir(&port_disabled);
+}
+
+fn consolidate_legacy_port_mods_into_engine_inner(
+    legacy_port_dir: &Path,
+    engine_root: &Path,
+    presets_dir: Option<&Path>,
+) -> Result<bool> {
+    if legacy_port_dir.as_os_str().is_empty()
+        || engine_root.as_os_str().is_empty()
+        || !legacy_port_dir.is_dir()
+        || !engine_root.is_dir()
+    {
+        return Ok(false);
+    }
+    if crate::config::norm_path_key(legacy_port_dir) == crate::config::norm_path_key(engine_root)
+        || same_file::is_same_file(legacy_port_dir, engine_root).unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    if is_reparse_or_symlink(legacy_port_dir) || is_reparse_or_symlink(engine_root) {
+        return Ok(false);
+    }
+
+    let engine_vault = mods_vault_dir(engine_root);
+    let marker = engine_vault.join(LEGACY_PORT_CONSOLIDATION_MARKER);
+    if marker.is_file() {
+        return Ok(false);
+    }
+
+    let port_vault = mods_vault_dir(legacy_port_dir);
+    let port_mods = mods_staging_dir(legacy_port_dir);
+    let port_arab = arabic_dir(legacy_port_dir);
+    if !port_vault.is_dir() && !port_mods.is_dir() && !port_arab.is_dir() {
+        return Ok(false);
+    }
+
+    // Preserve any newer Engine\mods\vise.ini (or syncable user configs) BEFORE isolation/merge.
+    let engine_staging = mods_staging_dir(engine_root);
+    let engine_staging_vise = engine_staging.join("vise.ini");
+    let engine_vault_vise = engine_vault.join("vise.ini");
+    let port_vault_vise = port_vault.join("vise.ini");
+    if engine_staging_vise.is_file() && !is_reparse_or_symlink(&engine_staging_vise) {
+        let newer_than_vault = file_mtime_newer(&engine_staging_vise, &engine_vault_vise);
+        let newer_than_port = file_mtime_newer(&engine_staging_vise, &port_vault_vise);
+        if newer_than_vault && (newer_than_port || !port_vault_vise.is_file()) {
+            copy_file_atomic(&engine_staging_vise, &engine_vault_vise)?;
+        }
+    }
+
+    // Ensure Engine root has mods-vault/.migrated-v3-isolation, arabic/, and mods/.
+    migrate_mods_isolation_once_inner(engine_root)?;
+    if engine_staging.is_dir() && !is_reparse_or_symlink(&engine_staging) {
+        sync_back_user_configs(&engine_staging, &engine_vault)?;
+    }
+
+    // Pre-collect active mod names from Engine\mods-vault and Port\mods-vault so conflicting
+    // disabled/ copies are never imported over enabled mods.
+    let mut active_mods = collect_active_mod_names_lower(&engine_vault);
+    active_mods.extend(collect_active_mod_names_lower(&port_vault));
+
+    // (a) Non-clobbering merge of Port\mods-vault into Engine\mods-vault.
+    if port_vault.is_dir() {
+        merge_dir_no_clobber(&port_vault, &engine_vault, &active_mods, false, "")?;
+    }
+
+    // Also merge any non-Arabic, non-orphan payloads from legacy Port\mods (if not already in vault).
+    if port_mods.is_dir() {
+        let mut active_after_vault = collect_active_mod_names_lower(&engine_vault);
+        active_after_vault.extend(collect_active_mod_names_lower(&port_mods));
+        merge_dir_no_clobber(&port_mods, &engine_vault, &active_after_vault, true, "")?;
+    }
+
+    // (b) Deduplicate any remaining enabled-vs-disabled filename collisions in Engine\mods-vault.
+    let _ = deduplicate_enabled_vs_disabled(&engine_vault)?;
+
+    // (c) Migrate Port\mods\arabic_data & gta6_arabic_* (and Port\arabic) into Engine\arabic if needed.
+    migrate_legacy_arabic_into_engine(legacy_port_dir, engine_root)?;
+
+    // Reconcile mod engines & relocate root built-in plugins into plugins/ on Engine\mods-vault.
+    let resolved_presets = presets_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| engine_root.join("presets").join("standard-mods"));
+    crate::mod_catalog::reconcile_engines(&engine_vault, &resolved_presets)?;
+    relocate_builtin_root_plugins(&engine_vault)?;
+    ensure_mango_menu_pad_default(&engine_vault)?;
+
+    // Clean orphaned Port\mods\disabled\xinput1_4.dll and Port\mods\disabled\.companions\vise-host.
+    cleanup_legacy_port_mod_orphans(legacy_port_dir);
+
+    fs::write(&marker, b"v3-consolidated\n")?;
+    Ok(true)
+}
+
+pub fn consolidate_legacy_port_mods_into_engine_with_presets(
+    legacy_port_dir: &Path,
+    engine_root: &Path,
+    presets_dir: Option<&Path>,
+) -> std::result::Result<bool, String> {
+    let _guard = MOD_ISOLATION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    consolidate_legacy_port_mods_into_engine_inner(legacy_port_dir, engine_root, presets_dir)
+        .map_err(|err| format!("{err:#}"))
+}
+
+pub fn consolidate_legacy_port_mods_into_engine(
+    legacy_port_dir: &Path,
+    engine_root: &Path,
+) -> std::result::Result<bool, String> {
+    consolidate_legacy_port_mods_into_engine_with_presets(legacy_port_dir, engine_root, None)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModLaunchPlan {
     Vanilla,
@@ -2998,6 +3532,42 @@ fn stage_active_arabic_into_staging(
     Ok(())
 }
 
+fn collect_staged_files_for_log(staging: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    for (dir, prefix) in [(staging.to_path_buf(), ""), (staging.join("plugins"), "plugins/")] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                files.push(format!("{prefix}{}", entry.file_name().to_string_lossy()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn resolve_vault_for_launch(port_root: &Path, custom_mods_dir: Option<&Path>) -> PathBuf {
+    custom_mods_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| !is_legacy_port_mods_or_vault_path(p, port_root))
+        .map(|custom| {
+            if custom
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("mods"))
+                && let Some(parent) = custom.parent().filter(|p| !p.as_os_str().is_empty())
+                && mods_vault_dir(parent).join(MOD_ISOLATION_MARKER).exists()
+            {
+                authoritative_mods_dir(parent)
+            } else {
+                custom.to_path_buf()
+            }
+        })
+        .unwrap_or_else(|| mods_vault_dir(port_root))
+}
+
 fn prepare_launch_isolation_with_expected_sha(
     port_root: &Path,
     mods_enabled: bool,
@@ -3012,10 +3582,7 @@ fn prepare_launch_isolation_with_expected_sha(
     migrate_mods_isolation_once_inner(port_root)?;
 
     let staging = mods_staging_dir(port_root);
-    let vault = custom_mods_dir
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| mods_vault_dir(port_root));
+    let vault = resolve_vault_for_launch(port_root, custom_mods_dir);
     let arab = arabic_dir(port_root);
     ensure!(
         staging != arab && staging != vault,
@@ -3052,16 +3619,24 @@ fn prepare_launch_isolation_with_expected_sha(
     clear_staging_dir(&staging)?;
 
     if !mods_enabled {
-        return Ok(match arabic_dll {
+        let plan = match arabic_dll {
             Some(dll) => {
                 stage_active_arabic_into_staging(&arab, &staging, &dll)?;
                 ModLaunchPlan::ArabicOnlyClean {
-                    mods_dir: staging,
+                    mods_dir: staging.clone(),
                     arabic_dll: dll,
                 }
             }
             None => ModLaunchPlan::Vanilla,
-        });
+        };
+        let staged = collect_staged_files_for_log(&staging);
+        eprintln!(
+            "[mods-isolation] vault={} staging={} mods_enabled=false has_vise=false staged={:?}",
+            vault.display(),
+            staging.display(),
+            staged
+        );
+        return Ok(plan);
     }
 
     let (_has_reshade, has_vise) = copy_enabled_vault_to_staging(&vault, &staging)?;
@@ -3080,6 +3655,14 @@ fn prepare_launch_isolation_with_expected_sha(
     if let Some(ref dll) = arabic_dll {
         stage_active_arabic_into_staging(&arab, &staging, dll)?;
     }
+    let staged = collect_staged_files_for_log(&staging);
+    eprintln!(
+        "[mods-isolation] vault={} staging={} mods_enabled=true has_vise={} staged={:?}",
+        vault.display(),
+        staging.display(),
+        has_vise,
+        staged
+    );
     Ok(ModLaunchPlan::ModsOn {
         mods_dir: staging,
         arabic_dll,
@@ -3113,10 +3696,7 @@ pub fn sync_back_and_clean_staging(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let staging = mods_staging_dir(port_root);
-    let vault = custom_mods_dir
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| mods_vault_dir(port_root));
+    let vault = resolve_vault_for_launch(port_root, custom_mods_dir);
     if staging == vault {
         return Ok(());
     }
@@ -3997,7 +4577,7 @@ mod tests {
         assert_eq!(fs::read(mods_dir.join("plugins/MangoMenu.asi")).unwrap(), mango_bytes);
         assert_eq!(
             fs::read_to_string(mods_dir.join("plugins/MangoMenu/settings.ini")).unwrap(),
-            "theme=vice\n"
+            "theme=vice\nmenu_pad=LB+RB+Down\n"
         );
         let root_asi_count = fs::read_dir(&mods_dir)
             .unwrap()

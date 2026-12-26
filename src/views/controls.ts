@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { keybindGroups } from '../controls'
-import { getLang } from '../i18n/index'
+import { getLang, tHtml } from '../i18n/index'
 import type { AutoCenterMode, Bindings, BindingsPayload, Config, InputMode, LmbStateDto, LmbValuePatch, ShellViewContext, SprintMode } from '../types'
 
 const esc = (v: string): string =>
@@ -311,7 +311,7 @@ export function mountControlsView(container: HTMLElement, ctx: ShellViewContext)
   let statusMsg = ''
   let errorMsg = ''
   let search = ''
-  let showKbEditor = (ctx.config.launch.inputMode ?? 'mnk') === 'mnk'
+  let showKbEditor = true
   let resetConfirm = false
   let listening: { action: string; slotIndex: number } | null = null
 
@@ -636,29 +636,31 @@ export function mountControlsView(container: HTMLElement, ctx: ShellViewContext)
         <section class="vc-card">
           <div class="vc-card-head">
             <div>
-              <h2 class="vc-card-title">${isAr ? 'طريقة التحكم ورموز الأزرار' : 'Input Device & Button Prompts'}</h2>
-              <p class="vc-card-sub">${isAr ? 'اختر جهاز اللعب ليظهر داخل اللعبة بالرموز الصحيحة تلقائياً.' : 'Choose how you play — button prompts adapt automatically inside the game.'}</p>
+              <h2 class="vc-card-title">${tHtml('ovh.controls.sectionTitle')}</h2>
+              <p class="vc-card-sub">${tHtml('ovh.controls.sectionSub')}</p>
             </div>
-            <span class="vc-badge vc-badge-ok">${isAr ? 'أزرارك محفوظة دائماً' : 'Keys Always Preserved'}</span>
+            <span class="vc-badge vc-badge-ok">${tHtml('ovh.controls.preservedBadge')}</span>
           </div>
 
           <div class="vc-grid-3">
             <button type="button" class="vc-choice-card${mode === 'mnk' ? ' is-active' : ''}" data-ctl-mode="mnk">
               ${ICON_KB}
               <strong style="font-size:14px;">${isAr ? 'لوحة المفاتيح والفأرة' : 'Keyboard & Mouse'}</strong>
-              <span style="font-size:12px;color:var(--vc-fg-subtle);">${isAr ? 'رموز المفاتيح وتصويب فأرة سلس.' : 'PC key prompts with responsive mouse aim.'}</span>
+              <span style="font-size:12px;color:var(--vc-fg-subtle);">${tHtml('ovh.controls.cardMnkDesc')}</span>
             </button>
             <button type="button" class="vc-choice-card${mode === 'playstation' ? ' is-active' : ''}" data-ctl-mode="playstation">
               ${ICON_PS}
               <strong style="font-size:14px;">${isAr ? `يد ${bdi('PlayStation')}` : 'PlayStation Controller'}</strong>
-              <span style="font-size:12px;color:var(--vc-fg-subtle);">${isAr ? `رموز ${bdi('PS5/PS4')} ودعم ${bdi('DualSense')}.` : 'PS5/PS4 symbols with DualSense support.'}</span>
+              <span style="font-size:12px;color:var(--vc-fg-subtle);">${tHtml('ovh.controls.cardPsDesc')}</span>
             </button>
             <button type="button" class="vc-choice-card${mode === 'xbox' ? ' is-active' : ''}" data-ctl-mode="xbox">
               ${ICON_XBOX}
               <strong style="font-size:14px;">${isAr ? `يد ${bdi('Xbox')}` : 'Xbox Controller'}</strong>
-              <span style="font-size:12px;color:var(--vc-fg-subtle);">${isAr ? `رموز ${bdi('Xbox')} الأصلية وتشغيل فوري.` : 'Native Xbox button prompts out of the box.'}</span>
+              <span style="font-size:12px;color:var(--vc-fg-subtle);">${tHtml('ovh.controls.cardXboxDesc')}</span>
             </button>
           </div>
+
+          <div class="vc-banner is-info" style="margin-top:10px;font-size:12px;">${tHtml('ovh.controls.engineSettingsChord')}</div>
 
           <div class="vc-status-slot" style="min-height:44px;margin-top:10px;display:flex;align-items:center;">
             ${errorMsg ? `<div class="vc-banner is-danger" dir="auto" style="width:100%;margin:0;">${esc(errorMsg)}</div>` : statusMsg ? `<div class="vc-banner is-ok" style="width:100%;margin:0;">${esc(statusMsg)}</div>` : ''}
@@ -668,8 +670,8 @@ export function mountControlsView(container: HTMLElement, ctx: ShellViewContext)
             mode === 'xbox'
               ? `<div class="vc-banner is-ok" style="margin-top:12px;">${
                   isAr
-                    ? 'يد Xbox جاهزة للعمل فوراً (Plug & Play) — فقط وصلها واضغط تشغيل!'
-                    : 'Xbox Controller is Plug & Play ready — just connect your controller and press Play!'
+                    ? `يد ${bdi('Xbox')} جاهزة للعمل فوراً — فقط وصّلها واضغط تشغيل! يستمر الكيبورد والماوس بالعمل في أي وقت.`
+                    : 'Xbox Controller is Plug & Play ready — just connect your controller and press Play! Keyboard & mouse still work anytime.'
                 }</div>`
               : ''
           }
@@ -701,27 +703,24 @@ export function mountControlsView(container: HTMLElement, ctx: ShellViewContext)
                     </label>
                   </div>
                   <div style="margin-top:12px;">
-                    <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="dsSaveBtn">${isAr ? 'حفظ إعدادات DualSense' : 'Save DualSense Settings'}</button>
+                    <button type="button" class="vc-btn vc-btn-primary vc-btn-sm" id="dsSaveBtn">${isAr ? `حفظ إعدادات ${bdi('DualSense')}` : 'Save DualSense Settings'}</button>
                   </div>
                 </div>`
               : ''
           }
         </section>
 
-        ${
-          mode === 'mnk'
-            ? `<section class="vc-card">
+        <section class="vc-card" id="ctlKbBindingsCard">
           <div class="vc-card-head">
             <div>
               <h2 class="vc-card-title">${isAr ? 'تخصيص الكيبورد والماوس' : 'Keyboard & Mouse Bindings'}</h2>
-              <p class="vc-card-sub">${
-                isAr
-                  ? `اضغط على أي زر لإعادة تعيينه فوراً. ملف ${bdi('bindings.ini')} محفوظ دائماً عند التحديث.`
-                  : `Click any keycap to rebind live. Your ${bdi('bindings.ini')} is never overwritten on updates.`
-              }</p>
+              <p class="vc-card-sub">${tHtml('ovh.controls.kbBindingsSub')}</p>
             </div>
             <div class="vc-row" style="gap:8px;">
               <span class="vc-badge ${payload?.exists ? 'vc-badge-ok' : 'vc-badge-muted'}">${payload?.exists ? bdi('bindings.ini') : (isAr ? 'افتراضي' : 'Default')}</span>
+              <button type="button" class="vc-btn vc-btn-ghost vc-btn-sm" id="ctlToggleKbEditorBtn" aria-expanded="${showKbEditor ? 'true' : 'false'}">${
+                showKbEditor ? (isAr ? 'طيّ المحرر' : 'Collapse') : (isAr ? 'فتح المحرر' : 'Expand')
+              }</button>
             </div>
           </div>
 
@@ -731,18 +730,21 @@ export function mountControlsView(container: HTMLElement, ctx: ShellViewContext)
           </div>` : ''}
 
           ${showKbEditor ? renderKbEditorSection(isAr) : ''}
-        </section>`
-            : ''
-        }
+        </section>
       </div>
     `
+
+    container.querySelector('#ctlToggleKbEditorBtn')?.addEventListener('click', () => {
+      if (showKbEditor) stopListening()
+      showKbEditor = !showKbEditor
+      render()
+    })
 
     container.querySelectorAll<HTMLButtonElement>('[data-ctl-mode]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const raw = btn.dataset.ctlMode
         const nextMode: InputMode = raw === 'playstation' || raw === 'xbox' ? raw : 'mnk'
-        if (nextMode !== 'mnk') stopListening()
-        showKbEditor = nextMode === 'mnk'
+        stopListening()
         statusMsg = ''
         errorMsg = ''
         const prev = ctx.config

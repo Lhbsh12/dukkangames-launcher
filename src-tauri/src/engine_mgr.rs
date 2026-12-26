@@ -156,7 +156,7 @@ fn verify_manifest_signature_with_key(
 /// Fetches and verifies `latest.json` + `latest.json.sig` from the CDN, falling back to
 /// `Lhbsh12/dukkangames-launcher` tag `engine-v1.0.3`.
 pub fn fetch_verified_engine_meta(client: &Client) -> Result<EngineMeta> {
-    let mut last_err = None;
+    let mut errors: Vec<String> = Vec::new();
     for (manifest_url, sig_url) in engine_fallback_urls() {
         let attempt = (|| -> Result<EngineMeta> {
             let payload = client
@@ -181,10 +181,13 @@ pub fn fetch_verified_engine_meta(client: &Client) -> Result<EngineMeta> {
         })();
         match attempt {
             Ok(meta) => return Ok(meta),
-            Err(err) => last_err = Some(err),
+            Err(err) => errors.push(format!("{manifest_url}: {err:#}")),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No engine update sources configured")))
+    if errors.is_empty() {
+        anyhow::bail!("No engine update sources configured");
+    }
+    anyhow::bail!("All engine update sources failed: {}", errors.join(" | "))
 }
 
 fn file_contains_shader_abi_stamp(path: &Path) -> bool {
@@ -387,11 +390,89 @@ fn extract_engine_zip_to_stage(zip_path: &Path, stage_dir: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Downloads, Ed25519-verifies metadata, SHA-256-verifies both ZIP (when provided) and
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn check_not_downgrade(dest_dir: &Path, remote_version: &str, allow_downgrade: bool) -> Result<()> {
+    if allow_downgrade {
+        return Ok(());
+    }
+    let Ok(raw) = fs::read_to_string(dest_dir.join(ENGINE_META_FILE)) else {
+        return Ok(());
+    };
+    let Ok(local_meta) = parse_engine_meta(&raw) else {
+        return Ok(());
+    };
+    if let (Some(remote), Some(local)) = (
+        parse_semver(remote_version),
+        parse_semver(&local_meta.version),
+    ) {
+        ensure!(
+            remote >= local,
+            "Refusing silent engine downgrade from installed {} to remote {}",
+            local_meta.version.trim(),
+            remote_version.trim()
+        );
+    }
+    Ok(())
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn verify_zip_sha256(zip_path: &Path, expected_zip_sha256: &str) -> Result<()> {
+    let expected = expected_zip_sha256.trim();
+    ensure!(
+        is_valid_sha256_hex(expected),
+        "Engine manifest missing valid 64-hex zip_sha256"
+    );
+    let actual_zip = sha256_file_hex(zip_path)?;
+    ensure!(
+        actual_zip.eq_ignore_ascii_case(expected),
+        "Engine archive SHA-256 mismatch (expected {expected}, got {actual_zip})"
+    );
+    Ok(())
+}
+
+struct InstallCleanupGuard {
+    part_path: PathBuf,
+    stage_dir: PathBuf,
+}
+
+impl Drop for InstallCleanupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.stage_dir);
+        let _ = fs::remove_file(&self.part_path);
+    }
+}
+
+/// Downloads, Ed25519-verifies metadata, SHA-256-verifies both ZIP and
 /// staged `DukkanGamesEngine.exe`, and atomically installs into `dest_dir`.
 pub fn install_verified_engine<F: FnMut(&str, u64, Option<u64>, &str)>(
     client: &Client,
     dest_dir: &Path,
+    on_progress: F,
+) -> Result<(PathBuf, EngineMeta)> {
+    install_verified_engine_with_options(client, dest_dir, false, on_progress)
+}
+
+/// Same as [`install_verified_engine`], with an explicit `allow_downgrade` override.
+pub fn install_verified_engine_with_options<F: FnMut(&str, u64, Option<u64>, &str)>(
+    client: &Client,
+    dest_dir: &Path,
+    allow_downgrade: bool,
     mut on_progress: F,
 ) -> Result<(PathBuf, EngineMeta)> {
     ensure!(
@@ -402,9 +483,14 @@ pub fn install_verified_engine<F: FnMut(&str, u64, Option<u64>, &str)>(
     fs::create_dir_all(dest_dir)?;
     on_progress("checking", 0, None, "Checking verified engine release…");
     let meta = fetch_verified_engine_meta(client)?;
+    check_not_downgrade(dest_dir, &meta.version, allow_downgrade)?;
     ensure!(
-        meta.sha256.len() == 64 && meta.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        is_valid_sha256_hex(&meta.sha256),
         "Engine manifest missing valid 64-hex sha256"
+    );
+    ensure!(
+        is_valid_sha256_hex(&meta.zip_sha256),
+        "Engine manifest missing valid 64-hex zip_sha256"
     );
     let zip_name = validate_safe_zip_name(&meta.zip)?;
     let clean_ver = meta.version.trim().trim_start_matches(['v', 'V']);
@@ -424,6 +510,12 @@ pub fn install_verified_engine<F: FnMut(&str, u64, Option<u64>, &str)>(
     }
 
     let part_path = dest_dir.join(".tmp-engine.zip.part");
+    let stage_dir = dest_dir.join(format!(".tmp-engine-stage-{}", std::process::id()));
+    let cleanup = InstallCleanupGuard {
+        part_path: part_path.clone(),
+        stage_dir: stage_dir.clone(),
+    };
+
     let mut downloaded_ok = false;
     let mut last_err = None;
     for url in &urls {
@@ -479,42 +571,20 @@ pub fn install_verified_engine<F: FnMut(&str, u64, Option<u64>, &str)>(
     }
 
     on_progress("verifying", 0, None, "Verifying engine checksum…");
-    if !meta.zip_sha256.trim().is_empty() {
-        let actual_zip = sha256_file_hex(&part_path)?;
-        if !actual_zip.eq_ignore_ascii_case(meta.zip_sha256.trim()) {
-            let _ = fs::remove_file(&part_path);
-            anyhow::bail!(
-                "Engine archive SHA-256 mismatch (expected {}, got {actual_zip})",
-                meta.zip_sha256.trim()
-            );
-        }
-    }
+    verify_zip_sha256(&part_path, &meta.zip_sha256)?;
 
-    let stage_dir = dest_dir.join(format!(".tmp-engine-stage-{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage_dir);
     fs::create_dir_all(&stage_dir)?;
-    let extract_res = extract_engine_zip_to_stage(&part_path, &stage_dir);
-    if let Err(err) = extract_res {
-        let _ = fs::remove_dir_all(&stage_dir);
-        let _ = fs::remove_file(&part_path);
-        return Err(err);
-    }
+    extract_engine_zip_to_stage(&part_path, &stage_dir)?;
 
     let staged_exe = stage_dir.join(ENGINE_EXE_NAME);
-    if !staged_exe.is_file() {
-        let _ = fs::remove_dir_all(&stage_dir);
-        let _ = fs::remove_file(&part_path);
-        anyhow::bail!("Engine archive missing {ENGINE_EXE_NAME}");
-    }
+    ensure!(staged_exe.is_file(), "Engine archive missing {ENGINE_EXE_NAME}");
     let actual_exe_sha = sha256_file_hex(&staged_exe)?;
-    if !actual_exe_sha.eq_ignore_ascii_case(meta.sha256.trim()) {
-        let _ = fs::remove_dir_all(&stage_dir);
-        let _ = fs::remove_file(&part_path);
-        anyhow::bail!(
-            "Staged {ENGINE_EXE_NAME} SHA-256 mismatch (expected {}, got {actual_exe_sha})",
-            meta.sha256.trim()
-        );
-    }
+    ensure!(
+        actual_exe_sha.eq_ignore_ascii_case(meta.sha256.trim()),
+        "Staged {ENGINE_EXE_NAME} SHA-256 mismatch (expected {}, got {actual_exe_sha})",
+        meta.sha256.trim()
+    );
 
     on_progress("installing", 0, None, "Installing verified engine…");
     let dest_exe = dest_dir.join(ENGINE_EXE_NAME);
@@ -528,8 +598,6 @@ pub fn install_verified_engine<F: FnMut(&str, u64, Option<u64>, &str)>(
             if old_exe.exists() {
                 let _ = fs::rename(&old_exe, &dest_exe);
             }
-            let _ = fs::remove_dir_all(&stage_dir);
-            let _ = fs::remove_file(&part_path);
             return Err(err).context("Replacing DukkanGamesEngine.exe");
         }
     }
@@ -549,22 +617,33 @@ pub fn install_verified_engine<F: FnMut(&str, u64, Option<u64>, &str)>(
     for file_name in ["shader-manifest.json", "shader_tune_table.json"] {
         let sf = stage_dir.join(file_name);
         if sf.is_file() {
-            let _ = fs::copy(&sf, dest_dir.join(file_name));
+            let dst = dest_dir.join(file_name);
+            fs::copy(&sf, &dst)
+                .with_context(|| format!("Copying {file_name} to {}", dst.display()))?;
         }
     }
 
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
     crate::activation::atomic_write_bytes(&dest_dir.join(ENGINE_META_FILE), &meta_bytes)?;
-    let _ = fs::remove_dir_all(&stage_dir);
-    let _ = fs::remove_file(&part_path);
+    drop(cleanup);
     on_progress("ready", 1, Some(1), "Engine verified and ready.");
     Ok((dest_exe, meta))
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
+    use std::io::Read;
+    let mut file = fs::File::open(path).with_context(|| format!("Opening {}", path.display()))?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("Reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -711,5 +790,49 @@ mod tests {
         );
         fs::write(meta_dir.path().join(ENGINE_META_FILE), meta).unwrap();
         assert!(is_v3_compatible_engine(&meta_exe));
+    }
+
+    #[test]
+    fn semver_anti_downgrade_blocks_remote_older_than_local_unless_allowed() {
+        assert_eq!(parse_semver("1.0.3"), Some((1, 0, 3)));
+        assert_eq!(parse_semver("v2.10.4-rc1"), Some((2, 10, 4)));
+        assert_eq!(parse_semver("V1.2.3+meta"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("1.2"), None);
+        assert_eq!(parse_semver("1.2.3.4"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_not_downgrade(dir.path(), "1.0.0", false).is_ok());
+
+        fs::write(dir.path().join(ENGINE_META_FILE), r#"{"version":"1.2.0"}"#).unwrap();
+        assert!(check_not_downgrade(dir.path(), "1.1.9", false).is_err());
+        assert!(check_not_downgrade(dir.path(), "1.1.9", true).is_ok());
+        assert!(check_not_downgrade(dir.path(), "1.2.0", false).is_ok());
+        assert!(check_not_downgrade(dir.path(), "1.2.1", false).is_ok());
+    }
+
+    #[test]
+    fn verify_zip_sha256_requires_valid_64_hex_matching_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("engine.zip");
+        fs::write(&zip_path, b"PK\x03\x04test-archive-bytes").unwrap();
+        let expected = sha256_file_hex(&zip_path).unwrap();
+
+        assert!(verify_zip_sha256(&zip_path, "").is_err());
+        assert!(verify_zip_sha256(&zip_path, "   ").is_err());
+        assert!(verify_zip_sha256(&zip_path, "deadbeef").is_err());
+        assert!(verify_zip_sha256(&zip_path, &"z".repeat(64)).is_err());
+        assert!(verify_zip_sha256(&zip_path, &"0".repeat(64)).is_err());
+        assert!(verify_zip_sha256(&zip_path, &expected).is_ok());
+        assert!(verify_zip_sha256(&zip_path, &expected.to_ascii_uppercase()).is_ok());
+    }
+
+    #[test]
+    fn sha256_file_hex_streams_across_multiple_64kib_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi-chunk.bin");
+        let data: Vec<u8> = (0..(200 * 1024 + 137)).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+        let expected = format!("{:x}", Sha256::digest(&data));
+        assert_eq!(sha256_file_hex(&path).unwrap(), expected);
     }
 }

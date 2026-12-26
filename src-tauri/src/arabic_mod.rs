@@ -166,18 +166,30 @@ fn verify_hash(actual: &str, expected: &str, label: &str) -> Result<()> {
 }
 
 /// Resolves the active mods directory with priority:
-/// `custom_mods_dir` > `LARP_MODS_DIR` > `<engine_root>/mods`.
+/// `custom_mods_dir` > `LARP_MODS_DIR` > `<engine_root>/mods`,
+/// ignoring stale legacy `DukkanGames Port\mods` / `mods-vault` paths when `engine_root` is set.
 pub fn resolve_mods_dir(
     engine_root: Option<&Path>,
     custom_mods_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = custom_mods_dir.filter(|p| !p.as_os_str().is_empty()) {
+    let is_legacy_for_engine = |candidate: &Path| {
+        engine_root
+            .filter(|p| !p.as_os_str().is_empty())
+            .is_some_and(|root| crate::mods::is_legacy_port_mods_or_vault_path(candidate, root))
+    };
+    if let Some(dir) = custom_mods_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| !is_legacy_for_engine(p))
+    {
         return Some(dir.to_path_buf());
     }
     if let Ok(env_dir) = std::env::var("LARP_MODS_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+            let p = PathBuf::from(trimmed);
+            if !is_legacy_for_engine(&p) {
+                return Some(p);
+            }
         }
     }
     engine_root

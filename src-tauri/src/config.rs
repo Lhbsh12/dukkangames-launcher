@@ -590,6 +590,15 @@ impl Config {
                     config.arabic_font = normalized_ar_font;
                     dirty = true;
                 }
+                if let Some(engine_root) = v3_engine_root_for_exe(&config.paths.larp_exe)
+                    && crate::mods::is_legacy_port_mods_or_vault_path(
+                        &config.paths.mods_dir,
+                        &engine_root,
+                    )
+                {
+                    config.paths.mods_dir = PathBuf::new();
+                    dirty = true;
+                }
                 if dirty {
                     if let Err(err) = config.save(base) {
                         eprintln!("config::load: failed to save normalized config: {err}");
@@ -787,6 +796,36 @@ pub fn is_legacy_port_dir(dir: &Path) -> bool {
     ["DukkanGamesPort.exe", "larp-launcher.exe", "DukkanPort.exe"]
         .iter()
         .any(|name| dir.join(name).is_file())
+}
+
+/// Resolves the v3 engine runtime root for `larp_exe` when it points to a v3 engine installation
+/// (e.g. `DukkanGames Engine\DukkanGamesEngine.exe`), returning `None` for legacy Port paths.
+pub fn v3_engine_root_for_exe(larp_exe: &Path) -> Option<PathBuf> {
+    if larp_exe.as_os_str().is_empty() {
+        return None;
+    }
+    let parent = larp_exe.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let named_engine_dir = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(ENGINE_SUBDIR_NAME));
+    let named_engine_exe = larp_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(crate::engine_mgr::ENGINE_EXE_NAME));
+    if is_legacy_port_dir(parent) {
+        if larp_exe.is_file() && crate::engine_mgr::is_v3_compatible_engine(larp_exe) {
+            return Some(parent.to_path_buf());
+        }
+        return None;
+    }
+    if named_engine_dir
+        || (larp_exe.is_file()
+            && (named_engine_exe || crate::engine_mgr::is_v3_compatible_engine(larp_exe)))
+    {
+        return Some(parent.to_path_buf());
+    }
+    None
 }
 
 /// Derives `<GTA 6 Main Folder>\DukkanGames Engine` outside `Game Files` from `game_dir`.

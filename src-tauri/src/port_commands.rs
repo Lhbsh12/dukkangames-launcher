@@ -1959,6 +1959,13 @@ where
         return Ok(());
     };
     if !is_eligible_root(gta_root) {
+        if !current_warm && on_c_drive {
+            eprintln!(
+                "[shader-cache] relocation skipped: target root '{}' is not an eligible NTFS SSD volume (e.g., exFAT or HDD); keeping shader cache on C:\\ ({})",
+                gta_root.display(),
+                current_cache.display()
+            );
+        }
         return Ok(());
     }
 

@@ -1102,6 +1102,16 @@ fn run_unified_boot_migrator_with_appdata(
         }
     }
 
+    let resolved_engine_root = dukkan_setup::config::v3_engine_root_for_exe(&cfg.paths.larp_exe);
+    if let Some(ref engine_root) = resolved_engine_root
+        && dukkan_setup::mods::is_legacy_port_mods_or_vault_path(
+            &cfg.paths.mods_dir,
+            engine_root,
+        )
+    {
+        cfg.paths.mods_dir = PathBuf::new();
+    }
+
     if let Some(ref src_dir) = source_dir_path {
         let mut legacy_data_dir_cand: Option<PathBuf> = None;
         if let Ok(Some(legacy_cfg)) = dukkan_setup::Config::read_saved(src_dir) {
@@ -1140,10 +1150,40 @@ fn run_unified_boot_migrator_with_appdata(
                     items_migrated.push(fname.to_owned());
                 }
             }
-            for dname in ["mods", "arabic", "SavesVault"] {
-                if copy_missing_or_newer_dir(&src_dir.join(dname), &base_dir.join(dname)).unwrap_or(0) > 0 {
-                    items_migrated.push(dname.to_owned());
+            let mods_target_root = resolved_engine_root.as_deref().unwrap_or(base_dir);
+            if src_dir.as_path() != mods_target_root {
+                if resolved_engine_root.is_some() {
+                    if let Ok(true) = dukkan_setup::mods::consolidate_legacy_port_mods_into_engine(
+                        src_dir,
+                        mods_target_root,
+                    ) {
+                        items_migrated.push("mods".to_owned());
+                    }
+                    if copy_missing_or_newer_dir(
+                        &src_dir.join("arabic"),
+                        &mods_target_root.join("arabic"),
+                    )
+                    .unwrap_or(0)
+                        > 0
+                    {
+                        items_migrated.push("arabic".to_owned());
+                    }
+                } else {
+                    for dname in ["mods", "arabic"] {
+                        if copy_missing_or_newer_dir(&src_dir.join(dname), &base_dir.join(dname))
+                            .unwrap_or(0)
+                            > 0
+                        {
+                            items_migrated.push(dname.to_owned());
+                        }
+                    }
                 }
+            }
+            if copy_missing_or_newer_dir(&src_dir.join("SavesVault"), &base_dir.join("SavesVault"))
+                .unwrap_or(0)
+                > 0
+            {
+                items_migrated.push("SavesVault".to_owned());
             }
         }
     }
@@ -1560,8 +1600,6 @@ fn main() {
                 let port_root = dukkan_setup::process::runtime_dir(&loaded_cfg.paths.larp_exe)
                     .unwrap_or_else(|_| setup_base.clone());
                 if port_root.exists() {
-                    let _ = dukkan_setup::mods::migrate_mods_isolation_once(&port_root);
-                    let mods_dir = dukkan_setup::mods::authoritative_mods_dir(&port_root);
                     let preset_dir = {
                         use tauri::Manager;
                         app.path()
@@ -1571,6 +1609,38 @@ fn main() {
                             .filter(|p| p.is_dir())
                             .unwrap_or_else(|| port_root.join("presets").join("standard-mods"))
                     };
+                    if !dukkan_setup::config::is_legacy_port_dir(&port_root) {
+                        let mut legacy_candidates: Vec<PathBuf> = Vec::new();
+                        if let Some(gp) = loaded_cfg.paths.game_dir.parent() {
+                            legacy_candidates.push(gp.join("DukkanGames Port"));
+                        }
+                        if let Some(pp) = port_root.parent() {
+                            legacy_candidates.push(pp.join("DukkanGames Port"));
+                        }
+                        if let Ok(raw) = std::fs::read_to_string(setup_base.join("migration-receipt.json"))
+                            && let Ok(rec) = serde_json::from_str::<MigrationReceipt>(&raw)
+                            && let Some(src) = rec.source_dir.filter(|s| !s.trim().is_empty())
+                        {
+                            legacy_candidates.push(PathBuf::from(src));
+                        }
+                        if let Some(legacy_port) = legacy_candidates.into_iter().find(|cand| {
+                            cand != &port_root
+                                && cand.is_dir()
+                                && !dukkan_setup::storage::has_reparse_component(cand)
+                        }) {
+                            if let Err(err) = dukkan_setup::mods::consolidate_legacy_port_mods_into_engine_with_presets(
+                                &legacy_port,
+                                &port_root,
+                                Some(&preset_dir),
+                            ) {
+                                eprintln!(
+                                    "[startup] legacy port mods consolidation warning: {err}"
+                                );
+                            }
+                        }
+                    }
+                    let _ = dukkan_setup::mods::migrate_mods_isolation_once(&port_root);
+                    let mods_dir = dukkan_setup::mods::authoritative_mods_dir(&port_root);
                     if preset_dir.is_dir() && mods_dir.is_dir() {
                         let all_off = larp_modman::is_all_off(&mods_dir);
                         let _ = dukkan_setup::mods::migrate_legacy_builtin_menus(
@@ -1578,6 +1648,9 @@ fn main() {
                             &preset_dir,
                             all_off,
                         );
+                    }
+                    if mods_dir.is_dir() {
+                        let _ = dukkan_setup::mods::ensure_mango_menu_pad_default(&mods_dir);
                     }
                 }
                 let legacy_primary = loaded_cfg.paths.data_dir.join("7952987A").join("settings.ini");

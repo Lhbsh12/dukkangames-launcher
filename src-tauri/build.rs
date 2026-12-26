@@ -25,6 +25,7 @@ fn main() {
     println!("cargo:rerun-if-changed=keys/manifest-signing.pub");
     println!("cargo:rerun-if-env-changed=DUKKAN_SETUP_API_BASE");
     println!("cargo:rerun-if-env-changed=DUKKAN_ALLOW_NON_MSVC");
+    println!("cargo:rerun-if-env-changed=DUKKAN_SHADER_ABI_SIG");
 
     // Guard against shipping a MinGW/gnullvm release binary: webview2-com-sys only links
     // WebView2LoaderStatic.lib statically under MSVC, falling back to an external
@@ -51,11 +52,14 @@ fn main() {
     println!("cargo:rustc-env=DUKKAN_PORT_APP_VERSION={pkg_version}");
     println!("cargo:rustc-env=DUKKAN_PORT_UPDATE_REPO=Lhbsh12/dukkangames-launcher");
     println!("cargo:rustc-env=DUKKAN_PORT_BUILD_ID=v{pkg_version}");
-    println!(
-        "cargo:rustc-env=DUKKAN_SHADER_ABI_SIG={}",
-        std::env::var("DUKKAN_SHADER_ABI_SIG")
-            .unwrap_or_else(|_| "c84b03fa12f22039cf3548ebeff094e63cb9a5071ea911decd95efe0b5ba816b".to_owned())
-    );
+    let shader_abi_sig = std::env::var("DUKKAN_SHADER_ABI_SIG")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            "c84b03fa12f22039cf3548ebeff094e63cb9a5071ea911decd95efe0b5ba816b".to_owned()
+        });
+    println!("cargo:rustc-env=DUKKAN_SHADER_ABI_SIG={shader_abi_sig}");
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     std::fs::write(
         out_dir.join("shipped_shaders.rs"),

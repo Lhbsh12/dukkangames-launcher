@@ -28,6 +28,18 @@ function esc(value: string): string {
   })
 }
 
+function formatBidiTokens(value: string): string {
+  return esc(value).replace(
+    /&(?:amp|lt|gt|quot|#39);|([A-Za-z0-9][A-Za-z0-9+.\-:_/\\()%]*(?:[ \t]+[A-Za-z0-9+.\-:_/\\()%]+)*)/g,
+    (match, token?: string) => {
+      if (!token) return match
+      const trimmed = token.trim()
+      if (!/[A-Za-z%\\]/.test(trimmed)) return match
+      return `<bdi dir="ltr" class="ltr-isolate">${trimmed}</bdi>`
+    },
+  )
+}
+
 function fmtSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -86,14 +98,15 @@ export function mountPreflightView(container: HTMLElement, _ctx?: { config?: unk
     const title = item ? (isAr ? item.titleAr : item.titleEn) : fallback
     const detail = item ? (isAr ? item.detailAr : item.detailEn) : ''
     const statusText = item ? item.level.toUpperCase() : 'INFO'
+    const formatText = (v: string) => (isAr ? formatBidiTokens(v) : esc(v))
     return `
       <div class="diag-kv">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <span class="diag-k">${esc(label)}</span>
+          <span class="diag-k">${formatText(label)}</span>
           <span class="status-pill ${levelPill(item?.level)}">${esc(statusText)}</span>
         </div>
-        <span class="diag-v">${esc(title)}</span>
-        ${detail ? `<span class="card-desc">${esc(detail)}</span>` : ''}
+        <span class="diag-v">${formatText(title)}</span>
+        ${detail ? `<span class="card-desc">${formatText(detail)}</span>` : ''}
       </div>
     `
   }
@@ -157,20 +170,22 @@ export function mountPreflightView(container: HTMLElement, _ctx?: { config?: unk
 
               <div class="diag-kv" style="flex-direction:row;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
                 <div style="display:flex;flex-direction:column;gap:2px;min-width:0;">
-                  <span class="diag-k">${isAr ? 'تحسين الذاكرة (> 16 GB RAM)' : 'Memory Optimization (> 16 GB RAM)'}</span>
+                  <span class="diag-k">${isAr ? formatBidiTokens('تحسين الذاكرة (> 16 GB RAM)') : 'Memory Optimization (> 16 GB RAM)'}</span>
                   <span class="card-desc">${
                     largePagesCheck
-                      ? esc(isAr ? largePagesCheck.detailAr : largePagesCheck.detailEn)
+                      ? isAr
+                        ? formatBidiTokens(largePagesCheck.detailAr)
+                        : esc(largePagesCheck.detailEn)
                       : isAr
-                        ? 'تمكين صفحات 2 MB الكبيرة بصلاحيات المسؤول لتقليل التقطيع في الذاكرة.'
+                        ? formatBidiTokens('تمكين صفحات 2 MB الكبيرة بصلاحيات المسؤول لتقليل التقطيع في الذاكرة.')
                         : 'Grant Lock Pages in Memory so 2 MB large pages can be used on > 16 GB RAM systems.'
                   }</span>
                 </div>
                 <button type="button" class="btn btn-primary btn-sm" id="pfLargePages" ${busy ? 'disabled' : ''}>
-                  ${isAr ? 'تمكين صفحات 2 MB الكبيرة (Admin)' : 'Enable 2 MB Large Pages (Admin)'}
+                  ${isAr ? formatBidiTokens('تمكين صفحات 2 MB الكبيرة (Admin)') : 'Enable 2 MB Large Pages (Admin)'}
                 </button>
               </div>
-              ${largePagesMsg ? `<p class="card-desc" style="color:var(--ok);">${esc(largePagesMsg)}</p>` : ''}
+              ${largePagesMsg ? `<p class="card-desc" style="color:var(--ok);">${isAr ? formatBidiTokens(largePagesMsg) : `<bdi dir="ltr" class="ltr-isolate">${esc(largePagesMsg)}</bdi>`}</p>` : ''}
               ${largePagesErr ? `<p class="card-desc" style="color:var(--danger);"><bdi dir="ltr" class="ltr-isolate">${esc(largePagesErr)}</bdi></p>` : ''}
 
               ${
@@ -181,8 +196,8 @@ export function mountPreflightView(container: HTMLElement, _ctx?: { config?: unk
                           (c) => `
                             <div class="diag-kv" style="flex-direction:row;align-items:center;justify-content:space-between;gap:10px;">
                               <div style="display:flex;flex-direction:column;gap:2px;min-width:0;">
-                                <span class="diag-v">${esc(isAr ? c.titleAr : c.titleEn)}</span>
-                                <span class="card-desc">${esc(isAr ? c.detailAr : c.detailEn)}</span>
+                                <span class="diag-v">${isAr ? formatBidiTokens(c.titleAr) : esc(c.titleEn)}</span>
+                                <span class="card-desc">${isAr ? formatBidiTokens(c.detailAr) : esc(c.detailEn)}</span>
                               </div>
                               <span class="status-pill ${levelPill(c.level)}">${esc(c.level.toUpperCase())}</span>
                             </div>`,

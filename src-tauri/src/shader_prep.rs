@@ -43,6 +43,8 @@ pub struct ShaderPrepFingerprint {
     pub cache_dir: String,
     #[serde(default)]
     pub shader_abi_sig: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine_shader_abi: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,12 +82,68 @@ pub fn receipt_path(base: &Path) -> PathBuf {
     base.join(RECEIPT_FILENAME)
 }
 
+fn strip_verbatim_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        std::borrow::Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
 fn normalize_path_key(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    resolved
-        .to_string_lossy()
+    let lossy = resolved.to_string_lossy();
+    strip_verbatim_prefix(lossy.as_ref())
         .trim_end_matches(['\\', '/'])
         .to_ascii_lowercase()
+}
+
+fn embedded_shader_abi(exe: &Path) -> Option<String> {
+    const PREFIX: &[u8] = b"DUKKAN-SHADER-ABI:";
+    const HEX_LEN: usize = 64;
+    const MAX_SCAN_BYTES: u64 = 128 * 1024 * 1024;
+    let mut file = File::open(exe).ok()?;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_read = 0u64;
+    let window_need = PREFIX.len() + HEX_LEN + 1;
+    loop {
+        let remaining = MAX_SCAN_BYTES.saturating_sub(total_read);
+        if remaining == 0 {
+            return None;
+        }
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        let n = file.read(&mut buf[..to_read]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        total_read += n as u64;
+        carry.extend_from_slice(&buf[..n]);
+        let mut idx = 0usize;
+        while let Some(pos) = carry[idx..]
+            .windows(PREFIX.len())
+            .position(|w| w == PREFIX)
+        {
+            let abs = idx + pos + PREFIX.len();
+            if let Some(tail) = carry.get(abs..abs + HEX_LEN + 1) {
+                if tail[..HEX_LEN].iter().all(u8::is_ascii_hexdigit) && tail[HEX_LEN] == b';' {
+                    return std::str::from_utf8(&tail[..HEX_LEN])
+                        .ok()
+                        .map(str::to_ascii_lowercase);
+                }
+            }
+            idx += pos + 1;
+        }
+        if carry.len() > window_need {
+            let drain = carry.len() - window_need;
+            carry.drain(..drain);
+        }
+    }
 }
 
 fn file_stamp(path: &Path) -> (u64, u64) {
@@ -168,17 +226,22 @@ fn shader_replace_signature(config: &Config, root: &Path) -> String {
     for (name, path) in entries {
         hasher.update(b"\0");
         hasher.update(name.as_bytes());
-        if let Ok(mut file) = File::open(&path) {
-            let mut total_len = 0u64;
-            while let Ok(n) = file.read(&mut buf) {
-                if n == 0 {
-                    break;
+        let Ok(mut file) = File::open(&path) else {
+            return format!("!READ_ERR:{name}");
+        };
+        let mut total_len = 0u64;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_len += n as u64;
+                    hasher.update(&buf[..n]);
                 }
-                total_len += n as u64;
-                hasher.update(&buf[..n]);
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return format!("!READ_ERR:{name}"),
             }
-            hasher.update(total_len.to_le_bytes());
         }
+        hasher.update(total_len.to_le_bytes());
     }
     format!("{dir_key}|{:x}", hasher.finalize())
 }
@@ -238,6 +301,7 @@ pub fn compute_fingerprint_with_hardware(
         game_sig: game_signature(&config.paths.game_dir),
         cache_dir: normalize_path_key(&cache_abs),
         shader_abi_sig: SHADER_ABI_SIG.to_owned(),
+        engine_shader_abi: embedded_shader_abi(&resolved_exe).unwrap_or_default(),
     }
 }
 
@@ -475,6 +539,14 @@ fn engine_changed(
     expected: &ShaderPrepFingerprint,
     larp_exe: &Path,
 ) -> bool {
+    if !receipt.engine_shader_abi.is_empty()
+        && !expected.engine_shader_abi.is_empty()
+        && !receipt
+            .engine_shader_abi
+            .eq_ignore_ascii_case(&expected.engine_shader_abi)
+    {
+        return true;
+    }
     if receipt.build_id == expected.build_id && receipt.engine_identity == expected.engine_identity {
         return false;
     }
@@ -858,5 +930,77 @@ mod tests {
         // Valid v0.8.0+ receipt -> true
         save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, Some(1), Some(1), Some(1)).unwrap();
         assert!(has_valid_v08_receipt(&fix.base));
+    }
+
+    #[test]
+    fn normalize_path_key_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Games\GTA6\cache-v08").as_ref(),
+            r"C:\Games\GTA6\cache-v08"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\cache-v08").as_ref(),
+            r"\\server\share\cache-v08"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"C:\Games\GTA6\cache-v08").as_ref(),
+            r"C:\Games\GTA6\cache-v08"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let canonical_root = fs::canonicalize(temp.path()).unwrap();
+        let canonical_base = PathBuf::from(strip_verbatim_prefix(&canonical_root.to_string_lossy()).into_owned());
+        let missing = canonical_base.join("cache-v08");
+        let before = normalize_path_key(&missing);
+        fs::create_dir_all(&missing).unwrap();
+        let after = normalize_path_key(&missing);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn embedded_shader_abi_detects_change_and_preserves_legacy_receipts() {
+        let fix = TestFixture::new();
+        let abi_a = "a".repeat(64);
+        let abi_b = "b".repeat(64);
+
+        // Legacy receipt saved against an unstamped engine (no engineShaderAbi field).
+        fs::write(
+            &fix.config.paths.larp_exe,
+            b"MZ\0\0DUKKAN-PORT-BUILD-ID:54947626422b-20261217152527;",
+        )
+        .unwrap();
+        assert_eq!(embedded_shader_abi(&fix.config.paths.larp_exe), None);
+        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, Some(10), Some(10), Some(10))
+            .unwrap();
+
+        // Updating to a stamped engine must still preserve the unstamped legacy receipt.
+        let stamped_a = format!(
+            "MZ\0\0DUKKAN-PORT-BUILD-ID:54947626422b-20261217152528;\0DUKKAN-SHADER-ABI:{abi_a};"
+        );
+        fs::write(&fix.config.paths.larp_exe, stamped_a.as_bytes()).unwrap();
+        assert_eq!(embedded_shader_abi(&fix.config.paths.larp_exe).as_deref(), Some(abi_a.as_str()));
+        let legacy_status = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
+        assert!(legacy_status.verified);
+
+        // Saving a receipt with stamped engine A records engine_shader_abi.
+        save_receipt_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw, Some(10), Some(10), Some(10))
+            .unwrap();
+
+        // Non-shader engine hotfix with the same DUKKAN-SHADER-ABI preserves the receipt.
+        let stamped_a_hotfix = format!(
+            "MZ\0\0hotfix-padding-DUKKAN-PORT-BUILD-ID:507307cd463e-20261217185958;\0DUKKAN-SHADER-ABI:{abi_a};"
+        );
+        fs::write(&fix.config.paths.larp_exe, stamped_a_hotfix.as_bytes()).unwrap();
+        let same_abi = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
+        assert!(same_abi.verified);
+
+        // Engine update with a DIFFERENT DUKKAN-SHADER-ABI invalidates the receipt.
+        let stamped_b = format!(
+            "MZ\0\0DUKKAN-PORT-BUILD-ID:999999999999-20261218100000;\0DUKKAN-SHADER-ABI:{abi_b};"
+        );
+        fs::write(&fix.config.paths.larp_exe, stamped_b.as_bytes()).unwrap();
+        let changed_abi = check_with_hardware(&fix.base, &fix.config, &fix.root, &fix.hw);
+        assert!(!changed_abi.verified);
+        assert_eq!(changed_abi.reason, "engine_updated");
     }
 }

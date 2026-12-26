@@ -1119,6 +1119,15 @@ fn attribute_mod_id(
 static TAIL_CACHE: std::sync::OnceLock<std::sync::Mutex<(String, BTreeMap<String, u64>)>> =
     std::sync::OnceLock::new();
 
+pub(crate) fn resolve_health_mods_and_root(config: &Config) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let mods_dir = crate::mods::mods_dir(config)?;
+    let port_root = crate::mods::resolve_mods_runtime_root(config)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| crate::mods::port_root_from_mods_dir(&mods_dir));
+    Ok((mods_dir, port_root))
+}
+
 /// Read-only IPC returning Phase 1 static pre-flight + Phase 2 post-launch log health.
 #[tauri::command]
 pub fn mod_catalog_health(
@@ -1129,16 +1138,9 @@ pub fn mod_catalog_health(
     launch_start_unix_ms: Option<u64>,
 ) -> crate::Reply<HealthReport> {
     crate::reply((|| {
-        let mods_dir = crate::mods::mods_dir(&config)?;
+        let (mods_dir, port_root) = resolve_health_mods_and_root(&config)?;
         let presets_dir =
             crate::mods::resolve_standard_mods_dir_for_app(&app, &config).unwrap_or_default();
-        let port_root = config
-            .paths
-            .larp_exe
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| mods_dir.parent())
-            .unwrap_or_else(|| Path::new("."));
 
         let preflight_issues = run_static_preflight(&mods_dir, &presets_dir);
         let preflight_ok = !preflight_issues.iter().any(|i| i.severity == "failed");
@@ -1154,8 +1156,13 @@ pub fn mod_catalog_health(
             guard.0 = launch_session_id.clone();
             guard.1.clear();
         }
-        let mut report =
-            parse_session_logs(&mods_dir, port_root, &launch_session_id, launch_start, &mut guard.1);
+        let mut report = parse_session_logs(
+            &mods_dir,
+            &port_root,
+            &launch_session_id,
+            launch_start,
+            &mut guard.1,
+        );
         report.preflight_ok = preflight_ok;
         report.preflight_issues = preflight_issues;
         Ok(report)
