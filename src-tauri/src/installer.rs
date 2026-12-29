@@ -2,7 +2,8 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,6 +20,10 @@ use crate::activation::atomic_write_bytes;
 
 pub const DEFAULT_PORT_REPO: &str = "Lhbsh12/dukkangames-port";
 pub const DEFAULT_SETUP_REPO: &str = "Lhbsh12/dukkangames-launcher";
+pub const DEFAULT_V1_TARGET_VERSION: &str = "1.0.0-dukkangames.1";
+pub const DEFAULT_V1_FALLBACK_TAG: &str = "v1.0.0-dukkangames.1";
+pub const MIN_COMPAT_PORT_VERSION: &str = "0.8.4";
+pub const LEGACY_COMPAT_TAGS: &[&str] = &["v0.8.4-dukkangames.3", "v0.8.4-dukkangames.2"];
 pub const PORT_ASSET_NAME: &str = "dukkangames-port-win64.zip";
 pub const SETUP_ASSET_NAME: &str = "DukkanGamesLauncher.exe";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
@@ -30,6 +35,7 @@ pub const SETUP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SETUP_LATEST_DOWNLOAD_URL: &str =
     "https://github.com/Lhbsh12/dukkangames-launcher/releases/latest/download/DukkanGamesLauncher.exe";
 pub const PORT_RELEASE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/dukkan-port-release.pub");
+pub const GAME_ICON_BYTES: &[u8] = include_bytes!("../icons/game-icon.ico");
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -88,19 +94,35 @@ pub struct ClientUpdateStatus {
     pub update_required: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct GitHubReleaseApi {
     tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<GitHubAssetApi>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct GitHubAssetApi {
     name: String,
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PortInstallOptions {
+    /// `Some(true)` selects newest stable `v1.0+`; `Some(false)` selects newest `< v1.0` compatibility release (`v0.8.4`); `None` uses `releases/latest`.
+    pub prefer_v1: Option<bool>,
+    /// Blocks upgrading an existing `< v1.0` installation to `v1.0+` unless ReBAR is verified eligible.
+    pub enforce_rebar_for_v1_upgrade: bool,
+    /// Optional ReBAR override for deterministic tests.
+    pub rebar_override: Option<crate::preflight::RebarStatus>,
+    /// Optional minimum port version floor from the activation/release metadata.
+    pub min_port_version: Option<String>,
 }
 
 pub fn default_port_install_dir() -> PathBuf {
@@ -190,17 +212,13 @@ pub fn save_port_config(
     save_port_config_full(config_path, language, game_path, None)
 }
 
-fn has_saved_game_data(data_dir: &Path) -> bool {
-    if data_dir.as_os_str().is_empty() {
+fn dir_has_any_file(dir: &Path) -> bool {
+    if !dir.is_dir() {
         return false;
     }
-    let saves = data_dir.join("7952987A").join("saves");
-    if !saves.is_dir() {
-        return false;
-    }
-    let mut stack = vec![saves];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -218,28 +236,52 @@ fn has_saved_game_data(data_dir: &Path) -> bool {
     false
 }
 
-fn collect_zip_entries_recursive(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+fn has_saved_game_data(data_dir: &Path) -> bool {
+    if data_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let title_dir = data_dir.join("7952987A");
+    dir_has_any_file(&title_dir.join("saves"))
+        || dir_has_any_file(&title_dir.join("save-profiles"))
+        || dir_has_any_file(&title_dir.join("storage"))
+}
+
+fn collect_zip_entries_recursive(
+    zip_prefix: &str,
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let ft = entry.file_type()?;
         if ft.is_dir() {
-            collect_zip_entries_recursive(root, &path, out)?;
+            collect_zip_entries_recursive(zip_prefix, root, &path, out)?;
         } else if ft.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            out.push((format!("saves/{rel}"), path));
+            out.push((format!("{zip_prefix}/{rel}"), path));
         }
     }
     Ok(())
 }
 
-fn write_saves_zip(saves_dir: &Path, dest_zip: &Path) -> Result<usize> {
+fn write_saves_zip(title_dir: &Path, dest_zip: &Path) -> Result<usize> {
     let mut files = Vec::new();
-    collect_zip_entries_recursive(saves_dir, saves_dir, &mut files)?;
+    for (folder, dir) in [
+        ("saves", title_dir.join("saves")),
+        ("save-profiles", title_dir.join("save-profiles")),
+        ("storage", title_dir.join("storage")),
+    ] {
+        collect_zip_entries_recursive(folder, &dir, &dir, &mut files)?;
+    }
     if files.is_empty() {
         return Ok(0);
     }
@@ -319,7 +361,7 @@ pub fn backup_saves_before_setup_extract_with_mirror(
         }
         seen.push(canon);
 
-        let saves_dir = raw.join("7952987A").join("saves");
+        let title_dir = raw.join("7952987A");
         let local_backup_dir = raw.join("7952987A").join("save-backups");
         let mut local_zip = local_backup_dir.join(format!("pre-setup-update-{stamp}.zip"));
         if local_zip.exists() {
@@ -331,7 +373,7 @@ pub fn backup_saves_before_setup_extract_with_mirror(
                 }
             }
         }
-        if write_saves_zip(&saves_dir, &local_zip)? == 0 {
+        if write_saves_zip(&title_dir, &local_zip)? == 0 {
             continue;
         }
         retain_recent_setup_save_backups(&local_backup_dir, 5);
@@ -375,11 +417,46 @@ fn read_configured_data_dir(install_dir: &Path) -> Option<PathBuf> {
     (!data_dir.is_empty()).then(|| PathBuf::from(data_dir))
 }
 
-pub fn write_port_portable_launcher_config(install_dir: &Path, game_path: Option<&str>) -> Result<()> {
+fn migrate_cache_dir_leaf(raw: &Path, target_is_v1: bool) -> Option<PathBuf> {
+    let leaf = raw.file_name()?.to_str()?;
+    let should_migrate = if target_is_v1 {
+        leaf.eq_ignore_ascii_case("cache")
+            || leaf.eq_ignore_ascii_case("cache-v06")
+            || leaf.eq_ignore_ascii_case("cache-v07")
+            || leaf.eq_ignore_ascii_case("cache-v08")
+    } else {
+        leaf.eq_ignore_ascii_case("cache")
+            || leaf.eq_ignore_ascii_case("cache-native")
+            || leaf.eq_ignore_ascii_case("cache-v07")
+            || leaf.eq_ignore_ascii_case("cache-v08")
+    };
+    if !should_migrate {
+        return None;
+    }
+    let target_leaf = if target_is_v1 {
+        "cache-native"
+    } else {
+        "cache-v06"
+    };
+    if let Some(parent) = raw.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        Some(parent.join(target_leaf))
+    } else {
+        Some(PathBuf::from(target_leaf))
+    }
+}
+
+pub fn write_port_portable_launcher_config(
+    install_dir: &Path,
+    game_path: Option<&str>,
+    target_is_v1: bool,
+) -> Result<()> {
     let Some(gpath) = game_path.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
     let cfg_file = install_dir.join("launcher-config.json");
+    let had_existing_config = cfg_file.is_file();
     let mut root: serde_json::Value = match fs::read(&cfg_file) {
         Ok(bytes) => {
             let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
@@ -407,10 +484,17 @@ pub fn write_port_portable_launcher_config(install_dir: &Path, game_path: Option
     } else {
         game_data
     };
-    let cache_dir = install_dir.join("cache-v06");
+    let default_cache_dir = install_dir.join(if target_is_v1 {
+        "cache-native"
+    } else {
+        "cache-v06"
+    });
     let paths_val = obj
         .entry("paths")
         .or_insert_with(|| serde_json::json!({}));
+    if !paths_val.is_object() {
+        *paths_val = serde_json::json!({});
+    }
     if let Some(paths_obj) = paths_val.as_object_mut() {
         paths_obj.insert("gameDir".to_owned(), serde_json::Value::String(gpath.to_owned()));
         if engine_exe.is_file() {
@@ -429,15 +513,53 @@ pub fn write_port_portable_launcher_config(install_dir: &Path, game_path: Option
                 serde_json::Value::String(chosen_data.to_string_lossy().into_owned()),
             );
         }
-        let needs_cache_dir = paths_obj
+        let existing_cache_dir = paths_obj
             .get("cacheDir")
             .and_then(|v| v.as_str())
-            .is_none_or(|s| s.trim().is_empty());
-        if needs_cache_dir {
-            paths_obj.insert(
-                "cacheDir".to_owned(),
-                serde_json::Value::String(cache_dir.to_string_lossy().into_owned()),
-            );
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match existing_cache_dir {
+            None => {
+                paths_obj.insert(
+                    "cacheDir".to_owned(),
+                    serde_json::Value::String(default_cache_dir.to_string_lossy().into_owned()),
+                );
+            }
+            Some(raw_cache) => {
+                if let Some(migrated) = migrate_cache_dir_leaf(Path::new(raw_cache), target_is_v1) {
+                    paths_obj.insert(
+                        "cacheDir".to_owned(),
+                        serde_json::Value::String(migrated.to_string_lossy().into_owned()),
+                    );
+                }
+            }
+        }
+    }
+    if target_is_v1 {
+        let has_bindings = install_dir.join("bindings.ini").is_file()
+            || Path::new(gpath).join("bindings.ini").is_file();
+        let default_controls_mode = if had_existing_config || has_bindings {
+            "classic"
+        } else {
+            "jf_native"
+        };
+        let launch_val = obj
+            .entry("launch")
+            .or_insert_with(|| serde_json::json!({}));
+        if !launch_val.is_object() {
+            *launch_val = serde_json::json!({});
+        }
+        if let Some(launch_obj) = launch_val.as_object_mut() {
+            let needs_controls = launch_obj
+                .get("pcControlsMode")
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty());
+            if needs_controls {
+                launch_obj.insert(
+                    "pcControlsMode".to_owned(),
+                    serde_json::Value::String(default_controls_mode.to_owned()),
+                );
+            }
         }
     }
     obj.entry("simpleMode").or_insert(serde_json::Value::Bool(true));
@@ -445,6 +567,53 @@ pub fn write_port_portable_launcher_config(install_dir: &Path, game_path: Option
     encoded.push(b'\n');
     atomic_write_bytes(&cfg_file, &encoded)?;
     Ok(())
+}
+
+fn has_existing_valid_portable_config(install_dir: &Path) -> bool {
+    let Ok(bytes) = fs::read(install_dir.join("launcher-config.json")) else {
+        return false;
+    };
+    let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    root.get("paths")
+        .and_then(|p| p.get("gameDir"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Prepares config and resolves the installed Port executable before launching.
+/// When `preserve_existing_portable_config` is true (e.g. user clicked "Stay on Current Version"
+/// in the v1.0 Upgrade Bridge modal), an existing valid `launcher-config.json` is left untouched
+/// byte-for-byte so v0.8.4 settings, custom paths, and shaders are never altered.
+pub fn prepare_port_launch_config(
+    config_path: &Path,
+    install_dir: &Path,
+    language: &str,
+    game_path: Option<&str>,
+    preserve_existing_portable_config: bool,
+) -> Result<PathBuf> {
+    let gpath = game_path.map(str::trim).filter(|s| !s.is_empty());
+    save_port_config(config_path, Some(language), gpath)?;
+    if !preserve_existing_portable_config || !has_existing_valid_portable_config(install_dir) {
+        let target_is_v1 = detect_installed_port_version(install_dir)
+            .as_deref()
+            .and_then(parse_port_major_minor_patch)
+            .is_some_and(|(maj, _, _)| maj >= 1);
+        let _ = write_port_portable_launcher_config(install_dir, gpath, target_is_v1);
+    }
+    detect_installed_port(install_dir).ok_or_else(|| {
+        if language.eq_ignore_ascii_case("ar") {
+            anyhow!(
+                "لم يتم العثور على مشغّل دكّان الألعاب بورت في مجلد التثبيت. ارجع للخطوة 5 لإعادة التثبيت."
+            )
+        } else {
+            anyhow!(
+                "DukkanGames Port launcher was not found in the install folder. Re-run Step 5 first."
+            )
+        }
+    })
 }
 
 pub fn parse_ed25519_signature(sig_bytes: &[u8]) -> Result<[u8; 64]> {
@@ -552,6 +721,35 @@ pub fn port_tag_meets_minimum(tag: &str, min_required: &str) -> Result<bool> {
         Ok(Version::new(parsed.major, parsed.minor, parsed.patch))
     };
     Ok(base_ver(tag)? >= base_ver(min_required)?)
+}
+
+/// Validates a resolved/installed Port release tag against `min_port_version`.
+/// When Compatibility Mode (`want_v1 == false`) intentionally selects a `< v1.0` build (such as
+/// `v0.8.4-dukkangames.3` on a non-ReBAR PC), a `>= 1.0` manifest minimum applies to Engine v1
+/// only and clamps to `MIN_COMPAT_PORT_VERSION` (`0.8.4`) so Compatibility Edition installs succeed.
+pub fn validate_installed_port_minimum(
+    installed_tag: &str,
+    min_port_version: Option<&str>,
+    want_v1: bool,
+) -> Result<()> {
+    let Some(min_ver) = min_port_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let effective_min = if !want_v1
+        && parse_port_major_minor_patch(min_ver).is_some_and(|(maj, _, _)| maj >= 1)
+    {
+        MIN_COMPAT_PORT_VERSION
+    } else {
+        min_ver
+    };
+    if let Ok(false) = port_tag_meets_minimum(installed_tag, effective_min) {
+        bail!(
+            "Latest published DukkanGames Port release {} is still below minimum supported version {}. Please retry in a few minutes.",
+            installed_tag,
+            effective_min
+        );
+    }
+    Ok(())
 }
 
 pub fn validate_asset_url(
@@ -720,23 +918,52 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
         return true;
     };
     let top = first.to_string_lossy().to_ascii_lowercase();
-    let is_single = parts.next().is_none();
+    let mut rest = Vec::new();
+    for part in parts {
+        match part {
+            std::path::Component::Normal(p) => rest.push(p.to_string_lossy().to_ascii_lowercase()),
+            _ => return true,
+        }
+    }
+    if top == "native" {
+        if rest.is_empty() {
+            return true;
+        }
+        let norm = format!("native/{}", rest.join("/"));
+        return !matches!(
+            norm.as_str(),
+            "native/tequila_native.dll"
+                | "native/tequila-native.exe"
+                | "native/d3d12/d3d12core.dll"
+        );
+    }
+    let is_single = rest.is_empty();
     if matches!(
         top.as_str(),
         "data"
             | "saves"
+            | "save-profiles"
             | "save-backups"
+            | "savesvault"
+            | "storage"
+            | "profiles"
+            | "classic-backup"
+            | "previous-update-backup"
+            | "pre-v3-backup"
             | "7952987a"
             | "cache"
+            | "cache-native"
+            | "cache-classic"
             | "cache-v06"
+            | "cache-v07"
+            | "cache-v08"
+            | "native-controls"
             | "pipelines"
             | "shaders"
-            | "dstorage"
-            | "dittosr"
-            | "arabic_data"
-            | "bug-reports"
             | "logs"
             | "mods"
+            | "arabic_data"
+            | "bug-reports"
             | "webview"
             | "dlss"
             | "dlss-int8"
@@ -745,21 +972,43 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             | "mfg"
             | "streamline"
             | "d3d12"
+            | "dstorage"
+            | "dittosr"
     ) {
         return true;
     }
     is_single
         && matches!(
             top.as_str(),
-            "config.json"
-                | "launcher-config.json"
-                | "activation-receipt.json"
+            "launcher-config.json"
                 | "shader-prep-receipt.json"
+                | "shader-prep-receipt-classic.json"
+                | "shader-prep-receipt-classic.json.part"
+                | "shader-prep-receipt-v07.json"
+                | "shader-prep-receipt-v08.json"
+                | "lmb.toml"
+                | "experimental.flag"
+                | "config.json"
+                | "activation-receipt.json"
+                | "game-icon.ico"
+                | "achievements.json"
                 | "settings.ini"
                 | "bindings.ini"
                 | "options.ini"
                 | "env.ini"
                 | "controls.ini"
+                | "usermappings.json"
+                | "mappings.json"
+                | "controller-mappings.json"
+                | "input-mappings.json"
+                | "gamecontrollerdb.txt"
+                | "keybinds.ini"
+                | "rtx40mfg-ui.ini"
+                | "truekeys.ini"
+                | "dinput8.ini"
+                | "xinput.ini"
+                | "mod-order.txt"
+                | "all-off.txt"
         )
 }
 
@@ -876,57 +1125,452 @@ fn find_launcher_executable(install_dir: &Path, extracted: &[PathBuf]) -> PathBu
     install_dir.join("DukkanGamesPort.exe")
 }
 
-#[cfg(windows)]
-pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+fn is_reparse_point_local(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let target_str = launcher_exe.to_string_lossy().into_owned();
-    let work_dir = launcher_exe
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    // Use Windows Shell SpecialFolders so OneDrive-redirected Desktops (default on Windows 11)
-    // and localized Start Menu folders receive the visible DukkanGames Port icon!
-    let ps_script = concat!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
-        "$ErrorActionPreference='Stop';",
-        "$w = New-Object -ComObject WScript.Shell;",
-        "$desk = $w.SpecialFolders('Desktop');",
-        "$progs = $w.SpecialFolders('Programs');",
-        "$paths = @();",
-        "if ($desk) { $paths += (Join-Path $desk 'DukkanGames Port.lnk'); $oldD = Join-Path $desk 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldD) { Remove-Item -LiteralPath $oldD -Force -ErrorAction SilentlyContinue } };",
-        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'DukkanGames Port.lnk'); $oldS = Join-Path $dir 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldS) { Remove-Item -LiteralPath $oldS -Force -ErrorAction SilentlyContinue } };",
-        "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'DukkanGames Port'; $s.IconLocation = ($env:DKN_TARGET + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
-    );
-
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_script,
-        ])
-        .env("DKN_TARGET", &target_str)
-        .env("DKN_WORKDIR", &work_dir)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .context("Creating Windows shortcuts")?;
-
-    let mut created = Vec::new();
-    if output.status.success() {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).exists() {
-                created.push(trimmed.to_owned());
-            }
+fn has_reparse_component_local(path: &Path) -> bool {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if is_reparse_point_local(&cur) {
+            return true;
         }
     }
-    Ok(created)
+    false
+}
+
+fn is_legacy_port_exe_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "larp-launcher.exe" | "dukkanport.exe" | "dukkangameslauncher.exe"
+    )
+}
+
+fn normalize_shortcut_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').replace('/', "\\");
+    trimmed
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&trimmed)
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+pub fn should_repair_shortcut_target(
+    target_path: &str,
+    target_exists: bool,
+    current_exe: &Path,
+) -> bool {
+    let trimmed = target_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let basename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    if is_legacy_port_exe_name(basename) {
+        return true;
+    }
+    let norm_target = normalize_shortcut_path(trimmed);
+    let norm_current = normalize_shortcut_path(&current_exe.to_string_lossy());
+    if basename.eq_ignore_ascii_case("dukkangamesport.exe") && norm_target != norm_current {
+        return true;
+    }
+    if norm_target == norm_current {
+        return !target_exists;
+    }
+    !target_exists
+}
+
+#[cfg(windows)]
+struct ComGuard {
+    should_uninit: bool,
+}
+
+#[cfg(windows)]
+impl ComGuard {
+    fn init() -> Result<Self> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // SAFETY: Initializes COM on the current thread and only balances successful init calls.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self { should_uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self { should_uninit: false })
+        } else {
+            Err(anyhow!("CoInitializeEx failed: 0x{:08x}", hr.0 as u32))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Paired with a successful CoInitializeEx on this thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn known_folder_path(folder_id: &windows::core::GUID) -> Result<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    // SAFETY: Frees the returned CoTaskMem buffer unconditionally after decoding UTF-16.
+    unsafe {
+        let ptr = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0), None)
+            .context("Resolving Windows Shell known folder path")?;
+        let text = ptr.to_string();
+        CoTaskMemFree(Some(ptr.0.cast()));
+        Ok(PathBuf::from(text?))
+    }
+}
+
+#[cfg(windows)]
+fn has_unexpanded_env_token(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            break;
+        };
+        let token = &after[..end];
+        if !token.is_empty()
+            && !token.contains(['\\', '/', ' ', '\t'])
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'(' | b')' | b'-' | b'.'))
+        {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+#[cfg(windows)]
+fn expand_env_vars_wide(raw: &str) -> (String, bool) {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows::core::PCWSTR;
+    if !raw.contains('%') {
+        return (raw.to_owned(), true);
+    }
+    let wide = to_wide_null(std::ffi::OsStr::new(raw));
+    // SAFETY: Passing valid null-terminated UTF-16 input and sized output slice.
+    let needed = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), None) };
+    if needed == 0 {
+        return (raw.to_owned(), false);
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
+    if written == 0 || written > needed {
+        return (raw.to_owned(), false);
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let expanded = String::from_utf16_lossy(&buf[..end]);
+    let ok = !has_unexpanded_env_token(&expanded);
+    (expanded, ok)
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn write_windows_shortcut_unicode(
+    lnk_path: &Path,
+    target_exe: &Path,
+    args: &str,
+    work_dir: &Path,
+    description: &str,
+    icon_path: &Path,
+) -> Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    if let Some(parent) = lnk_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Creating shortcut parent directory {}", parent.display()))?;
+    }
+    let clean_target = strip_verbatim_prefix(target_exe);
+    let clean_work = strip_verbatim_prefix(work_dir);
+    let clean_icon = strip_verbatim_prefix(icon_path);
+    let lnk_w = to_wide_null(lnk_path.as_os_str());
+    let target_w = to_wide_null(clean_target.as_os_str());
+    let args_w = to_wide_null(std::ffi::OsStr::new(args));
+    let work_w = to_wide_null(clean_work.as_os_str());
+    let desc_w = to_wide_null(std::ffi::OsStr::new(description));
+    let icon_w = to_wide_null(clean_icon.as_os_str());
+
+    // SAFETY: COM is initialized via ComGuard in the caller and all UTF-16 buffers outlive COM calls.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .context("Creating ShellLink COM object")?;
+        link.SetPath(PCWSTR(target_w.as_ptr()))
+            .context("Setting shortcut TargetPath")?;
+        link.SetArguments(PCWSTR(args_w.as_ptr()))
+            .context("Setting shortcut Arguments")?;
+        link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()))
+            .context("Setting shortcut WorkingDirectory")?;
+        link.SetDescription(PCWSTR(desc_w.as_ptr()))
+            .context("Setting shortcut Description")?;
+        link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0)
+            .context("Setting shortcut IconLocation")?;
+        let persist: IPersistFile = link
+            .cast()
+            .context("Querying IPersistFile on ShellLink")?;
+        persist
+            .Save(PCWSTR(lnk_w.as_ptr()), true)
+            .with_context(|| format!("Saving shortcut {}", lnk_path.display()))?;
+    }
+    ensure!(
+        lnk_path.is_file(),
+        "Shortcut was not created: {}",
+        lnk_path.display()
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_windows_shortcut_details_unicode(lnk_path: &Path) -> Result<(String, String, String, i32)> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+    use windows::core::{Interface, PCWSTR};
+
+    let lnk_w = to_wide_null(lnk_path.as_os_str());
+    let mut path_buf = vec![0u16; 32_768];
+    let mut args_buf = vec![0u16; 4_096];
+    let mut icon_buf = vec![0u16; 32_768];
+    let mut icon_idx: i32 = 0;
+    // SAFETY: COM is initialized via ComGuard in the caller and buffers outlive COM calls.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .context("Creating ShellLink COM object")?;
+        let persist: IPersistFile = link
+            .cast()
+            .context("Querying IPersistFile on ShellLink")?;
+        persist
+            .Load(PCWSTR(lnk_w.as_ptr()), STGM_READ)
+            .with_context(|| format!("Loading shortcut {}", lnk_path.display()))?;
+        link.GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .with_context(|| format!("Reading TargetPath from {}", lnk_path.display()))?;
+        link.GetArguments(&mut args_buf)
+            .with_context(|| format!("Reading Arguments from {}", lnk_path.display()))?;
+        link.GetIconLocation(&mut icon_buf, &mut icon_idx)
+            .with_context(|| format!("Reading IconLocation from {}", lnk_path.display()))?;
+    }
+    let slice_str = |buf: &[u16]| {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    };
+    Ok((
+        slice_str(&path_buf),
+        slice_str(&args_buf),
+        slice_str(&icon_buf),
+        icon_idx,
+    ))
+}
+
+#[cfg(windows)]
+fn read_windows_shortcut_target_unicode(lnk_path: &Path) -> Result<String> {
+    read_windows_shortcut_details_unicode(lnk_path).map(|(target, _, _, _)| target)
+}
+
+pub fn should_repair_shortcut_entry(
+    target_path: &str,
+    args: &str,
+    icon_path: &str,
+    icon_index: i32,
+    target_exists: bool,
+    current_exe: &Path,
+    expected_args: &str,
+    expected_icon: &Path,
+    expected_icon_index: i32,
+) -> bool {
+    if should_repair_shortcut_target(target_path, target_exists, current_exe) {
+        return true;
+    }
+    if args.trim() != expected_args.trim() {
+        return true;
+    }
+    if icon_index != expected_icon_index {
+        return true;
+    }
+    let norm_icon = normalize_shortcut_path(icon_path);
+    let norm_expected_icon = normalize_shortcut_path(&expected_icon.to_string_lossy());
+    norm_icon.is_empty() || norm_icon != norm_expected_icon
+}
+
+/// Extracts the bundled GTA 6 game icon atomically into `dest_dir/game-icon.ico` if missing or changed in size.
+pub fn ensure_game_icon_extracted(dest_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(dest_dir)?;
+    let icon_path = dest_dir.join("game-icon.ico");
+    let needs_write = match fs::metadata(&icon_path) {
+        Ok(meta) => meta.len() != GAME_ICON_BYTES.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        ensure!(
+            !has_reparse_component_local(&icon_path),
+            "Refusing to write game icon through reparse point: {}",
+            icon_path.display()
+        );
+        atomic_write_bytes(&icon_path, GAME_ICON_BYTES)?;
+    }
+    Ok(icon_path)
+}
+
+#[cfg(windows)]
+fn remove_legacy_port_shortcuts(dir: &Path) {
+    for legacy_name in ["Dukkan Port.lnk", "Grand Theft Auto VI.lnk"] {
+        let legacy_lnk = dir.join(legacy_name);
+        if legacy_lnk.is_file() {
+            let _ = fs::remove_file(legacy_lnk);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_windows_shortcuts_in_dirs(
+    desktop_override: Option<&Path>,
+    programs_override: Option<&Path>,
+    launcher_exe: &Path,
+    icon_path: &Path,
+) -> Result<Vec<String>> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs};
+
+    let _com = ComGuard::init()?;
+    let work_dir = launcher_exe.parent().unwrap_or_else(|| Path::new("."));
+    let effective_icon = if icon_path.is_file() { icon_path } else { launcher_exe };
+
+    let desk = match desktop_override {
+        Some(p) => Some(p.to_path_buf()),
+        None => known_folder_path(&FOLDERID_Desktop).ok(),
+    };
+    let progs = match programs_override {
+        Some(p) => Some(p.to_path_buf()),
+        None => known_folder_path(&FOLDERID_Programs).ok(),
+    };
+
+    let should_rewrite = |lnk: &Path, expected_args: &str, expected_icon: &Path| -> bool {
+        if !lnk.is_file() {
+            return true;
+        }
+        match read_windows_shortcut_details_unicode(lnk) {
+            Ok((raw_target, raw_args, raw_icon, icon_idx)) => {
+                let (expanded_target, expand_ok) = expand_env_vars_wide(&raw_target);
+                let (expanded_icon, icon_expand_ok) = expand_env_vars_wide(&raw_icon);
+                let clean = expanded_target.trim().trim_matches('"');
+                let exists = if expand_ok {
+                    !clean.is_empty() && Path::new(clean).is_file()
+                } else {
+                    true
+                };
+                if !icon_expand_ok {
+                    return true;
+                }
+                should_repair_shortcut_entry(
+                    &expanded_target,
+                    &raw_args,
+                    &expanded_icon,
+                    icon_idx,
+                    exists,
+                    launcher_exe,
+                    expected_args,
+                    expected_icon,
+                    0,
+                )
+            }
+            Err(_) => fs::metadata(lnk).is_ok_and(|m| m.len() == 0),
+        }
+    };
+
+    let ensure_pair_in_dir = |dir: &Path, confirmed: &mut Vec<String>| -> Result<()> {
+        remove_legacy_port_shortcuts(dir);
+
+        let specs = [
+            (
+                "Grand Theft Auto 6.lnk",
+                "--quick-play",
+                "Grand Theft Auto 6 (DukkanGames Port)",
+                effective_icon,
+            ),
+            (
+                "DukkanGames Port.lnk",
+                "",
+                "DukkanGames Port",
+                launcher_exe,
+            ),
+        ];
+
+        for (file_name, args, desc, ico) in specs {
+            let lnk = dir.join(file_name);
+            if should_rewrite(&lnk, args, ico) {
+                write_windows_shortcut_unicode(&lnk, launcher_exe, args, work_dir, desc, ico)?;
+            }
+            if lnk.is_file() {
+                confirmed.push(lnk.to_string_lossy().into_owned());
+            }
+        }
+        Ok(())
+    };
+
+    let mut confirmed = Vec::new();
+    if let Some(desk_dir) = desk.filter(|d| d.is_dir()) {
+        ensure_pair_in_dir(&desk_dir, &mut confirmed)?;
+    }
+
+    if let Some(progs_dir) = progs.filter(|p| p.is_dir()) {
+        let sm_dir = progs_dir.join("Dukkan Games");
+        fs::create_dir_all(&sm_dir)?;
+        ensure_pair_in_dir(&sm_dir, &mut confirmed)?;
+    }
+
+    ensure!(
+        !confirmed.is_empty(),
+        "Could not resolve Desktop or Start Menu folders"
+    );
+    Ok(confirmed)
+}
+
+#[cfg(windows)]
+pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
+    let work_dir = launcher_exe.parent().unwrap_or_else(|| Path::new("."));
+    let icon_path = ensure_game_icon_extracted(work_dir).unwrap_or_else(|_| launcher_exe.to_path_buf());
+    create_windows_shortcuts_in_dirs(None, None, launcher_exe, &icon_path)
 }
 
 #[cfg(not(windows))]
@@ -988,23 +1632,60 @@ pub fn extract_tag_from_github_redirect(repo: &str, final_url: &str) -> Option<S
     }
 }
 
-async fn resolve_release_via_github_redirect(client: &Client, repo: &str) -> Result<GitHubReleaseApi> {
-    let latest_url = format!("https://github.com/{repo}/releases/latest");
-    let resp = client
-        .get(&latest_url)
-        .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .with_context(|| format!("Resolving latest release redirect from {latest_url}"))?
-        .error_for_status()
-        .context("GitHub release page returned error")?;
-    let final_url = resp.url().as_str().to_owned();
-    let tag_name = extract_tag_from_github_redirect(repo, &final_url)
-        .ok_or_else(|| anyhow!("Could not parse release tag from {final_url}"))?;
+fn release_has_required_port_assets(rel: &GitHubReleaseApi) -> bool {
+    rel.assets
+        .iter()
+        .any(|a| a.name.eq_ignore_ascii_case(PORT_ASSET_NAME))
+        && rel
+            .assets
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME))
+        && rel
+            .assets
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME))
+}
+
+fn is_experimental_port_tag(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    lower.contains("-exp.") || lower.ends_with("-exp")
+}
+
+fn port_tag_sort_key(tag: &str) -> Option<(u64, u64, u64, u64)> {
+    let (maj, min, pat) = parse_port_major_minor_patch(tag)?;
+    let lower = tag.trim().to_ascii_lowercase();
+    let rev = lower
+        .split("-dukkangames.")
+        .nth(1)
+        .and_then(|s| s.split(['-', '+']).next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((maj, min, pat, rev))
+}
+
+fn select_target_port_release(
+    releases: Vec<GitHubReleaseApi>,
+    want_v1: bool,
+) -> Option<GitHubReleaseApi> {
+    releases
+        .into_iter()
+        .filter(|rel| !rel.draft && !rel.prerelease && !is_experimental_port_tag(&rel.tag_name))
+        .filter(release_has_required_port_assets)
+        .filter_map(|rel| {
+            let key = port_tag_sort_key(&rel.tag_name)?;
+            let matches_track = if want_v1 { key.0 >= 1 } else { key.0 < 1 };
+            matches_track.then_some((key, rel))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, rel)| rel)
+}
+
+fn pinned_port_release_for_tag(repo: &str, tag_name: &str) -> GitHubReleaseApi {
     let dl_base = format!("https://github.com/{repo}/releases/download/{tag_name}");
-    Ok(GitHubReleaseApi {
-        tag_name,
+    GitHubReleaseApi {
+        tag_name: tag_name.to_owned(),
+        draft: false,
+        prerelease: false,
         assets: vec![
             GitHubAssetApi {
                 name: PORT_ASSET_NAME.to_owned(),
@@ -1022,44 +1703,102 @@ async fn resolve_release_via_github_redirect(client: &Client, repo: &str) -> Res
                 size: 0,
             },
         ],
-    })
+    }
 }
 
-pub async fn install_verified_port<F>(
+async fn resolve_release_via_github_redirect(client: &Client, repo: &str) -> Result<GitHubReleaseApi> {
+    let latest_url = format!("https://github.com/{repo}/releases/latest");
+    let resp = client
+        .get(&latest_url)
+        .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .with_context(|| format!("Resolving latest release redirect from {latest_url}"))?
+        .error_for_status()
+        .context("GitHub release page returned error")?;
+    let final_url = resp.url().as_str().to_owned();
+    let tag_name = extract_tag_from_github_redirect(repo, &final_url)
+        .ok_or_else(|| anyhow!("Could not parse release tag from {final_url}"))?;
+    Ok(pinned_port_release_for_tag(repo, &tag_name))
+}
+
+async fn verify_pinned_release_tag_exists(
+    client: &Client,
+    repo: &str,
+    tag_name: &str,
+) -> Option<GitHubReleaseApi> {
+    let rel = pinned_port_release_for_tag(repo, tag_name);
+    let sums_url = format!("https://github.com/{repo}/releases/download/{tag_name}/{CHECKSUMS_NAME}");
+    // Use GET (not HEAD) because GitHub's signed S3/Azure release-asset redirects can reject HEAD with 403/405.
+    let ok = client
+        .get(&sums_url)
+        .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+        .header("Range", "bytes=0-63")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success() || r.status().as_u16() == 206);
+    ok.then_some(rel)
+}
+
+async fn resolve_port_release(
     client: &Client,
     github_api_base: &str,
-    repo: &str,
-    install_dir: &Path,
-    config_path: &Path,
-    language: &str,
-    game_path: Option<&str>,
-    public_key: &[u8; 32],
-    create_shortcuts_flag: bool,
-    mut on_progress: F,
-) -> Result<PortInstallResult>
-where
-    F: FnMut(InstallProgress),
-{
-    let clean_repo = repo.trim();
-    ensure!(
-        !clean_repo.is_empty() && clean_repo.contains('/'),
-        "Invalid GitHub repository slug: {clean_repo}"
-    );
-    let allow_local_http = reqwest::Url::parse(github_api_base)
-        .ok()
-        .is_some_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost")));
-    let url = format!(
-        "{}/repos/{}/releases/latest",
-        github_api_base.trim_end_matches('/'),
-        clean_repo
-    );
+    clean_repo: &str,
+    allow_local_http: bool,
+    prefer_v1: Option<bool>,
+) -> Result<GitHubReleaseApi> {
+    let api_trimmed = github_api_base.trim_end_matches('/');
+    let is_public_github = !allow_local_http && github_api_base.eq_ignore_ascii_case("https://api.github.com");
 
-    on_progress(InstallProgress {
-        stage: "fetching_release".to_owned(),
-        bytes_downloaded: 0,
-        total_bytes: 0,
-    });
+    if let Some(want_v1) = prefer_v1 {
+        let list_url = format!("{api_trimmed}/repos/{clean_repo}/releases?per_page=30");
+        if let Ok(resp) = client
+            .get(&list_url)
+            .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+            .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            && let Ok(ok_resp) = resp.error_for_status()
+            && let Ok(releases) = ok_resp.json::<Vec<GitHubReleaseApi>>().await
+            && let Some(selected) = select_target_port_release(releases, want_v1)
+        {
+            return Ok(selected);
+        }
 
+        if is_public_github {
+            if want_v1 {
+                if let Ok(latest) = resolve_release_via_github_redirect(client, clean_repo).await
+                    && parse_port_major_minor_patch(&latest.tag_name).is_some_and(|(m, _, _)| m >= 1)
+                    && !is_experimental_port_tag(&latest.tag_name)
+                {
+                    return Ok(latest);
+                }
+                if let Some(pinned) =
+                    verify_pinned_release_tag_exists(client, clean_repo, DEFAULT_V1_FALLBACK_TAG).await
+                {
+                    return Ok(pinned);
+                }
+            } else {
+                for compat_tag in LEGACY_COMPAT_TAGS {
+                    if let Some(pinned) =
+                        verify_pinned_release_tag_exists(client, clean_repo, compat_tag).await
+                    {
+                        return Ok(pinned);
+                    }
+                }
+                if let Ok(latest) = resolve_release_via_github_redirect(client, clean_repo).await
+                    && parse_port_major_minor_patch(&latest.tag_name).is_some_and(|(m, _, _)| m < 1)
+                {
+                    return Ok(latest);
+                }
+            }
+        }
+    }
+
+    let url = format!("{api_trimmed}/repos/{clean_repo}/releases/latest");
     let api_result: Result<GitHubReleaseApi> = async {
         client
             .get(&url)
@@ -1077,16 +1816,116 @@ where
     }
     .await;
 
-    let release = match api_result {
-        Ok(rel) => rel,
-        Err(api_err) if !allow_local_http && github_api_base.eq_ignore_ascii_case("https://api.github.com") => {
+    let resolved = match api_result {
+        Ok(rel) => Ok(rel),
+        Err(api_err) if is_public_github => {
             // Bypass unauthenticated 60 req/hr GitHub API rate limits (common on ISP CGNAT) via pinned tag redirect.
             resolve_release_via_github_redirect(client, clean_repo)
                 .await
-                .map_err(|_| api_err)?
+                .map_err(|_| api_err)
         }
-        Err(api_err) => return Err(api_err),
-    };
+        Err(api_err) => Err(api_err),
+    }?;
+
+    // Never silently install a v1.0+ release onto a non-ReBAR PC when Compatibility Mode (< v1.0) was explicitly requested.
+    if prefer_v1 == Some(false)
+        && parse_port_major_minor_patch(&resolved.tag_name).is_some_and(|(maj, _, _)| maj >= 1)
+    {
+        bail!(
+            "Could not locate a v0.8.4 Compatibility Edition release for this PC (latest release {} requires Resizable BAR). Please check your internet connection or try again in a moment.",
+            resolved.tag_name
+        );
+    }
+
+    Ok(resolved)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn install_verified_port<F>(
+    client: &Client,
+    github_api_base: &str,
+    repo: &str,
+    install_dir: &Path,
+    config_path: &Path,
+    language: &str,
+    game_path: Option<&str>,
+    public_key: &[u8; 32],
+    create_shortcuts_flag: bool,
+    on_progress: F,
+) -> Result<PortInstallResult>
+where
+    F: FnMut(InstallProgress),
+{
+    install_verified_port_with_options(
+        client,
+        github_api_base,
+        repo,
+        install_dir,
+        config_path,
+        language,
+        game_path,
+        public_key,
+        create_shortcuts_flag,
+        PortInstallOptions::default(),
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn install_verified_port_with_options<F>(
+    client: &Client,
+    github_api_base: &str,
+    repo: &str,
+    install_dir: &Path,
+    config_path: &Path,
+    language: &str,
+    game_path: Option<&str>,
+    public_key: &[u8; 32],
+    create_shortcuts_flag: bool,
+    options: PortInstallOptions,
+    mut on_progress: F,
+) -> Result<PortInstallResult>
+where
+    F: FnMut(InstallProgress),
+{
+    let clean_repo = repo.trim();
+    ensure!(
+        !clean_repo.is_empty() && clean_repo.contains('/'),
+        "Invalid GitHub repository slug: {clean_repo}"
+    );
+    let allow_local_http = reqwest::Url::parse(github_api_base)
+        .ok()
+        .is_some_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost")));
+
+    on_progress(InstallProgress {
+        stage: "fetching_release".to_owned(),
+        bytes_downloaded: 0,
+        total_bytes: 0,
+    });
+
+    // Dual-Engine v1.0.0 serves ALL PCs (ready, dev_mode_needed, compat_only).
+    // Only fall back to legacy v0.8.4 when explicitly requested with Some(false).
+    let _rebar = options
+        .rebar_override
+        .clone()
+        .unwrap_or_else(crate::preflight::detect_rebar_status);
+    let effective_prefer_v1 = options.prefer_v1.or(Some(true));
+
+    let release = resolve_port_release(
+        client,
+        github_api_base,
+        clean_repo,
+        allow_local_http,
+        effective_prefer_v1,
+    )
+    .await?;
+
+    validate_installed_port_minimum(
+        &release.tag_name,
+        options.min_port_version.as_deref(),
+        effective_prefer_v1.unwrap_or(true),
+    )?;
 
     let zip_asset = release
         .assets
@@ -1216,12 +2055,48 @@ where
     backup_saves_before_setup_extract_with_mirror(&save_candidates, Some(&save_mirror))
         .context("Creating pre-update backup of your existing game saves")?;
 
+    // Capture strict v0.8.4 -> v1 rollback snapshot before extracting v1 files.
+    // Never overwrite an existing v0.8.4 backup if install_dir is already on v1 (major >= 1).
+    let existing_ver = detect_installed_port_version(install_dir);
+    let existing_pre_v1 = existing_ver
+        .as_deref()
+        .and_then(parse_port_major_minor_patch)
+        .is_some_and(|(maj, _, _)| maj < 1);
+    let target_v1_plus = parse_port_major_minor_patch(&release.tag_name)
+        .is_some_and(|(maj, _, _)| maj >= 1);
+    if existing_pre_v1 && target_v1_plus {
+        let prev_ver = existing_ver.as_deref().unwrap_or("0.8.4-dukkangames.2");
+        let target_ver = release.tag_name.trim().trim_start_matches(['v', 'V']);
+        capture_bridge_previous_update_snapshot(install_dir, prev_ver, target_ver)
+            .context("Capturing pre-v1 rollback snapshot")?;
+    }
+
     let extracted = safe_extract_zip(&part_zip, install_dir)?;
     let _ = fs::remove_file(&part_zip);
 
+    let bundled_classic = install_dir
+        .join("presets")
+        .join("classic-engine")
+        .join("DukkanGamesClassic.exe");
+    if bundled_classic.is_file() {
+        let classic_dest = install_dir.join("DukkanGamesClassic.exe");
+        let mut src = File::open(&bundled_classic)
+            .context("Opening bundled DukkanGamesClassic.exe from classic-engine preset")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(install_dir)
+            .context("Creating temp file for DukkanGamesClassic.exe")?;
+        std::io::copy(&mut src, tmp.as_file_mut())
+            .context("Staging DukkanGamesClassic.exe from bundled classic-engine preset")?;
+        tmp.as_file()
+            .sync_all()
+            .context("Syncing staged DukkanGamesClassic.exe")?;
+        tmp.persist(&classic_dest)
+            .map_err(|err| err.error)
+            .context("Atomically materializing DukkanGamesClassic.exe")?;
+    }
+
     let launcher_exe = find_launcher_executable(install_dir, &extracted);
     save_port_config(config_path, Some(language), game_path)?;
-    let _ = write_port_portable_launcher_config(install_dir, game_path);
+    let _ = write_port_portable_launcher_config(install_dir, game_path, target_v1_plus);
 
     let shortcuts_created = if create_shortcuts_flag {
         let exe_for_shortcuts = launcher_exe.clone();
@@ -1309,6 +2184,8 @@ pub async fn check_setup_update(
             let dl_base = format!("https://github.com/{clean_repo}/releases/download/{tag_name}");
             GitHubReleaseApi {
                 tag_name,
+                draft: false,
+                prerelease: false,
                 assets: vec![
                     GitHubAssetApi { name: SETUP_ASSET_NAME.to_owned(), browser_download_url: format!("{dl_base}/{SETUP_ASSET_NAME}"), size: 0 },
                     GitHubAssetApi { name: CHECKSUMS_NAME.to_owned(), browser_download_url: format!("{dl_base}/{CHECKSUMS_NAME}"), size: 0 },
@@ -1418,6 +2295,953 @@ pub async fn install_setup_update(client: &Client, info: &SetupSelfUpdateInfo) -
     Ok(current_exe)
 }
 
+pub fn discover_existing_port_dir_with_candidates(
+    preferred_game_dir: Option<&Path>,
+    drive_port_dirs: &[PathBuf],
+    appdata_port_dir: &Path,
+    shortcut_targets: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(gdir) = preferred_game_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let (_, _, sibling_port) = crate::preflight::derive_gta6_layout(&gdir.to_string_lossy());
+        if !sibling_port.is_empty() {
+            let p = PathBuf::from(&sibling_port);
+            if detect_installed_port(&p).is_some() {
+                return Some(p);
+            }
+        }
+    }
+
+    for drive_port in drive_port_dirs {
+        if !drive_port.as_os_str().is_empty() && detect_installed_port(drive_port).is_some() {
+            return Some(drive_port.clone());
+        }
+    }
+
+    if !appdata_port_dir.as_os_str().is_empty() && detect_installed_port(appdata_port_dir).is_some() {
+        return Some(appdata_port_dir.to_path_buf());
+    }
+
+    for target in shortcut_targets {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
+            && detect_installed_port(parent).is_some()
+        {
+            return Some(parent.to_path_buf());
+        }
+    }
+
+    None
+}
+
+pub fn discover_existing_port_dir(preferred_game_dir: Option<&Path>) -> Option<PathBuf> {
+    let drive_port_dirs: Vec<PathBuf> = crate::preflight::list_fixed_drives(0)
+        .into_iter()
+        .map(|d| PathBuf::from(d.port_dir))
+        .collect();
+    let appdata_port_dir = default_port_install_dir();
+
+    #[cfg(windows)]
+    let shortcut_targets: Vec<PathBuf> = {
+        use windows::Win32::UI::Shell::FOLDERID_Desktop;
+        let mut targets = Vec::new();
+        if let Ok(_com) = ComGuard::init()
+            && let Ok(desk) = known_folder_path(&FOLDERID_Desktop)
+        {
+            for lnk_name in [
+                "Grand Theft Auto 6.lnk",
+                "DukkanGames Port.lnk",
+                "Dukkan Port.lnk",
+            ] {
+                let lnk_path = desk.join(lnk_name);
+                if lnk_path.is_file()
+                    && let Ok(raw_target) = read_windows_shortcut_target_unicode(&lnk_path)
+                {
+                    let (expanded, ok) = expand_env_vars_wide(&raw_target);
+                    let clean = expanded.trim().trim_matches('"');
+                    if ok && !clean.is_empty() {
+                        targets.push(PathBuf::from(clean));
+                    }
+                }
+            }
+        }
+        targets
+    };
+    #[cfg(not(windows))]
+    let shortcut_targets: Vec<PathBuf> = Vec::new();
+
+    discover_existing_port_dir_with_candidates(
+        preferred_game_dir,
+        &drive_port_dirs,
+        &appdata_port_dir,
+        &shortcut_targets,
+    )
+}
+
+pub fn parse_port_major_minor_patch(raw: &str) -> Option<(u64, u64, u64)> {
+    let stripped = raw.trim().trim_start_matches(['v', 'V']);
+    let core = stripped.split(['-', '+']).next().unwrap_or("").trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let _fourth = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+#[cfg(windows)]
+fn read_pe_version_info(exe_path: &Path) -> Option<String> {
+    use std::ffi::c_void;
+
+    #[link(name = "version")]
+    unsafe extern "system" {
+        fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(
+            lptstr_filename: *const u16,
+            dw_handle: u32,
+            dw_len: u32,
+            lp_data: *mut c_void,
+        ) -> i32;
+        fn VerQueryValueW(
+            p_block: *const c_void,
+            lp_sub_block: *const u16,
+            lplp_buffer: *mut *mut c_void,
+            pu_len: *mut u32,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    struct VsFixedFileInfo {
+        dw_signature: u32,
+        dw_struc_version: u32,
+        dw_file_version_ms: u32,
+        dw_file_version_ls: u32,
+        _rest: [u32; 9],
+    }
+
+    if !exe_path.is_file() {
+        return None;
+    }
+    let wide_path = to_wide_null(exe_path.as_os_str());
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let ok = unsafe {
+        GetFileVersionInfoW(
+            wide_path.as_ptr(),
+            handle,
+            size,
+            buf.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let query_string = |sub_block: &str| -> Option<String> {
+        let wide_sub = to_wide_null(std::ffi::OsStr::new(sub_block));
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let qok = unsafe {
+            VerQueryValueW(
+                buf.as_ptr() as *const c_void,
+                wide_sub.as_ptr(),
+                &mut ptr,
+                &mut len,
+            )
+        };
+        if qok == 0 || ptr.is_null() || len == 0 {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..end]).trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    };
+
+    let mut codepages: Vec<(u16, u16)> = Vec::new();
+    {
+        let wide_trans = to_wide_null(std::ffi::OsStr::new(r"\VarFileInfo\Translation"));
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut bytes_len = 0u32;
+        let qok = unsafe {
+            VerQueryValueW(
+                buf.as_ptr() as *const c_void,
+                wide_trans.as_ptr(),
+                &mut ptr,
+                &mut bytes_len,
+            )
+        };
+        if qok != 0 && !ptr.is_null() && bytes_len >= 4 {
+            let count = (bytes_len as usize) / 4;
+            let pairs = unsafe { std::slice::from_raw_parts(ptr as *const [u16; 2], count) };
+            for pair in pairs {
+                codepages.push((pair[0], pair[1]));
+            }
+        }
+    }
+    for fallback in [(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)] {
+        if !codepages.contains(&fallback) {
+            codepages.push(fallback);
+        }
+    }
+
+    for (lang, cp) in codepages {
+        for field in ["ProductVersion", "FileVersion"] {
+            let sub = format!(r"\StringFileInfo\{lang:04x}{cp:04x}\{field}");
+            if let Some(val) = query_string(&sub)
+                && parse_port_major_minor_patch(&val).is_some()
+            {
+                return Some(val.trim_start_matches(['v', 'V']).to_owned());
+            }
+        }
+    }
+
+    let wide_root = to_wide_null(std::ffi::OsStr::new(r"\"));
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    let qok = unsafe {
+        VerQueryValueW(
+            buf.as_ptr() as *const c_void,
+            wide_root.as_ptr(),
+            &mut ptr,
+            &mut len,
+        )
+    };
+    if qok != 0 && !ptr.is_null() && len as usize >= std::mem::size_of::<VsFixedFileInfo>() {
+        let info = unsafe { &*(ptr as *const VsFixedFileInfo) };
+        if info.dw_signature == 0xFEEF_04BD {
+            let maj = (info.dw_file_version_ms >> 16) & 0xFFFF;
+            let min = info.dw_file_version_ms & 0xFFFF;
+            let build = (info.dw_file_version_ls >> 16) & 0xFFFF;
+            let rev = info.dw_file_version_ls & 0xFFFF;
+            if maj > 0 || min > 0 || build > 0 {
+                return Some(if rev > 0 {
+                    format!("{maj}.{min}.{build}.{rev}")
+                } else {
+                    format!("{maj}.{min}.{build}")
+                });
+            }
+        }
+    }
+    None
+}
+
+fn parse_changelog_top_version(changelog_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(changelog_path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("## ") else {
+            continue;
+        };
+        let token = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | ':' | ','));
+        let clean = token.trim_start_matches(['v', 'V']);
+        if parse_port_major_minor_patch(clean).is_some() {
+            return Some(clean.to_owned());
+        }
+    }
+    None
+}
+
+pub fn detect_installed_port_version(install_dir: &Path) -> Option<String> {
+    if detect_installed_port(install_dir).is_none() {
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        for candidate in ["DukkanGamesPort.exe", "larp-launcher.exe", "DukkanPort.exe"] {
+            let exe = install_dir.join(candidate);
+            if let Some(ver) = read_pe_version_info(&exe) {
+                return Some(ver);
+            }
+        }
+    }
+
+    if let Some(ver) = parse_changelog_top_version(&install_dir.join("CHANGELOG.md")) {
+        return Some(ver);
+    }
+
+    if install_dir.join("DukkanGamesEngine.exe").is_file()
+        && !install_dir.join("native").join("tequila_native.dll").is_file()
+    {
+        return Some("0.8.4-dukkangames.2".to_owned());
+    }
+
+    None
+}
+
+pub const BRIDGE_SAME_DRIVE_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12 GiB (Native)
+pub const BRIDGE_PORT_DRIVE_BYTES: u64 = 7 * 1024 * 1024 * 1024; // 7 GiB
+pub const BRIDGE_CACHE_DRIVE_BYTES: u64 = 9 * 1024 * 1024 * 1024; // 9 GiB (Native)
+pub const BRIDGE_CLASSIC_SAME_DRIVE_BYTES: u64 = 7 * 1024 * 1024 * 1024; // 7 GiB (Classic)
+pub const BRIDGE_CLASSIC_CACHE_DRIVE_BYTES: u64 = 3_758_096_384; // 3.5 GiB for cache-classic/
+pub const BRIDGE_SAVE_MIRROR_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+pub const BRIDGE_COUNTDOWN_SECONDS: u64 = 5;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeUpgradePreflight {
+    pub bridge_required: bool,
+    pub existing_version: Option<String>,
+    pub target_version: String,
+    pub port_drive_label: String,
+    pub port_free_bytes: u64,
+    pub port_required_bytes: u64,
+    pub cache_dir: String,
+    pub cache_drive_label: String,
+    pub cache_free_bytes: u64,
+    pub cache_required_bytes: u64,
+    pub save_mirror_drive_label: String,
+    pub save_mirror_free_bytes: u64,
+    pub save_mirror_required_bytes: u64,
+    pub shortage_bytes: u64,
+    pub failing_drive_label: Option<String>,
+    pub space_ok: bool,
+    pub rebar: crate::preflight::RebarStatus,
+    pub countdown_seconds: u64,
+    pub has_existing_saves: bool,
+    pub has_old_shaders: bool,
+}
+
+fn resolve_v06_cache_dir_path(raw: &Path) -> PathBuf {
+    if raw.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
+    if let Some(name) = raw.file_name().and_then(|n| n.to_str()) {
+        if name.eq_ignore_ascii_case("cache-v06") {
+            return raw.to_path_buf();
+        }
+        if name.eq_ignore_ascii_case("cache") || name.eq_ignore_ascii_case("cache-v07") {
+            if let Some(parent) = raw.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                return parent.join("cache-v06");
+            }
+            return PathBuf::from("cache-v06");
+        }
+    }
+    raw.join("cache-v06")
+}
+
+fn read_configured_cache_and_game_dirs(install_dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Ok(raw) = fs::read(install_dir.join("launcher-config.json")) else {
+        return (None, None);
+    };
+    let stripped = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(stripped) else {
+        return (None, None);
+    };
+    let paths = parsed.get("paths");
+    let cache_dir = paths
+        .and_then(|p| p.get("cacheDir"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| resolve_v06_cache_dir_path(Path::new(s)));
+    let game_dir = paths
+        .and_then(|p| p.get("gameDir"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    (cache_dir, game_dir)
+}
+
+fn drive_label_for_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    let without_verbatim = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let bytes = without_verbatim.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+    }
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        return prefix.as_os_str().to_string_lossy().to_ascii_uppercase();
+    }
+    "LOCAL".to_owned()
+}
+
+pub fn inspect_port_bridge_upgrade_with_provider(
+    port_dir: &Path,
+    target_version_hint: Option<&str>,
+    save_mirror_dir: &Path,
+    disk: &dyn crate::preflight::DiskSpaceProvider,
+) -> BridgeUpgradePreflight {
+    inspect_port_bridge_upgrade_with_rebar(
+        port_dir,
+        target_version_hint,
+        save_mirror_dir,
+        disk,
+        crate::preflight::detect_rebar_status(),
+    )
+}
+
+pub fn inspect_port_bridge_upgrade_with_rebar(
+    port_dir: &Path,
+    target_version_hint: Option<&str>,
+    save_mirror_dir: &Path,
+    disk: &dyn crate::preflight::DiskSpaceProvider,
+    rebar: crate::preflight::RebarStatus,
+) -> BridgeUpgradePreflight {
+    let target_version = target_version_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches(['v', 'V']).to_owned())
+        .unwrap_or_else(|| DEFAULT_V1_TARGET_VERSION.to_owned());
+
+    let existing_version = if port_dir.as_os_str().is_empty() {
+        None
+    } else {
+        detect_installed_port_version(port_dir)
+    };
+    let bridge_required = existing_version
+        .as_deref()
+        .and_then(parse_port_major_minor_patch)
+        .is_some_and(|(maj, _, _)| maj < 1);
+
+    let (cfg_cache_dir, cfg_game_dir) = read_configured_cache_and_game_dirs(port_dir);
+    let cache_dir = cfg_cache_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| port_dir.join("cache-v06"));
+
+    let port_drive_label = drive_label_for_path(port_dir);
+    let cache_drive_label = drive_label_for_path(&cache_dir);
+    let same_port_and_cache_drive = port_drive_label.eq_ignore_ascii_case(&cache_drive_label);
+
+    let mut save_candidates = vec![port_dir.join("data")];
+    if let Some(cfg_data) = read_configured_data_dir(port_dir) {
+        save_candidates.push(cfg_data);
+    }
+    if let Some(gdir) = cfg_game_dir {
+        save_candidates.push(gdir.join("data"));
+    }
+    let (_, sibling_game, _) = crate::preflight::derive_gta6_layout(&port_dir.to_string_lossy());
+    if !sibling_game.is_empty() {
+        save_candidates.push(PathBuf::from(sibling_game).join("data"));
+    }
+    save_candidates.push(default_port_install_dir().join("data"));
+    let has_existing_saves = save_candidates.iter().any(|d| has_saved_game_data(d));
+
+    let has_old_shaders = port_dir.join("cache-v06").is_dir()
+        || port_dir.join("cache-v07").is_dir()
+        || port_dir.join("cache-v08").is_dir()
+        || cache_dir.is_dir()
+        || port_dir.join("shader-prep-receipt.json").is_file()
+        || port_dir.join("shader-prep-receipt-v07.json").is_file()
+        || port_dir.join("shader-prep-receipt-v08.json").is_file();
+
+    let native_ready = rebar.eligible && rebar.status == "ready";
+    let (port_required_bytes, cache_required_bytes) = if native_ready {
+        if same_port_and_cache_drive {
+            (BRIDGE_SAME_DRIVE_BYTES, BRIDGE_SAME_DRIVE_BYTES)
+        } else {
+            (BRIDGE_PORT_DRIVE_BYTES, BRIDGE_CACHE_DRIVE_BYTES)
+        }
+    } else if same_port_and_cache_drive {
+        (BRIDGE_CLASSIC_SAME_DRIVE_BYTES, BRIDGE_CLASSIC_SAME_DRIVE_BYTES)
+    } else {
+        (BRIDGE_PORT_DRIVE_BYTES, BRIDGE_CLASSIC_CACHE_DRIVE_BYTES)
+    };
+
+    let port_free_bytes = if port_dir.as_os_str().is_empty() {
+        0
+    } else {
+        disk.available_bytes(port_dir).unwrap_or(0)
+    };
+    let cache_free_bytes = if same_port_and_cache_drive {
+        port_free_bytes
+    } else {
+        disk.available_bytes(&cache_dir).unwrap_or(0)
+    };
+
+    let save_mirror_drive_label = drive_label_for_path(save_mirror_dir);
+    let save_mirror_distinct = !save_mirror_drive_label.eq_ignore_ascii_case(&port_drive_label)
+        && !save_mirror_drive_label.eq_ignore_ascii_case(&cache_drive_label);
+    let save_mirror_required_bytes = if has_existing_saves && save_mirror_distinct {
+        BRIDGE_SAVE_MIRROR_BYTES
+    } else {
+        0
+    };
+    let save_mirror_free_bytes = if save_mirror_required_bytes > 0 {
+        disk.available_bytes(save_mirror_dir).unwrap_or(0)
+    } else if save_mirror_drive_label.eq_ignore_ascii_case(&port_drive_label) {
+        port_free_bytes
+    } else {
+        cache_free_bytes
+    };
+
+    let mut checks: Vec<(&str, u64, u64)> = vec![(&port_drive_label, port_free_bytes, port_required_bytes)];
+    if !same_port_and_cache_drive {
+        checks.push((&cache_drive_label, cache_free_bytes, cache_required_bytes));
+    }
+    if save_mirror_required_bytes > 0 {
+        checks.push((
+            &save_mirror_drive_label,
+            save_mirror_free_bytes,
+            save_mirror_required_bytes,
+        ));
+    }
+
+    let mut max_shortage = 0u64;
+    let mut failing_drive_label = None;
+    for (label, free, req) in checks {
+        let deficit = req.saturating_sub(free);
+        if deficit > max_shortage {
+            max_shortage = deficit;
+            failing_drive_label = Some(label.to_owned());
+        }
+    }
+
+    BridgeUpgradePreflight {
+        bridge_required,
+        existing_version,
+        target_version,
+        port_drive_label,
+        port_free_bytes,
+        port_required_bytes,
+        cache_dir: cache_dir.to_string_lossy().into_owned(),
+        cache_drive_label,
+        cache_free_bytes,
+        cache_required_bytes,
+        save_mirror_drive_label,
+        save_mirror_free_bytes,
+        save_mirror_required_bytes,
+        shortage_bytes: max_shortage,
+        failing_drive_label,
+        space_ok: max_shortage == 0,
+        rebar,
+        countdown_seconds: BRIDGE_COUNTDOWN_SECONDS,
+        has_existing_saves,
+        has_old_shaders,
+    }
+}
+
+pub fn inspect_port_bridge_upgrade(
+    port_dir: &Path,
+    target_version_hint: Option<&str>,
+) -> BridgeUpgradePreflight {
+    let save_mirror_dir = default_port_install_dir().join("save-backups");
+    inspect_port_bridge_upgrade_with_provider(
+        port_dir,
+        target_version_hint,
+        &save_mirror_dir,
+        &crate::preflight::OsSystemProvider,
+    )
+}
+
+const BRIDGE_SHADOW_OD_FILE: &str = "191ecaed66eea3b1.compute.dxil";
+const BRIDGE_MAX_SNAPSHOT_MEMBER_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+const BRIDGE_MAX_SNAPSHOT_TOTAL_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+static BRIDGE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BridgePreviousUpdateFile {
+    pub rel_path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BridgePreviousUpdateManifest {
+    pub schema_version: u32,
+    pub previous_version: String,
+    pub target_version: String,
+    pub captured_at_unix: u64,
+    pub files: Vec<BridgePreviousUpdateFile>,
+}
+
+fn bridge_shader_extension(name: &str) -> Option<&str> {
+    let mut parts = name.split('.');
+    let hash = parts.next()?;
+    if hash.len() != 16
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(parts.next()?, "compute" | "pixel" | "vertex" | "mesh")
+    {
+        return None;
+    }
+    let ext = parts.next()?;
+    parts.next().is_none().then_some(ext)
+}
+
+fn bridge_update_shader_name(name: &str) -> bool {
+    let Some(ext) = bridge_shader_extension(name) else {
+        return false;
+    };
+    !ext.is_empty()
+        && ext.len() <= 12
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && !matches!(
+            ext,
+            "bak"
+                | "tmp"
+                | "old"
+                | "new"
+                | "exe"
+                | "dll"
+                | "bat"
+                | "cmd"
+                | "lnk"
+                | "vbs"
+                | "scr"
+                | "com"
+                | "msi"
+                | "pif"
+                | "reg"
+                | "sh"
+                | "py"
+                | "js"
+                | "ps1"
+                | "hlsl"
+                | "txt"
+        )
+}
+
+pub fn bridge_allowed_release_entry(raw: &str) -> Option<PathBuf> {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.contains(':') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) if !part.to_string_lossy().ends_with([' ', '.']) => {
+                clean.push(part);
+            }
+            _ => return None,
+        }
+    }
+    if is_protected_user_path(&clean) {
+        return None;
+    }
+    let file_lower = clean.file_name()?.to_str()?.to_ascii_lowercase();
+    if file_lower.ends_with(".mappings.json")
+        || matches!(
+            file_lower.as_str(),
+            "bindings.ini" | "launcher-config.json" | "usermappings.json"
+        )
+    {
+        return None;
+    }
+    let mut iter = clean.components();
+    let first = iter.next()?.as_os_str().to_str()?;
+    let second = iter.next();
+    match (first, second) {
+        (
+            "DukkanGamesEngine.exe"
+                | "DukkanGamesEngine-znver5.exe"
+                | "DukkanGamesEngine-alderlake.exe"
+                | "DukkanGamesPort.exe"
+                | "DukkanGamesMods.exe"
+                | "LICENSE"
+                | "ATTRIBUTION.md"
+                | "README.md"
+                | "CHANGELOG.md"
+                | "THIRD-PARTY.txt",
+            None,
+        ) => Some(clean),
+        ("scripts" | "licenses" | "presets" | "docs", Some(_)) => Some(clean),
+        ("native", Some(_)) => {
+            let norm = clean.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            matches!(
+                norm.as_str(),
+                "native/tequila_native.dll"
+                    | "native/tequila-native.exe"
+                    | "native/d3d12/d3d12core.dll"
+            )
+            .then_some(clean)
+        }
+        ("shader-replace", Some(part)) => {
+            let name = part.as_os_str().to_str()?;
+            if name == "nvidia-od" {
+                let nested = iter.next()?.as_os_str().to_str()?;
+                if nested == "heap-2097152" {
+                    let leaf = iter.next()?.as_os_str().to_str()?;
+                    if leaf != BRIDGE_SHADOW_OD_FILE {
+                        return None;
+                    }
+                } else if nested != BRIDGE_SHADOW_OD_FILE {
+                    return None;
+                }
+            } else if matches!(name, "6_10" | "heap-2097152") {
+                let nested = iter.next()?.as_os_str().to_str()?;
+                if name == "6_10" && nested == "heap-2097152" {
+                    let leaf = iter.next()?.as_os_str().to_str()?;
+                    if !bridge_update_shader_name(leaf) {
+                        return None;
+                    }
+                } else if !bridge_update_shader_name(nested) {
+                    return None;
+                }
+            } else if !bridge_update_shader_name(name) {
+                return None;
+            }
+            iter.next().is_none().then_some(clean)
+        }
+        _ => None,
+    }
+}
+
+fn checked_regular_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            let is_link = m.is_symlink() || {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    (m.file_attributes() & 0x0400) != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            ensure!(!is_link, "Refusing to access linked path: {}", path.display());
+            Ok(Some(m))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn bridge_collect_release_files(install_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(install_dir) else {
+        return Ok(out);
+    };
+    for entry in rd {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        if matches!(
+            name_str.to_ascii_lowercase().as_str(),
+            "scripts" | "licenses" | "presets" | "docs" | "shader-replace" | "native"
+        ) {
+            let Some(meta) = checked_regular_metadata(&path)? else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let mut stack = vec![path];
+            while let Some(dir) = stack.pop() {
+                for child in fs::read_dir(&dir)
+                    .with_context(|| format!("Reading {}", dir.display()))?
+                {
+                    let child = child?;
+                    let child_path = child.path();
+                    let Some(cmeta) = checked_regular_metadata(&child_path)? else {
+                        continue;
+                    };
+                    let rel = child_path
+                        .strip_prefix(install_dir)
+                        .context("Computing relative release path")?;
+                    if cmeta.is_dir() {
+                        let rel_lower = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                        if !is_protected_user_path(rel) || rel_lower == "native/d3d12" {
+                            stack.push(child_path);
+                        }
+                    } else if cmeta.is_file() {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if let Some(clean_rel) = bridge_allowed_release_entry(&rel_str)
+                            && !is_protected_user_path(&clean_rel)
+                        {
+                            out.push((child_path, clean_rel));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if is_protected_user_path(Path::new(&*name_str)) {
+            continue;
+        }
+        if bridge_allowed_release_entry(&name_str).is_some() {
+            let Some(meta) = checked_regular_metadata(&path)? else {
+                continue;
+            };
+            if meta.is_file() {
+                out.push((path, PathBuf::from(&*name_str)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn unique_bridge_temp_name(kind: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = BRIDGE_TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    format!(".previous-update-{kind}-{}-{nanos}-{seq}", std::process::id())
+}
+
+pub fn capture_bridge_previous_update_snapshot(
+    install_dir: &Path,
+    previous_version: &str,
+    target_version: &str,
+) -> Result<bool> {
+    if previous_version.trim().is_empty() {
+        return Ok(false);
+    }
+    let engine_path = install_dir.join("DukkanGamesEngine.exe");
+    let port_path = install_dir.join("DukkanGamesPort.exe");
+    if !checked_regular_metadata(&engine_path)?.is_some_and(|m| m.is_file())
+        || !checked_regular_metadata(&port_path)?.is_some_and(|m| m.is_file())
+    {
+        return Ok(false);
+    }
+
+    let release_files = bridge_collect_release_files(install_dir)?;
+    let has_engine = release_files
+        .iter()
+        .any(|(_, rel)| rel == Path::new("DukkanGamesEngine.exe"));
+    let has_port = release_files
+        .iter()
+        .any(|(_, rel)| rel == Path::new("DukkanGamesPort.exe"));
+    if !has_engine || !has_port {
+        return Ok(false);
+    }
+
+    let staging_dir = install_dir.join(unique_bridge_temp_name("staging"));
+    fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("Creating {}", staging_dir.display()))?;
+
+    let staged_result = (|| -> Result<()> {
+        let mut files = Vec::with_capacity(release_files.len());
+        let mut remaining = BRIDGE_MAX_SNAPSHOT_TOTAL_BYTES;
+        for (src_path, clean_rel) in release_files {
+            let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+            ensure!(
+                bridge_allowed_release_entry(&rel_str).is_some()
+                    && !is_protected_user_path(&clean_rel),
+                "Refusing to snapshot non-release or protected file: {}",
+                src_path.display()
+            );
+            let meta = checked_regular_metadata(&src_path)?
+                .with_context(|| format!("Missing snapshot source {}", src_path.display()))?;
+            ensure!(
+                meta.len() <= BRIDGE_MAX_SNAPSHOT_MEMBER_BYTES.min(remaining),
+                "Snapshot file {} exceeds size cap",
+                rel_str
+            );
+            let mut bytes = Vec::with_capacity(meta.len().min(BRIDGE_MAX_SNAPSHOT_MEMBER_BYTES) as usize);
+            File::open(&src_path)?
+                .take(BRIDGE_MAX_SNAPSHOT_MEMBER_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("Reading {} for rollback snapshot", src_path.display()))?;
+            let size = bytes.len() as u64;
+            ensure!(
+                size <= BRIDGE_MAX_SNAPSHOT_MEMBER_BYTES,
+                "Snapshot file {} exceeded 128 MiB cap",
+                rel_str
+            );
+            remaining = remaining
+                .checked_sub(size)
+                .context("Rollback snapshot exceeded 512 MiB cap")?;
+            let sha256 = hex::encode(Sha256::digest(&bytes));
+            let dest = staging_dir.join(&clean_rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("Creating {}", parent.display()))?;
+            }
+            let mut out = File::create(&dest)
+                .with_context(|| format!("Creating snapshot file {}", dest.display()))?;
+            out.write_all(&bytes)?;
+            out.flush()?;
+            out.sync_all()?;
+            files.push(BridgePreviousUpdateFile {
+                rel_path: rel_str,
+                sha256,
+                size,
+            });
+        }
+        files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        // Capture pre-v1 launcher-config.json byte-for-byte outside manifest.json.files
+        let cfg_src = install_dir.join("launcher-config.json");
+        if checked_regular_metadata(&cfg_src)?.is_some_and(|m| m.is_file()) {
+            let cfg_bytes = fs::read(&cfg_src)
+                .with_context(|| format!("Reading {}", cfg_src.display()))?;
+            let cfg_dest = staging_dir.join("pre-v1-launcher-config.json");
+            let mut cf = File::create(&cfg_dest)
+                .with_context(|| format!("Creating {}", cfg_dest.display()))?;
+            cf.write_all(&cfg_bytes)?;
+            cf.flush()?;
+            cf.sync_all()?;
+        }
+
+        let captured_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let manifest = BridgePreviousUpdateManifest {
+            schema_version: 1,
+            previous_version: previous_version.trim().to_owned(),
+            target_version: target_version.trim().to_owned(),
+            captured_at_unix,
+            files,
+        };
+        let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .context("Serializing previous-update manifest")?;
+        manifest_bytes.push(b'\n');
+        let manifest_dest = staging_dir.join("manifest.json");
+        let mut mf = File::create(&manifest_dest)
+            .with_context(|| format!("Creating {}", manifest_dest.display()))?;
+        mf.write_all(&manifest_bytes)?;
+        mf.flush()?;
+        mf.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = staged_result {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    let backup_dir = install_dir.join("previous-update-backup");
+    let old_dir = if checked_regular_metadata(&backup_dir)?.is_some() {
+        let candidate = install_dir.join(unique_bridge_temp_name("old"));
+        if let Err(err) = fs::rename(&backup_dir, &candidate) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err).context("Rotating previous update snapshot");
+        }
+        Some(candidate)
+    } else {
+        None
+    };
+
+    if let Err(err) = fs::rename(&staging_dir, &backup_dir) {
+        if let Some(old) = &old_dir {
+            let _ = fs::rename(old, &backup_dir);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err).context("Activating previous update snapshot");
+    }
+
+    if let Some(old) = old_dir {
+        let _ = fs::remove_dir_all(&old);
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1522,7 +3346,7 @@ mod tests {
         assert_eq!(fs::read(&receipt).unwrap(), br#"{"codePrefix":"DKN-TEST"}"#);
         assert_eq!(fs::read(&mod_file).unwrap(), b"arabic-mod");
 
-        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files")).unwrap();
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files"), false).unwrap();
         let cfg_after: serde_json::Value =
             serde_json::from_slice(&fs::read(&launcher_cfg).unwrap()).unwrap();
         assert_eq!(cfg_after["paths"]["dataDir"], r"G:\CustomSaves\data");
@@ -1539,22 +3363,78 @@ mod tests {
         let port = dir.path().join("Port");
         fs::create_dir_all(&port).unwrap();
 
-        // Fresh install without launcher-config.json -> writes cache-v06
-        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files")).unwrap();
+        // Fresh v0.8.4 install without launcher-config.json -> writes cache-v06
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files"), false).unwrap();
         let cfg_fresh: serde_json::Value =
             serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
         assert_eq!(
             cfg_fresh["paths"]["cacheDir"],
             port.join("cache-v06").to_string_lossy().as_ref()
         );
+        assert!(cfg_fresh.get("launch").and_then(|l| l.get("pcControlsMode")).is_none());
 
-        // Empty/whitespace cacheDir -> writes cache-v06
+        // Fresh v1 install without launcher-config.json or bindings.ini -> cache-native + jf_native
+        let port_v1_fresh = dir.path().join("PortV1Fresh");
+        let game_v1_fresh = dir.path().join("GameV1Fresh");
+        fs::create_dir_all(&port_v1_fresh).unwrap();
+        fs::create_dir_all(&game_v1_fresh).unwrap();
+        write_port_portable_launcher_config(
+            &port_v1_fresh,
+            Some(&game_v1_fresh.to_string_lossy()),
+            true,
+        )
+        .unwrap();
+        let cfg_v1_fresh: serde_json::Value =
+            serde_json::from_slice(&fs::read(port_v1_fresh.join("launcher-config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            cfg_v1_fresh["paths"]["cacheDir"],
+            port_v1_fresh.join("cache-native").to_string_lossy().as_ref()
+        );
+        assert_eq!(cfg_v1_fresh["launch"]["pcControlsMode"], "jf_native");
+
+        // Fresh v1 install when bindings.ini already exists beside game dir -> classic
+        let port_v1_bind = dir.path().join("PortV1Bind");
+        let game_v1_bind = dir.path().join("GameV1Bind");
+        fs::create_dir_all(&port_v1_bind).unwrap();
+        fs::create_dir_all(&game_v1_bind).unwrap();
+        fs::write(game_v1_bind.join("bindings.ini"), b"bind=1").unwrap();
+        write_port_portable_launcher_config(
+            &port_v1_bind,
+            Some(&game_v1_bind.to_string_lossy()),
+            true,
+        )
+        .unwrap();
+        let cfg_v1_bind: serde_json::Value =
+            serde_json::from_slice(&fs::read(port_v1_bind.join("launcher-config.json")).unwrap())
+                .unwrap();
+        assert_eq!(cfg_v1_bind["launch"]["pcControlsMode"], "classic");
+
+        // Upgrading existing config: cache-v06 -> sibling cache-native, pcControlsMode -> classic
+        fs::write(
+            port.join("launcher-config.json"),
+            r#"{"paths":{"cacheDir":"D:\\Port\\cache-v06"}}"#,
+        )
+        .unwrap();
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files"), true).unwrap();
+        let cfg_up_v1: serde_json::Value =
+            serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!(cfg_up_v1["paths"]["cacheDir"], r"D:\Port\cache-native");
+        assert_eq!(cfg_up_v1["launch"]["pcControlsMode"], "classic");
+
+        // Switching back to 0.8.4 Compat: cache-native -> sibling cache-v06
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files"), false).unwrap();
+        let cfg_back_compat: serde_json::Value =
+            serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!(cfg_back_compat["paths"]["cacheDir"], r"D:\Port\cache-v06");
+
+        // Empty/whitespace cacheDir -> writes cache-v06 (compat)
         fs::write(
             port.join("launcher-config.json"),
             r#"{"paths":{"cacheDir":"   "}}"#,
         )
         .unwrap();
-        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files")).unwrap();
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files"), false).unwrap();
         let cfg_empty: serde_json::Value =
             serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
         assert_eq!(
@@ -1568,16 +3448,22 @@ mod tests {
             r#"{"paths":{"cacheDir":"D:\\CustomCache"}}"#,
         )
         .unwrap();
-        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files")).unwrap();
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files"), false).unwrap();
         let cfg_override: serde_json::Value =
             serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
         assert_eq!(cfg_override["paths"]["cacheDir"], r"D:\CustomCache");
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files"), true).unwrap();
+        let cfg_override_v1: serde_json::Value =
+            serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!(cfg_override_v1["paths"]["cacheDir"], r"D:\CustomCache");
     }
 
     #[test]
     fn is_protected_user_path_protects_v24_paths_and_allows_engine_binaries() {
         for protected in [
             "cache-v06/shaders/shaders.data",
+            "cache-native/shaders/shaders.data",
+            "native-controls/profile.json",
             "pipelines/created-pipelines.bin",
             "shaders/shaders.index",
             "dstorage/dstorage.dll",
@@ -1618,6 +3504,8 @@ mod tests {
         let port = dir.path().join("Port");
 
         let protected_fixtures = [
+            ("cache-classic/shaders/shaders.data", b"customer-cache-classic".as_slice()),
+            ("shader-prep-receipt-classic.json", b"customer-classic-receipt".as_slice()),
             ("cache-v06/shaders/shaders.data", b"customer-cache-v06".as_slice()),
             ("mods/arabic_data/ar_strings_packed.bin", b"customer-arabic".as_slice()),
             ("mods/disabled/mod.dll", b"customer-disabled-mod".as_slice()),
@@ -1874,5 +3762,790 @@ mod tests {
         assert_eq!(fs::read(&over_part).unwrap(), payload);
 
         srv.abort();
+    }
+
+    #[test]
+    fn p0_13_is_protected_user_path_native_and_v1_paths() {
+        for allowed in [
+            "native/tequila_native.dll",
+            "native/tequila-native.exe",
+            "native/d3d12/d3d12core.dll",
+            "native/D3D12/D3D12Core.dll",
+        ] {
+            assert!(
+                !is_protected_user_path(Path::new(allowed)),
+                "expected shipped native file to be updatable: {allowed}"
+            );
+        }
+
+        for protected in [
+            "native",
+            "native/d3d12",
+            "native/render.pack",
+            "native/render.pack.0.part",
+            "native/render.pipelines",
+            "native/render.pipelines.tmp.part",
+            "native/tequila.exe",
+            "native/prepared.txt",
+            "native/preparing.lock",
+            "native/preparing.stop",
+            "native/making/render.pack-1-b9/0",
+            "native/vcruntime140.dll",
+            "native/vcruntime140_1.dll",
+            "native/msvcp140.dll",
+            "native/unknown.bin",
+            "save-profiles",
+            "save-profiles/main/saves/s.dat",
+            "storage",
+            "storage/settings.bin",
+            "game-icon.ico",
+            "achievements.json",
+            "mods/removed/old-mod.dll",
+            "previous-update-backup",
+            "classic-backup",
+            "profiles",
+            "savesvault",
+            "cache-v07",
+            "cache-v08",
+            "experimental.flag",
+            "shader-prep-receipt-v07.json",
+            "shader-prep-receipt-v08.json",
+            "lmb.toml",
+            "all-off.txt",
+            "mod-order.txt",
+        ] {
+            assert!(
+                is_protected_user_path(Path::new(protected)),
+                "expected P0-13 protected path: {protected}"
+            );
+        }
+    }
+
+    #[test]
+    fn p0_13_backup_saves_before_setup_includes_save_profiles_and_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let title = data.join("7952987A");
+        fs::create_dir_all(title.join("save-profiles/slot1/saves")).unwrap();
+        fs::create_dir_all(title.join("storage")).unwrap();
+        fs::write(title.join("save-profiles/slot1/saves/save.dat"), b"profile-data").unwrap();
+        fs::write(title.join("storage/state.bin"), b"storage-data").unwrap();
+
+        let mirror = dir.path().join("mirror");
+        let created = backup_saves_before_setup_extract_with_mirror(&[data], Some(&mirror)).unwrap();
+        assert_eq!(created.len(), 2);
+
+        let f = File::open(&created[0]).unwrap();
+        let mut zip = ZipArchive::new(f).unwrap();
+        let mut names = Vec::new();
+        for i in 0..zip.len() {
+            names.push(zip.by_index(i).unwrap().name().to_owned());
+        }
+        assert!(names.contains(&"save-profiles/slot1/saves/save.dat".to_owned()), "{names:?}");
+        assert!(names.contains(&"storage/state.bin".to_owned()), "{names:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shortcuts_create_gta_quickplay_and_remove_legacy_links() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+        use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+        use windows::core::{Interface, PCWSTR};
+
+        let _com = ComGuard::init().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let desk = temp.path().join("Desktop");
+        let progs = temp.path().join("Programs");
+        let app_dir = temp.path().join("App");
+        fs::create_dir_all(&desk).unwrap();
+        fs::create_dir_all(&progs).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let exe = app_dir.join("DukkanGamesPort.exe");
+        fs::write(&exe, b"MZ-port").unwrap();
+        let icon = ensure_game_icon_extracted(&app_dir).unwrap();
+        assert_eq!(fs::read(&icon).unwrap().len(), GAME_ICON_BYTES.len());
+
+        // Seed ONLY legacy shortcuts that must be cleaned up
+        fs::write(desk.join("Dukkan Port.lnk"), b"old1").unwrap();
+        fs::write(desk.join("Grand Theft Auto VI.lnk"), b"old_vi_desk").unwrap();
+        let sm_dir = progs.join("Dukkan Games");
+        fs::create_dir_all(&sm_dir).unwrap();
+        fs::write(sm_dir.join("Dukkan Port.lnk"), b"old3").unwrap();
+        fs::write(sm_dir.join("Grand Theft Auto VI.lnk"), b"old_vi_sm").unwrap();
+
+        let created = create_windows_shortcuts_in_dirs(Some(&desk), Some(&progs), &exe, &icon).unwrap();
+        assert_eq!(created.len(), 4);
+        assert!(!desk.join("Dukkan Port.lnk").exists());
+        assert!(!desk.join("Grand Theft Auto VI.lnk").exists());
+        assert!(!sm_dir.join("Dukkan Port.lnk").exists());
+        assert!(!sm_dir.join("Grand Theft Auto VI.lnk").exists());
+
+        let desk_gta = desk.join("Grand Theft Auto 6.lnk");
+        let desk_port = desk.join("DukkanGames Port.lnk");
+        let sm_gta = sm_dir.join("Grand Theft Auto 6.lnk");
+        let sm_port = sm_dir.join("DukkanGames Port.lnk");
+        for lnk in [&desk_gta, &desk_port, &sm_gta, &sm_port] {
+            assert!(lnk.is_file(), "expected shortcut to exist: {}", lnk.display());
+        }
+
+        let read_lnk = |lnk_path: &Path| -> (String, String, String, i32) {
+            let lnk_w = to_wide_null(lnk_path.as_os_str());
+            let mut t_buf = vec![0u16; 4096];
+            let mut a_buf = vec![0u16; 4096];
+            let mut i_buf = vec![0u16; 4096];
+            let mut idx = -1i32;
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                let persist: IPersistFile = link.cast().unwrap();
+                persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READ).unwrap();
+                link.GetPath(&mut t_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).unwrap();
+                link.GetArguments(&mut a_buf).unwrap();
+                link.GetIconLocation(&mut i_buf, &mut idx).unwrap();
+            }
+            let s = |b: &[u16]| {
+                let e = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                String::from_utf16_lossy(&b[..e])
+            };
+            (s(&t_buf), s(&a_buf), s(&i_buf), idx)
+        };
+
+        for gta_lnk in [&desk_gta, &sm_gta] {
+            let (target, args, ico, idx) = read_lnk(gta_lnk);
+            assert_eq!(target.to_lowercase(), exe.to_string_lossy().to_lowercase());
+            assert_eq!(args, "--quick-play");
+            assert_eq!(ico.to_lowercase(), icon.to_string_lossy().to_lowercase());
+            assert_eq!(idx, 0);
+        }
+        for port_lnk in [&desk_port, &sm_port] {
+            let (target, args, ico, idx) = read_lnk(port_lnk);
+            assert_eq!(target.to_lowercase(), exe.to_string_lossy().to_lowercase());
+            assert_eq!(args, "");
+            assert_eq!(ico.to_lowercase(), exe.to_string_lossy().to_lowercase());
+            assert_eq!(idx, 0);
+        }
+
+        // Corrupt arguments & icon on both Desktop shortcuts, then verify repair fixes them
+        write_windows_shortcut_unicode(&desk_gta, &exe, "", &app_dir, "stale", &exe).unwrap();
+        write_windows_shortcut_unicode(&desk_port, &exe, "--quick-play", &app_dir, "stale", &icon).unwrap();
+        create_windows_shortcuts_in_dirs(Some(&desk), Some(&progs), &exe, &icon).unwrap();
+
+        let (t1, a1, i1, _) = read_lnk(&desk_gta);
+        assert_eq!(t1.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        assert_eq!(a1, "--quick-play");
+        assert_eq!(i1.to_lowercase(), icon.to_string_lossy().to_lowercase());
+
+        let (t2, a2, i2, _) = read_lnk(&desk_port);
+        assert_eq!(t2.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        assert_eq!(a2, "");
+        assert_eq!(i2.to_lowercase(), exe.to_string_lossy().to_lowercase());
+    }
+
+    #[test]
+    fn discover_existing_port_dir_checks_sibling_drives_appdata_and_shortcuts() {
+        let temp = tempfile::tempdir().unwrap();
+        let game_dir = temp.path().join("GTA 6").join("Game Files");
+        let sibling_port = temp.path().join("GTA 6").join("DukkanGames Port");
+        let drive_port = temp.path().join("DriveD").join("GTA 6").join("DukkanGames Port");
+        let appdata_port = temp.path().join("AppDataPort");
+        let shortcut_dir = temp.path().join("ShortcutPort");
+        for d in [&game_dir, &drive_port, &appdata_port, &shortcut_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let shortcut_exe = shortcut_dir.join("DukkanGamesPort.exe");
+        fs::write(&shortcut_exe, b"MZ").unwrap();
+
+        // 4) Fallback to shortcut target parent
+        let found_shortcut = discover_existing_port_dir_with_candidates(
+            Some(&game_dir),
+            std::slice::from_ref(&drive_port),
+            &appdata_port,
+            std::slice::from_ref(&shortcut_exe),
+        );
+        assert_eq!(found_shortcut.as_deref(), Some(shortcut_dir.as_path()));
+
+        // 3) AppData Port takes precedence over shortcut
+        fs::write(appdata_port.join("DukkanGamesPort.exe"), b"MZ").unwrap();
+        let found_appdata = discover_existing_port_dir_with_candidates(
+            Some(&game_dir),
+            std::slice::from_ref(&drive_port),
+            &appdata_port,
+            std::slice::from_ref(&shortcut_exe),
+        );
+        assert_eq!(found_appdata.as_deref(), Some(appdata_port.as_path()));
+
+        // 2) Fixed drive GTA 6\DukkanGames Port takes precedence over AppData
+        fs::write(drive_port.join("DukkanGamesPort.exe"), b"MZ").unwrap();
+        let found_drive = discover_existing_port_dir_with_candidates(
+            Some(&game_dir),
+            std::slice::from_ref(&drive_port),
+            &appdata_port,
+            std::slice::from_ref(&shortcut_exe),
+        );
+        assert_eq!(found_drive.as_deref(), Some(drive_port.as_path()));
+
+        // 1) Sibling DukkanGames Port beside preferred Game Files wins first
+        fs::create_dir_all(&sibling_port).unwrap();
+        fs::write(sibling_port.join("DukkanGamesPort.exe"), b"MZ").unwrap();
+        let found_sibling = discover_existing_port_dir_with_candidates(
+            Some(&game_dir),
+            std::slice::from_ref(&drive_port),
+            &appdata_port,
+            std::slice::from_ref(&shortcut_exe),
+        );
+        assert_eq!(found_sibling.as_deref(), Some(sibling_port.as_path()));
+    }
+
+    #[test]
+    fn detect_installed_port_version_uses_changelog_and_structural_fallbacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let port = temp.path().join("Port");
+        fs::create_dir_all(&port).unwrap();
+        assert!(detect_installed_port_version(&port).is_none());
+
+        fs::write(port.join("DukkanGamesPort.exe"), b"MZ-synthetic").unwrap();
+        fs::write(port.join("DukkanGamesEngine.exe"), b"MZ-engine").unwrap();
+        assert_eq!(
+            detect_installed_port_version(&port).as_deref(),
+            Some("0.8.4-dukkangames.2")
+        );
+
+        fs::write(
+            port.join("CHANGELOG.md"),
+            "# Changelog\n\n## v0.8.4-dukkangames.2 - 2026-11-01\n- Fixes\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_installed_port_version(&port).as_deref(),
+            Some("0.8.4-dukkangames.2")
+        );
+
+        fs::write(
+            port.join("CHANGELOG.md"),
+            "# Changelog\n\n## 1.0.0-exp.1\n- Native PC engine\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_installed_port_version(&port).as_deref(),
+            Some("1.0.0-exp.1")
+        );
+    }
+
+    #[test]
+    fn bridge_preflight_checks_same_drive_and_split_drive_space_and_blocks_shortage() {
+        struct MockDisk(Vec<(String, u64)>);
+        impl crate::preflight::DiskSpaceProvider for MockDisk {
+            fn available_bytes(&self, path: &Path) -> Result<u64> {
+                let s = path.to_string_lossy().to_ascii_lowercase();
+                for (needle, bytes) in &self.0 {
+                    if s.contains(&needle.to_ascii_lowercase()) {
+                        return Ok(*bytes);
+                    }
+                }
+                Ok(0)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let port = temp.path().join("SameDrive").join("DukkanGames Port");
+        fs::create_dir_all(&port).unwrap();
+        fs::write(port.join("DukkanGamesPort.exe"), b"MZ").unwrap();
+        fs::write(port.join("DukkanGamesEngine.exe"), b"MZ").unwrap();
+        fs::create_dir_all(port.join("cache-v06")).unwrap();
+
+        let ready_rebar = crate::preflight::RebarStatus {
+            status: "ready".to_owned(),
+            eligible: true,
+            windows_build: 26100,
+            needs_dev_mode: false,
+            dev_mode_enabled: true,
+            gpu_name: Some("NVIDIA GeForce RTX 4070".to_owned()),
+            adapter_luid: None,
+            driver_version: None,
+            reason: String::new(),
+        };
+
+        // Same-drive case: 11.9 GiB free -> blocked (needs 12 GiB)
+        let mirror_same = temp.path().join("SameDrive").join("save-backups");
+        let low_disk = MockDisk(vec![("SameDrive".to_owned(), 11 * 1024 * 1024 * 1024)]);
+        let low_rep = inspect_port_bridge_upgrade_with_rebar(
+            &port,
+            Some("v1.0.0-exp.1"),
+            &mirror_same,
+            &low_disk,
+            ready_rebar.clone(),
+        );
+        assert!(low_rep.bridge_required);
+        assert_eq!(low_rep.existing_version.as_deref(), Some("0.8.4-dukkangames.2"));
+        assert_eq!(low_rep.target_version, "1.0.0-exp.1");
+        assert_eq!(low_rep.port_required_bytes, 12 * 1024 * 1024 * 1024);
+        assert_eq!(low_rep.cache_required_bytes, 12 * 1024 * 1024 * 1024);
+        assert!(!low_rep.space_ok);
+        assert_eq!(low_rep.shortage_bytes, 1024 * 1024 * 1024);
+        assert!(low_rep.has_old_shaders);
+
+        // Same-drive case: 12 GiB free -> passes
+        let ok_disk = MockDisk(vec![("SameDrive".to_owned(), 12 * 1024 * 1024 * 1024)]);
+        let ok_rep = inspect_port_bridge_upgrade_with_rebar(
+            &port,
+            None,
+            &mirror_same,
+            &ok_disk,
+            ready_rebar.clone(),
+        );
+        assert!(ok_rep.space_ok);
+        assert_eq!(ok_rep.shortage_bytes, 0);
+
+        // Split-drive case: simulate G:\DukkanGames Port + D:\Cache\cache-v06 + C:\Local\save-backups
+        // Using drive-prefixed paths on Windows (or distinct drive_label_for_path strings)
+        let g_port = temp.path().join("G_Port");
+        fs::create_dir_all(g_port.join("data/7952987A/saves")).unwrap();
+        fs::write(g_port.join("data/7952987A/saves/slot.dat"), b"save").unwrap();
+        fs::write(g_port.join("DukkanGamesPort.exe"), b"MZ").unwrap();
+        fs::write(g_port.join("DukkanGamesEngine.exe"), b"MZ").unwrap();
+        fs::write(
+            g_port.join("launcher-config.json"),
+            r#"{"paths":{"cacheDir":"D:\\CustomCache\\cache"}}"#,
+        )
+        .unwrap();
+
+        let split_disk = MockDisk(vec![
+            ("G_Port".to_owned(), 8 * 1024 * 1024 * 1024),
+            ("CustomCache".to_owned(), 8 * 1024 * 1024 * 1024), // short of 9 GiB!
+            ("E_Mirror".to_owned(), 512 * 1024 * 1024),
+        ]);
+        let e_mirror = PathBuf::from(r"E:\E_Mirror\save-backups");
+        let split_rep = inspect_port_bridge_upgrade_with_rebar(
+            &g_port,
+            None,
+            &e_mirror,
+            &split_disk,
+            ready_rebar.clone(),
+        );
+        assert!(split_rep.bridge_required);
+        assert!(split_rep.has_existing_saves);
+        assert_eq!(split_rep.port_required_bytes, 7 * 1024 * 1024 * 1024);
+        assert_eq!(split_rep.cache_required_bytes, 9 * 1024 * 1024 * 1024);
+        assert_eq!(split_rep.save_mirror_required_bytes, 256 * 1024 * 1024);
+        assert_eq!(split_rep.cache_drive_label, "D:");
+        assert_eq!(split_rep.save_mirror_drive_label, "E:");
+        assert!(!split_rep.space_ok);
+        assert_eq!(split_rep.failing_drive_label.as_deref(), Some("D:"));
+        assert_eq!(split_rep.shortage_bytes, 1024 * 1024 * 1024);
+
+        let mirror_short_disk = MockDisk(vec![
+            ("G_Port".to_owned(), 7 * 1024 * 1024 * 1024),
+            ("CustomCache".to_owned(), 9 * 1024 * 1024 * 1024),
+            ("E_Mirror".to_owned(), 100 * 1024 * 1024), // short of 256 MiB!
+        ]);
+        let mirror_short_rep = inspect_port_bridge_upgrade_with_rebar(
+            &g_port,
+            None,
+            &e_mirror,
+            &mirror_short_disk,
+            ready_rebar.clone(),
+        );
+        assert!(!mirror_short_rep.space_ok);
+        assert_eq!(mirror_short_rep.failing_drive_label.as_deref(), Some("E:"));
+        assert_eq!(mirror_short_rep.shortage_bytes, 156 * 1024 * 1024);
+
+        let split_ok_disk = MockDisk(vec![
+            ("G_Port".to_owned(), 7 * 1024 * 1024 * 1024),
+            ("CustomCache".to_owned(), 9 * 1024 * 1024 * 1024),
+            ("E_Mirror".to_owned(), 256 * 1024 * 1024),
+        ]);
+        let split_ok_rep = inspect_port_bridge_upgrade_with_rebar(
+            &g_port,
+            None,
+            &e_mirror,
+            &split_ok_disk,
+            ready_rebar,
+        );
+        assert!(split_ok_rep.space_ok);
+    }
+
+    #[test]
+    fn bridge_snapshot_captures_strict_allowlist_and_pre_v1_config_without_clobbering_on_v1() {
+        let temp = tempfile::tempdir().unwrap();
+        let port = temp.path().join("Port");
+        fs::create_dir_all(port.join("shader-replace/6_10")).unwrap();
+        fs::create_dir_all(port.join("shader-replace/nvidia-od")).unwrap();
+        fs::create_dir_all(port.join("scripts")).unwrap();
+        fs::create_dir_all(port.join("cache-v06/shaders")).unwrap();
+        fs::create_dir_all(port.join("data/7952987A/saves")).unwrap();
+
+        // Allowed v0.8.4 release files
+        fs::write(port.join("DukkanGamesPort.exe"), b"port-084").unwrap();
+        fs::write(port.join("DukkanGamesEngine.exe"), b"engine-084").unwrap();
+        fs::write(port.join("CHANGELOG.md"), "## v0.8.4-dukkangames.2\n").unwrap();
+        fs::write(port.join("scripts/helper.ps1"), b"echo ok").unwrap();
+        fs::write(
+            port.join("shader-replace/6_10/0123456789abcdef.compute.dxil"),
+            b"dxil-084",
+        )
+        .unwrap();
+        fs::write(
+            port.join("shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil"),
+            b"od-084",
+        )
+        .unwrap();
+
+        // Excluded files that MUST NOT appear in manifest.json or snapshot
+        fs::write(port.join("SDL3.dll"), b"sdl3").unwrap();
+        fs::write(port.join("bindings.ini"), b"bind=1").unwrap();
+        fs::write(port.join("custom.mappings.json"), b"{}").unwrap();
+        fs::write(port.join("shader-replace/notes.txt"), b"txt").unwrap();
+        fs::write(port.join("shader-replace/bad.hlsl"), b"hlsl").unwrap();
+        fs::write(port.join("shader-replace/.shader-pack-version"), b"1").unwrap();
+        fs::write(port.join("engine-meta.json"), b"{}").unwrap();
+        fs::write(port.join("shader-manifest.json"), b"{}").unwrap();
+        fs::write(port.join("shader-prep-receipt.json"), b"{}").unwrap();
+        fs::write(port.join("lmb.toml"), b"x=1").unwrap();
+        fs::write(port.join("cache-v06/shaders/shaders.data"), b"old-shaders").unwrap();
+        fs::write(port.join("data/7952987A/saves/slot0.sav"), b"player-save").unwrap();
+
+        let original_cfg = br#"{"launch":{"engine":"classic","autoTuneMode":"dukkan-enhanced-2","dualsenseSpeaker":true}}"#;
+        fs::write(port.join("launcher-config.json"), original_cfg).unwrap();
+
+        let captured = capture_bridge_previous_update_snapshot(
+            &port,
+            "0.8.4-dukkangames.2",
+            "1.0.0-exp.1",
+        )
+        .unwrap();
+        assert!(captured);
+
+        let backup_dir = port.join("previous-update-backup");
+        let manifest_raw = fs::read_to_string(backup_dir.join("manifest.json")).unwrap();
+        let manifest: BridgePreviousUpdateManifest = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.previous_version, "0.8.4-dukkangames.2");
+        assert_eq!(manifest.target_version, "1.0.0-exp.1");
+
+        let rels: Vec<&str> = manifest.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(rels.contains(&"DukkanGamesPort.exe"));
+        assert!(rels.contains(&"DukkanGamesEngine.exe"));
+        assert!(rels.contains(&"CHANGELOG.md"));
+        assert!(rels.contains(&"scripts/helper.ps1"));
+        assert!(rels.contains(&"shader-replace/6_10/0123456789abcdef.compute.dxil"));
+        assert!(rels.contains(&"shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil"));
+
+        for excluded in [
+            "SDL3.dll",
+            "bindings.ini",
+            "custom.mappings.json",
+            "launcher-config.json",
+            "pre-v1-launcher-config.json",
+            "shader-replace/notes.txt",
+            "shader-replace/bad.hlsl",
+            "shader-replace/.shader-pack-version",
+            "engine-meta.json",
+            "shader-manifest.json",
+            "shader-prep-receipt.json",
+            "lmb.toml",
+        ] {
+            assert!(!rels.contains(&excluded), "unexpected file in snapshot manifest: {excluded}");
+        }
+        assert!(!backup_dir.join("SDL3.dll").exists());
+        assert!(!backup_dir.join("bindings.ini").exists());
+        assert!(!backup_dir.join("shader-replace/notes.txt").exists());
+
+        // pre-v1-launcher-config.json must be captured byte-for-byte outside manifest.json.files
+        assert_eq!(
+            fs::read(backup_dir.join("pre-v1-launcher-config.json")).unwrap(),
+            original_cfg
+        );
+
+        // Now simulate v1 extraction: saves & old shaders stay intact, and v1 reinstall does not clobber v0.8.4 backup
+        let zip_path = temp.path().join("v1.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("DukkanGamesPort.exe", opts).unwrap();
+            zw.write_all(b"port-v1").unwrap();
+            zw.start_file("DukkanGamesEngine.exe", opts).unwrap();
+            zw.write_all(b"engine-v1").unwrap();
+            zw.start_file("CHANGELOG.md", opts).unwrap();
+            zw.write_all(b"## 1.0.0-exp.1\n").unwrap();
+            zw.start_file("native/tequila_native.dll", opts).unwrap();
+            zw.write_all(b"native-dll").unwrap();
+            zw.start_file("cache-v06/shaders/shaders.data", opts).unwrap();
+            zw.write_all(b"WIPED").unwrap();
+            zw.start_file("data/7952987A/saves/slot0.sav", opts).unwrap();
+            zw.write_all(b"WIPED").unwrap();
+            zw.finish().unwrap();
+        }
+        safe_extract_zip(&zip_path, &port).unwrap();
+        assert_eq!(
+            fs::read(port.join("cache-v06/shaders/shaders.data")).unwrap(),
+            b"old-shaders"
+        );
+        assert_eq!(
+            fs::read(port.join("data/7952987A/saves/slot0.sav")).unwrap(),
+            b"player-save"
+        );
+
+        // On v1 already, detect_installed_port_version reports 1.0.0-exp.1 (major >= 1), so bridge is NOT re-triggered
+        let ver_after = detect_installed_port_version(&port).unwrap();
+        assert_eq!(parse_port_major_minor_patch(&ver_after), Some((1, 0, 0)));
+        assert_eq!(
+            fs::read(backup_dir.join("DukkanGamesPort.exe")).unwrap(),
+            b"port-084"
+        );
+    }
+
+    #[test]
+    fn select_target_port_release_splits_v1_and_compat_tracks_cleanly() {
+        let mk = |tag: &str, draft: bool, prerelease: bool| GitHubReleaseApi {
+            tag_name: tag.to_owned(),
+            draft,
+            prerelease,
+            assets: vec![
+                GitHubAssetApi {
+                    name: PORT_ASSET_NAME.to_owned(),
+                    browser_download_url: format!("https://github.com/Lhbsh12/dukkangames-port/releases/download/{tag}/{PORT_ASSET_NAME}"),
+                    size: 100,
+                },
+                GitHubAssetApi {
+                    name: CHECKSUMS_NAME.to_owned(),
+                    browser_download_url: format!("https://github.com/Lhbsh12/dukkangames-port/releases/download/{tag}/{CHECKSUMS_NAME}"),
+                    size: 50,
+                },
+                GitHubAssetApi {
+                    name: CHECKSUMS_SIG_NAME.to_owned(),
+                    browser_download_url: format!("https://github.com/Lhbsh12/dukkangames-port/releases/download/{tag}/{CHECKSUMS_SIG_NAME}"),
+                    size: 50,
+                },
+            ],
+        };
+        let list = vec![
+            mk("v0.8.4-dukkangames.2", false, false),
+            mk("v0.8.4-dukkangames.3", false, false),
+            mk("v1.0.0-exp.1", false, true),
+            mk("v1.0.0-dukkangames.1", false, false),
+            mk("v1.1.0-dukkangames.1", true, false),
+        ];
+
+        let v1 = select_target_port_release(list.clone(), true).unwrap();
+        assert_eq!(v1.tag_name, "v1.0.0-dukkangames.1");
+
+        let compat = select_target_port_release(list, false).unwrap();
+        assert_eq!(compat.tag_name, "v0.8.4-dukkangames.3");
+    }
+
+    #[test]
+    fn bridge_preflight_reports_rebar_ineligibility_and_default_v1_target() {
+        struct MockDisk(u64);
+        impl crate::preflight::DiskSpaceProvider for MockDisk {
+            fn available_bytes(&self, _path: &Path) -> Result<u64> {
+                Ok(self.0)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let port = temp.path().join("DukkanGames Port");
+        fs::create_dir_all(&port).unwrap();
+        fs::write(port.join("DukkanGamesPort.exe"), b"MZ").unwrap();
+        fs::write(port.join("DukkanGamesEngine.exe"), b"MZ").unwrap();
+        let blocked_rebar = crate::preflight::classify_rebar_status(
+            "NVIDIA GeForce RTX 4070",
+            0x10de,
+            26100,
+            true,
+            crate::preflight::RebarProbe::NvapiSmallAperture(256 << 20),
+        );
+        let rep = inspect_port_bridge_upgrade_with_rebar(
+            &port,
+            None,
+            &temp.path().join("mirror"),
+            &MockDisk(40 * 1024 * 1024 * 1024),
+            blocked_rebar,
+        );
+        assert!(rep.bridge_required);
+        assert_eq!(rep.target_version, DEFAULT_V1_TARGET_VERSION);
+        assert!(rep.space_ok);
+        assert!(!rep.rebar.eligible);
+        assert_eq!(rep.rebar.status, "compat_only");
+        // Compat-only PCs build cache-classic/ (~2.65 GB) instead of Native cache-native/
+        assert_eq!(rep.port_required_bytes, BRIDGE_CLASSIC_SAME_DRIVE_BYTES);
+        assert_eq!(rep.cache_required_bytes, BRIDGE_CLASSIC_SAME_DRIVE_BYTES);
+
+        // Same-drive compat_only passes at 7 GiB (would fail Native 12 GiB) and fails below 7 GiB
+        let compat_7g = inspect_port_bridge_upgrade_with_rebar(
+            &port,
+            None,
+            &temp.path().join("mirror"),
+            &MockDisk(BRIDGE_CLASSIC_SAME_DRIVE_BYTES),
+            rep.rebar.clone(),
+        );
+        assert!(compat_7g.bridge_required);
+        assert!(compat_7g.space_ok);
+        assert_eq!(compat_7g.shortage_bytes, 0);
+
+        let compat_6g = inspect_port_bridge_upgrade_with_rebar(
+            &port,
+            None,
+            &temp.path().join("mirror"),
+            &MockDisk(6 * 1024 * 1024 * 1024),
+            rep.rebar.clone(),
+        );
+        assert!(compat_6g.bridge_required);
+        assert!(!compat_6g.space_ok);
+        assert_eq!(compat_6g.shortage_bytes, 1024 * 1024 * 1024);
+
+        // dev_mode_needed PCs also scale to Classic headroom until Dev Mode is enabled
+        let dev_needed_rebar = crate::preflight::classify_rebar_status(
+            "NVIDIA GeForce RTX 4070",
+            0x10de,
+            22631,
+            false,
+            crate::preflight::RebarProbe::PciLargeBar(8 << 30),
+        );
+        assert_eq!(dev_needed_rebar.status, "dev_mode_needed");
+        let dev_rep = inspect_port_bridge_upgrade_with_rebar(
+            &port,
+            None,
+            &temp.path().join("mirror"),
+            &MockDisk(BRIDGE_CLASSIC_SAME_DRIVE_BYTES),
+            dev_needed_rebar.clone(),
+        );
+        assert!(dev_rep.bridge_required);
+        assert!(dev_rep.space_ok);
+        assert_eq!(dev_rep.port_required_bytes, BRIDGE_CLASSIC_SAME_DRIVE_BYTES);
+
+        // Split-drive compat_only scales cache drive requirement to 3.5 GiB (matching bridge-084)
+        fs::write(
+            port.join("launcher-config.json"),
+            r#"{"paths":{"cacheDir":"D:\\ClassicCache\\cache"}}"#,
+        )
+        .unwrap();
+        struct SplitMockDisk(u64, u64);
+        impl crate::preflight::DiskSpaceProvider for SplitMockDisk {
+            fn available_bytes(&self, path: &Path) -> Result<u64> {
+                if path.to_string_lossy().to_ascii_lowercase().contains("classiccache") {
+                    Ok(self.1)
+                } else {
+                    Ok(self.0)
+                }
+            }
+        }
+        let split_ok = inspect_port_bridge_upgrade_with_rebar(
+            &port,
+            None,
+            &temp.path().join("mirror"),
+            &SplitMockDisk(BRIDGE_PORT_DRIVE_BYTES, BRIDGE_CLASSIC_CACHE_DRIVE_BYTES),
+            rep.rebar.clone(),
+        );
+        assert!(split_ok.space_ok);
+        assert_eq!(split_ok.port_required_bytes, BRIDGE_PORT_DRIVE_BYTES);
+        assert_eq!(split_ok.cache_required_bytes, BRIDGE_CLASSIC_CACHE_DRIVE_BYTES);
+
+        let split_short = inspect_port_bridge_upgrade_with_rebar(
+            &port,
+            None,
+            &temp.path().join("mirror"),
+            &SplitMockDisk(BRIDGE_PORT_DRIVE_BYTES, 3 * 1024 * 1024 * 1024),
+            rep.rebar,
+        );
+        assert!(!split_short.space_ok);
+        assert_eq!(split_short.failing_drive_label.as_deref(), Some("D:"));
+        assert_eq!(
+            split_short.shortage_bytes,
+            BRIDGE_CLASSIC_CACHE_DRIVE_BYTES - 3 * 1024 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn validate_installed_port_minimum_allows_v084_compat_when_manifest_min_is_v1() {
+        // Compatibility Edition (want_v1 = false) must NOT fail when minPortVersion is bumped to 1.0.0
+        assert!(
+            validate_installed_port_minimum("v0.8.4-dukkangames.3", Some("1.0.0"), false).is_ok()
+        );
+        assert!(
+            validate_installed_port_minimum("v0.8.4-dukkangames.2", Some("1.0.0-dukkangames.1"), false)
+                .is_ok()
+        );
+        // Still rejects ancient builds below the 0.8.4 compat floor
+        assert!(validate_installed_port_minimum("v0.7.0", Some("1.0.0"), false).is_err());
+        assert!(validate_installed_port_minimum("v0.8.3", Some("0.8.4"), false).is_err());
+        // Engine v1 track (want_v1 = true) still enforces 1.0.0 strictly
+        assert!(
+            validate_installed_port_minimum("v0.8.4-dukkangames.3", Some("1.0.0"), true).is_err()
+        );
+        assert!(
+            validate_installed_port_minimum("v1.0.0-dukkangames.1", Some("1.0.0"), true).is_ok()
+        );
+        assert!(validate_installed_port_minimum("v0.8.4-dukkangames.3", None, false).is_ok());
+    }
+
+    #[test]
+    fn bridge_stay_finalize_preserves_existing_v084_config_and_launches_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg_path = temp.path().join("setup-config.json");
+        let port_dir = temp.path().join("DukkanGames Port");
+        let game_dir = temp.path().join("Game Files");
+        fs::create_dir_all(port_dir.join("data/7952987A/saves")).unwrap();
+        fs::create_dir_all(port_dir.join("cache-v06/shaders")).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let port_exe = port_dir.join("DukkanGamesPort.exe");
+        fs::write(&port_exe, b"MZ-v084-port").unwrap();
+        fs::write(port_dir.join("DukkanGamesEngine.exe"), b"MZ-v084-engine").unwrap();
+        fs::write(port_dir.join("data/7952987A/saves/slot0.sav"), b"v084-save").unwrap();
+        fs::write(port_dir.join("cache-v06/shaders/shaders.data"), b"v084-shaders").unwrap();
+
+        let existing_cfg = br#"{
+  "autoTuneMode": "dukkan-enhanced-2",
+  "paths": {
+    "gameDir": "G:\\GTA 6\\Game Files",
+    "dataDir": "G:\\GTA 6\\DukkanGames Port\\data",
+    "cacheDir": "E:\\CustomCache\\cache-v06"
+  },
+  "launch": {
+    "streamBudget": 4096
+  }
+}
+"#;
+        let portable_cfg_path = port_dir.join("launcher-config.json");
+        fs::write(&portable_cfg_path, existing_cfg).unwrap();
+
+        // Simulate Stay on Current Version -> Close & Open GTA 6 in DukkanGames Port
+        let exe = prepare_port_launch_config(
+            &cfg_path,
+            &port_dir,
+            "en",
+            Some(&game_dir.to_string_lossy()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(exe, port_exe);
+        // Existing v0.8.4 portable config must be untouched byte-for-byte
+        assert_eq!(fs::read(&portable_cfg_path).unwrap(), existing_cfg);
+        assert_eq!(
+            fs::read(port_dir.join("data/7952987A/saves/slot0.sav")).unwrap(),
+            b"v084-save"
+        );
+        assert_eq!(
+            fs::read(port_dir.join("cache-v06/shaders/shaders.data")).unwrap(),
+            b"v084-shaders"
+        );
+
+        // If an older v0.8.4 install had no launcher-config.json yet, staying and launching still links Game Files cleanly
+        fs::remove_file(&portable_cfg_path).unwrap();
+        let exe2 = prepare_port_launch_config(
+            &cfg_path,
+            &port_dir,
+            "ar",
+            Some(&game_dir.to_string_lossy()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(exe2, port_exe);
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&portable_cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            written["paths"]["gameDir"].as_str(),
+            Some(game_dir.to_string_lossy().as_ref())
+        );
     }
 }

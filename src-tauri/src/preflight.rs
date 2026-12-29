@@ -496,6 +496,1082 @@ pub fn list_fixed_drives(_required_bytes: u64) -> Vec<DriveInfo> {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RebarStatus {
+    pub status: String, // "ready" | "dev_mode_needed" | "compat_only"
+    pub eligible: bool,
+    pub windows_build: u32,
+    pub needs_dev_mode: bool,
+    pub dev_mode_enabled: bool,
+    pub gpu_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_luid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
+    pub reason: String,
+}
+
+#[cfg(windows)]
+const EMBEDDED_GPU_PROBE_EXE_ZLIB: &[u8] =
+    include_bytes!("../assets/dukkan-gpu-probe.exe.zlib");
+#[cfg(windows)]
+const EMBEDDED_D3D12_CORE_DLL_ZLIB: &[u8] =
+    include_bytes!("../assets/d3d12core.dll.zlib");
+
+#[cfg(windows)]
+fn embedded_probe_short_hash() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(EMBEDDED_GPU_PROBE_EXE_ZLIB);
+    hasher.update(EMBEDDED_D3D12_CORE_DLL_ZLIB);
+    let digest = hasher.finalize();
+    hex::encode(&digest[..6])
+}
+
+#[cfg(windows)]
+fn decompress_zlib_to_file_atomic(zlib_bytes: &[u8], dest: &Path) -> Result<()> {
+    use flate2::read::ZlibDecoder;
+    use std::io::{Read, Write};
+
+    if dest.is_file() && dest.metadata().is_ok_and(|m| m.len() > 0) {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut decoder = ZlibDecoder::new(zlib_bytes);
+    let mut buf = Vec::new();
+    decoder.read_to_end(&mut buf)?;
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asset"),
+        std::process::id()
+    );
+    let tmp_path = dest.with_file_name(tmp_name);
+    {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(&buf)?;
+        f.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, dest) {
+        if dest.is_file() && dest.metadata().is_ok_and(|m| m.len() > 0) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_embedded_gpu_probe_extracted() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!(
+        "dukkan-gpu-probe-{}",
+        embedded_probe_short_hash()
+    ));
+    let exe_path = dir.join("dukkan-gpu-probe.exe");
+    let d3d12_dll_path = dir.join("D3D12").join("D3D12Core.dll");
+    let marker_path = dir.join(".ready");
+
+    if marker_path.is_file()
+        && exe_path.is_file()
+        && exe_path.metadata().is_ok_and(|m| m.len() > 0)
+        && d3d12_dll_path.is_file()
+        && d3d12_dll_path.metadata().is_ok_and(|m| m.len() > 0)
+    {
+        return Ok(exe_path);
+    }
+
+    std::fs::create_dir_all(dir.join("D3D12"))?;
+    decompress_zlib_to_file_atomic(EMBEDDED_GPU_PROBE_EXE_ZLIB, &exe_path)?;
+    decompress_zlib_to_file_atomic(EMBEDDED_D3D12_CORE_DLL_ZLIB, &d3d12_dll_path)?;
+    let _ = std::fs::write(&marker_path, b"ok");
+    Ok(exe_path)
+}
+
+#[cfg(windows)]
+fn parse_probe_json_status(
+    stdout: &[u8],
+    windows_build: u32,
+    dev_mode_enabled: bool,
+) -> RebarStatus {
+    let fallback = |reason: &str| RebarStatus {
+        status: "compat_only".to_owned(),
+        eligible: false,
+        windows_build,
+        needs_dev_mode: false,
+        dev_mode_enabled,
+        gpu_name: None,
+        adapter_luid: None,
+        driver_version: None,
+        reason: reason.to_owned(),
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(stdout) else {
+        return fallback("GPU probe returned invalid JSON; using Classic Compatibility Engine automatically.");
+    };
+    let raw_status = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("compat_only");
+    let gpu_name = val
+        .get("gpu_name")
+        .or_else(|| val.get("gpuName"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let adapter_luid = val
+        .get("adapterLuid")
+        .or_else(|| val.get("adapter_luid"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let driver_version = val
+        .get("driverVersion")
+        .or_else(|| val.get("driver_version"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let reason = val
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let probe_build = val
+        .get("windows_build")
+        .or_else(|| val.get("windowsBuild"))
+        .and_then(|v| v.as_u64())
+        .map(|b| b as u32)
+        .filter(|&b| b > 0)
+        .unwrap_or(windows_build);
+    let probe_dev_mode = val
+        .get("dev_mode_enabled")
+        .or_else(|| val.get("devModeEnabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(dev_mode_enabled);
+
+    match raw_status {
+        "ready" => RebarStatus {
+            status: "ready".to_owned(),
+            eligible: true,
+            windows_build: probe_build,
+            needs_dev_mode: false,
+            dev_mode_enabled: probe_dev_mode,
+            gpu_name,
+            adapter_luid,
+            driver_version,
+            reason: reason.unwrap_or_else(|| {
+                format!("Direct3D 12 GPU Upload Heap verified (build {probe_build}).")
+            }),
+        },
+        "dev_mode_needed" => RebarStatus {
+            status: "dev_mode_needed".to_owned(),
+            eligible: false,
+            windows_build: probe_build,
+            needs_dev_mode: true,
+            dev_mode_enabled: probe_dev_mode,
+            gpu_name,
+            adapter_luid,
+            driver_version,
+            reason: reason.unwrap_or_else(|| {
+                format!(
+                    "Windows build {probe_build} needs Windows Developer Mode for Direct Native Engine."
+                )
+            }),
+        },
+        _ => RebarStatus {
+            status: "compat_only".to_owned(),
+            eligible: false,
+            windows_build: probe_build,
+            needs_dev_mode: false,
+            dev_mode_enabled: probe_dev_mode,
+            gpu_name,
+            adapter_luid,
+            driver_version,
+            reason: reason.unwrap_or_else(|| {
+                "Using DukkanGames Port v1.0 (Classic Compatibility Engine) automatically for this PC.".to_owned()
+            }),
+        },
+    }
+}
+
+#[cfg(windows)]
+fn run_embedded_gpu_probe(windows_build: u32, dev_mode_enabled: bool) -> RebarStatus {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+
+    let fallback = |reason: &str| RebarStatus {
+        status: "compat_only".to_owned(),
+        eligible: false,
+        windows_build,
+        needs_dev_mode: false,
+        dev_mode_enabled,
+        gpu_name: None,
+        adapter_luid: None,
+        driver_version: None,
+        reason: reason.to_owned(),
+    };
+
+    let exe_path = match ensure_embedded_gpu_probe_extracted() {
+        Ok(p) => p,
+        Err(err) => {
+            return fallback(&format!(
+                "Could not prepare embedded GPU probe ({err}); using Classic Compatibility Engine automatically."
+            ));
+        }
+    };
+    let work_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut child = match Command::new(&exe_path)
+        .arg("--json")
+        .current_dir(work_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return fallback(&format!(
+                "GPU probe failed to start ({err}); using Classic Compatibility Engine automatically."
+            ));
+        }
+    };
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout_buf = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout_buf);
+                }
+                if !status.success() {
+                    return fallback(&format!(
+                        "GPU probe exited with {status}; using Classic Compatibility Engine automatically."
+                    ));
+                }
+                return parse_probe_json_status(&stdout_buf, windows_build, dev_mode_enabled);
+            }
+            Ok(None) => {
+                if start.elapsed() >= PROBE_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return fallback(
+                        "GPU probe timed out; using Classic Compatibility Engine automatically.",
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return fallback(&format!(
+                    "GPU probe wait failed ({err}); using Classic Compatibility Engine automatically."
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebarProbe {
+    WindowsGpuUpload,
+    NvapiCvv(u64),
+    NvapiSmallAperture(u64),
+    PciLargeBar(u64),
+    PciSmallBar(u64),
+    NvapiNotSupported,
+    Unsupported { nvapi_status: Option<i32> },
+    Unavailable,
+}
+
+const CFG_RES_TYPE_MASK: u32 = 0x0000_001F;
+const CFG_RES_TYPE_IGNORED_BIT: u32 = 0x0000_8000;
+const CFG_RES_TYPE_MEM: u32 = 1;
+const CFG_RES_TYPE_MEM_LARGE: u32 = 7;
+
+fn is_pci_memory_resource_id(res_id: u32) -> bool {
+    if (res_id & CFG_RES_TYPE_IGNORED_BIT) != 0 {
+        return false;
+    }
+    matches!(res_id & CFG_RES_TYPE_MASK, CFG_RES_TYPE_MEM | CFG_RES_TYPE_MEM_LARGE)
+}
+
+/// Reads the GPU's largest allocated PCIe memory BAR span (including 64-bit `ResType_MemLarge`)
+/// via `cfgmgr32.dll`. Works across NVIDIA, AMD, and Intel on Windows 10 and Windows 11 without
+/// requiring Agility SDK or NVAPI (immune to NVAPI `-104` on Windows 10).
+#[cfg(windows)]
+fn probe_pci_large_bar_bytes(vendor_id: u32, device_id: u32) -> Option<u64> {
+    use std::sync::OnceLock;
+    use windows::{
+        Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        },
+        core::{s, w},
+    };
+
+    type GetDevIdListSizeW = unsafe extern "system" fn(*mut u32, *const u16, u32) -> u32;
+    type GetDevIdListW = unsafe extern "system" fn(*const u16, *mut u16, u32, u32) -> u32;
+    type LocateDevNodeW = unsafe extern "system" fn(*mut u32, *const u16, u32) -> u32;
+    type GetFirstLogConf = unsafe extern "system" fn(*mut usize, u32, u32) -> u32;
+    type GetNextResDes = unsafe extern "system" fn(*mut usize, usize, u32, *mut u32, u32) -> u32;
+    type GetResDesDataSize = unsafe extern "system" fn(*mut u32, usize, u32) -> u32;
+    type GetResDesData = unsafe extern "system" fn(usize, *mut u8, u32, u32) -> u32;
+    type FreeHandle = unsafe extern "system" fn(usize) -> u32;
+
+    struct CfgMgr {
+        get_list_size: GetDevIdListSizeW,
+        get_list: GetDevIdListW,
+        locate: LocateDevNodeW,
+        first_log_conf: GetFirstLogConf,
+        next_res_des: GetNextResDes,
+        res_data_size: GetResDesDataSize,
+        res_data: GetResDesData,
+        free_res_des: FreeHandle,
+        free_log_conf: FreeHandle,
+    }
+
+    static API: OnceLock<Option<CfgMgr>> = OnceLock::new();
+    let api = API
+        .get_or_init(|| unsafe {
+            let dll =
+                LoadLibraryExW(w!("cfgmgr32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            Some(CfgMgr {
+                get_list_size: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetDevIdListSizeW,
+                >(GetProcAddress(dll, s!("CM_Get_Device_ID_List_SizeW"))?),
+                get_list: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetDevIdListW,
+                >(GetProcAddress(dll, s!("CM_Get_Device_ID_ListW"))?),
+                locate: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    LocateDevNodeW,
+                >(GetProcAddress(dll, s!("CM_Locate_DevNodeW"))?),
+                first_log_conf: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetFirstLogConf,
+                >(GetProcAddress(dll, s!("CM_Get_First_Log_Conf"))?),
+                next_res_des: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetNextResDes,
+                >(GetProcAddress(dll, s!("CM_Get_Next_Res_Des"))?),
+                res_data_size: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetResDesDataSize,
+                >(GetProcAddress(dll, s!("CM_Get_Res_Des_Data_Size"))?),
+                res_data: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetResDesData,
+                >(GetProcAddress(dll, s!("CM_Get_Res_Des_Data"))?),
+                free_res_des: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    FreeHandle,
+                >(GetProcAddress(dll, s!("CM_Free_Res_Des_Handle"))?),
+                free_log_conf: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    FreeHandle,
+                >(GetProcAddress(dll, s!("CM_Free_Log_Conf_Handle"))?),
+            })
+        })
+        .as_ref()?;
+
+    if vendor_id == 0 {
+        return None;
+    }
+
+    const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
+    const CM_GETIDLIST_FILTER_CLASS: u32 = 0x0000_0200;
+    const ALLOC_LOG_CONF: u32 = 2;
+    const RES_TYPE_ALL: u32 = 0;
+
+    let display_guid: Vec<u16> = "{4d36e968-e325-11ce-bfc1-08002be10318}\0"
+        .encode_utf16()
+        .collect();
+    let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    let mut len: u32 = 0;
+    if unsafe { (api.get_list_size)(&mut len, display_guid.as_ptr(), flags) } != 0 || len < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    if unsafe { (api.get_list)(display_guid.as_ptr(), buf.as_mut_ptr(), len, flags) } != 0 {
+        return None;
+    }
+
+    let exact_pat = format!("ven_{vendor_id:04x}&dev_{device_id:04x}");
+    let vendor_pat = format!("ven_{vendor_id:04x}&");
+    let mut exact_ids = Vec::new();
+    let mut vendor_ids = Vec::new();
+    for slice in buf.split(|&c| c == 0) {
+        if slice.is_empty() {
+            break;
+        }
+        let s = String::from_utf16_lossy(slice);
+        let lower = s.to_ascii_lowercase();
+        if device_id != 0 && lower.contains(&exact_pat) {
+            exact_ids.push(s);
+        } else if lower.contains(&vendor_pat) {
+            vendor_ids.push(s);
+        }
+    }
+    let candidates = if !exact_ids.is_empty() {
+        exact_ids
+    } else {
+        vendor_ids
+    };
+
+    let mut max_bar: Option<u64> = None;
+    for id in candidates {
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut dev_inst: u32 = 0;
+        if unsafe { (api.locate)(&mut dev_inst, wide.as_ptr(), 0) } != 0 {
+            continue;
+        }
+        let mut log_conf: usize = 0;
+        if unsafe { (api.first_log_conf)(&mut log_conf, dev_inst, ALLOC_LOG_CONF) } != 0 {
+            continue;
+        }
+        let mut cur = log_conf;
+        loop {
+            let mut next: usize = 0;
+            let mut res_id: u32 = 0;
+            let rc = unsafe { (api.next_res_des)(&mut next, cur, RES_TYPE_ALL, &mut res_id, 0) };
+            if cur != log_conf {
+                unsafe {
+                    (api.free_res_des)(cur);
+                }
+            }
+            if rc != 0 {
+                break;
+            }
+            cur = next;
+            if is_pci_memory_resource_id(res_id) {
+                let mut sz: u32 = 0;
+                if unsafe { (api.res_data_size)(&mut sz, cur, 0) } == 0 && sz >= 32 {
+                    let mut data = vec![0u8; sz as usize];
+                    if unsafe { (api.res_data)(cur, data.as_mut_ptr(), sz, 0) } == 0
+                        && let (Ok(start_bytes), Ok(end_bytes)) =
+                            (data[8..16].try_into(), data[16..24].try_into())
+                    {
+                        let start = u64::from_le_bytes(start_bytes);
+                        let end = u64::from_le_bytes(end_bytes);
+                        if end >= start {
+                            let span = end.saturating_sub(start).saturating_add(1);
+                            max_bar = Some(max_bar.map_or(span, |prev| prev.max(span)));
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            (api.free_log_conf)(log_conf);
+        }
+    }
+    max_bar
+}
+
+const GPU_UPLOAD_OS_BUILD: u32 = 26080;
+const REBAR_MIN_CPU_VISIBLE_BYTES: u64 = 256 << 20;
+
+#[cfg(windows)]
+fn probe_nvapi_cvv(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> RebarProbe {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows::{
+        Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        },
+        core::{Interface, s, w},
+    };
+
+    type InterfaceFn = unsafe extern "C" fn(u32) -> *const c_void;
+    type InitializeFn = unsafe extern "C" fn() -> i32;
+    type QueryCvvFn = unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64) -> i32;
+
+    const NVAPI_INITIALIZE: u32 = 0x0150_e828;
+    const NVAPI_D3D12_QUERY_CPU_VISIBLE_VIDMEM: u32 = 0x2632_2bc3;
+
+    static QUERY_FN: OnceLock<Option<QueryCvvFn>> = OnceLock::new();
+    let Some(query) = *QUERY_FN.get_or_init(|| unsafe {
+        let dll = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let get_proc = GetProcAddress(dll, s!("nvapi_QueryInterface"))?;
+        let get_iface: InterfaceFn =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, InterfaceFn>(get_proc);
+        let init_ptr = get_iface(NVAPI_INITIALIZE);
+        if init_ptr.is_null() {
+            return None;
+        }
+        let init: InitializeFn = std::mem::transmute::<*const c_void, InitializeFn>(init_ptr);
+        if init() != 0 {
+            return None;
+        }
+        let query_ptr = get_iface(NVAPI_D3D12_QUERY_CPU_VISIBLE_VIDMEM);
+        if query_ptr.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<*const c_void, QueryCvvFn>(query_ptr))
+    }) else {
+        return RebarProbe::Unsupported { nvapi_status: None };
+    };
+
+    let (mut total, mut free) = (0u64, 0u64);
+    let status = unsafe { query(device.as_raw(), &mut total, &mut free) };
+    match status {
+        0 if total > REBAR_MIN_CPU_VISIBLE_BYTES => RebarProbe::NvapiCvv(total),
+        0 => RebarProbe::NvapiSmallAperture(total),
+        -104 => RebarProbe::NvapiNotSupported,
+        code => RebarProbe::Unsupported {
+            nvapi_status: Some(code),
+        },
+    }
+}
+
+#[cfg(windows)]
+fn probe_d3d12_rebar(windows_build: u32, dev_mode_enabled: bool) -> RebarProbe {
+    use windows::{
+        Win32::Graphics::{
+            Direct3D::D3D_FEATURE_LEVEL_12_0,
+            Direct3D12::{
+                D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16,
+                D3D12CreateDevice, D3D12EnableExperimentalFeatures, ID3D12Device,
+            },
+            Dxgi::{
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+            },
+        },
+        core::{GUID, Interface},
+    };
+
+    const D3D12_GPU_UPLOAD_HEAPS_ON_UNSUPPORTED_OS: GUID =
+        GUID::from_u128(0x45dc51f3_767f_4588_b206_0baa2b16fbae);
+
+    if windows_build > 0 && windows_build < GPU_UPLOAD_OS_BUILD && dev_mode_enabled {
+        let _ = unsafe {
+            D3D12EnableExperimentalFeatures(1, &D3D12_GPU_UPLOAD_HEAPS_ON_UNSUPPORTED_OS, None, None)
+        };
+    }
+
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return RebarProbe::Unavailable;
+        };
+        let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
+        if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
+            let mut i = 0;
+            while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                i,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) {
+                adapters.push(a);
+                i += 1;
+            }
+        } else {
+            let mut i = 0;
+            while let Ok(a) = factory.EnumAdapters1(i) {
+                adapters.push(a);
+                i += 1;
+            }
+        }
+        let hardware: Vec<_> = adapters
+            .into_iter()
+            .filter_map(|a| a.GetDesc1().ok().map(|d| (a, d)))
+            .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            .filter(|(_, d)| {
+                d.DedicatedVideoMemory > 0 || matches!(d.VendorId, 0x10de | 0x1002 | 0x8086)
+            })
+            .collect();
+
+        let chosen = hardware
+            .iter()
+            .find(|(_, d)| {
+                let name = String::from_utf16_lossy(&d.Description).to_ascii_lowercase();
+                d.VendorId == 0x10de && name.contains("rtx")
+            })
+            .or_else(|| hardware.iter().find(|(_, d)| d.VendorId == 0x10de))
+            .or_else(|| hardware.first());
+
+        let Some((adapter, desc)) = chosen else {
+            return RebarProbe::Unavailable;
+        };
+
+        let mut device: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+            return RebarProbe::Unavailable;
+        }
+        let Some(device) = device else {
+            return RebarProbe::Unavailable;
+        };
+
+        let mut options16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        if device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options16).cast(),
+                std::mem::size_of_val(&options16) as u32,
+            )
+            .is_ok()
+            && options16.GPUUploadHeapSupported.as_bool()
+        {
+            return RebarProbe::WindowsGpuUpload;
+        }
+
+        if desc.VendorId == 0x10de {
+            match probe_nvapi_cvv(&device) {
+                res @ (RebarProbe::NvapiCvv(_) | RebarProbe::NvapiSmallAperture(_)) => return res,
+                nvapi_fallback => {
+                    if let Some(bar_bytes) = probe_pci_large_bar_bytes(desc.VendorId, desc.DeviceId)
+                    {
+                        return if bar_bytes > REBAR_MIN_CPU_VISIBLE_BYTES {
+                            RebarProbe::PciLargeBar(bar_bytes)
+                        } else {
+                            RebarProbe::PciSmallBar(bar_bytes)
+                        };
+                    }
+                    nvapi_fallback
+                }
+            }
+        } else if let Some(bar_bytes) = probe_pci_large_bar_bytes(desc.VendorId, desc.DeviceId) {
+            if bar_bytes > REBAR_MIN_CPU_VISIBLE_BYTES {
+                RebarProbe::PciLargeBar(bar_bytes)
+            } else {
+                RebarProbe::PciSmallBar(bar_bytes)
+            }
+        } else {
+            RebarProbe::Unsupported { nvapi_status: None }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn probe_d3d12_rebar(_windows_build: u32, _dev_mode_enabled: bool) -> RebarProbe {
+    RebarProbe::Unavailable
+}
+
+#[cfg(windows)]
+fn detect_windows_rebar_env() -> (u32, bool) {
+    use windows::{
+        Wdk::System::SystemServices::RtlGetVersion,
+        Win32::Foundation::ERROR_SUCCESS,
+        Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_VALUE_TYPE,
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        },
+        Win32::System::SystemInformation::OSVERSIONINFOW,
+        core::w,
+    };
+
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    let build = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
+        version.dwBuildNumber
+    } else {
+        0
+    };
+
+    let mut dev_mode = false;
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"),
+            Some(0),
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        ) == ERROR_SUCCESS
+        {
+            let mut val: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let mut val_type = REG_VALUE_TYPE::default();
+            if RegQueryValueExW(
+                hkey,
+                w!("AllowDevelopmentWithoutDevLicense"),
+                None,
+                Some(&mut val_type),
+                Some((&mut val as *mut u32).cast::<u8>()),
+                Some(&mut size),
+            ) == ERROR_SUCCESS
+                && val_type == REG_DWORD
+                && size == std::mem::size_of::<u32>() as u32
+                && val == 1
+            {
+                dev_mode = true;
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    (build, dev_mode)
+}
+
+#[cfg(not(windows))]
+fn detect_windows_rebar_env() -> (u32, bool) {
+    (0, false)
+}
+
+pub fn classify_rebar_status(
+    gpu: &str,
+    vendor: u32,
+    windows_build: u32,
+    dev_mode_enabled: bool,
+    probe: RebarProbe,
+) -> RebarStatus {
+    let gpu_name = (!gpu.is_empty()).then_some(gpu.to_owned());
+    let lower = gpu.to_ascii_lowercase();
+    let older_windows = windows_build > 0 && windows_build < GPU_UPLOAD_OS_BUILD;
+
+    let is_nvidia = vendor == 0x10de
+        || (vendor == 0
+            && (lower.contains("nvidia")
+                || lower.contains("geforce")
+                || lower.contains("rtx")
+                || lower.contains("gtx")));
+    if !is_nvidia {
+        return match probe {
+            RebarProbe::WindowsGpuUpload => RebarStatus {
+                status: "ready".to_owned(),
+                eligible: true,
+                windows_build,
+                needs_dev_mode: false,
+                dev_mode_enabled,
+                gpu_name,
+                adapter_luid: None,
+                driver_version: None,
+                reason: format!("Windows GPU_UPLOAD heap verified (build {windows_build})."),
+            },
+            RebarProbe::PciLargeBar(_) if older_windows && !dev_mode_enabled => RebarStatus {
+                status: "dev_mode_needed".to_owned(),
+                eligible: false,
+                windows_build,
+                needs_dev_mode: true,
+                dev_mode_enabled,
+                gpu_name,
+                adapter_luid: None,
+                driver_version: None,
+                reason: format!(
+                    "Windows build {windows_build} requires Developer Mode for Direct Native Engine."
+                ),
+            },
+            _ if older_windows && !dev_mode_enabled && matches!(probe, RebarProbe::NvapiNotSupported | RebarProbe::Unsupported { .. }) => RebarStatus {
+                status: "dev_mode_needed".to_owned(),
+                eligible: false,
+                windows_build,
+                needs_dev_mode: true,
+                dev_mode_enabled,
+                gpu_name,
+                adapter_luid: None,
+                driver_version: None,
+                reason: format!(
+                    "Windows build {windows_build} requires Developer Mode for Direct Native Engine."
+                ),
+            },
+            _ => RebarStatus {
+                status: "compat_only".to_owned(),
+                eligible: false,
+                windows_build,
+                needs_dev_mode: false,
+                dev_mode_enabled,
+                gpu_name,
+                adapter_luid: None,
+                driver_version: None,
+                reason: "Using DukkanGames Port v1.0 (Classic Compatibility Engine) automatically for this PC."
+                    .to_owned(),
+            },
+        };
+    }
+
+    let compact = lower.replace(' ', "");
+    let is_turing_rtx20 = (compact.contains("rtx20")
+        && !compact.contains("rtx2050")
+        && !lower.contains("ada")
+        && !lower.contains("blackwell"))
+        || compact.contains("titanrtx")
+        || compact.contains("quadrortx");
+    let is_unsupported_nvidia = is_turing_rtx20 || !lower.contains("rtx");
+    if is_unsupported_nvidia {
+        return match probe {
+            RebarProbe::WindowsGpuUpload => RebarStatus {
+                status: "ready".to_owned(),
+                eligible: true,
+                windows_build,
+                needs_dev_mode: false,
+                dev_mode_enabled,
+                gpu_name,
+                adapter_luid: None,
+                driver_version: None,
+                reason: format!("Windows GPU_UPLOAD heap verified (build {windows_build})."),
+            },
+            RebarProbe::NvapiCvv(bytes) => RebarStatus {
+                status: "ready".to_owned(),
+                eligible: true,
+                windows_build,
+                needs_dev_mode: false,
+                dev_mode_enabled,
+                gpu_name,
+                adapter_luid: None,
+                driver_version: None,
+                reason: format!("NVIDIA CPU-visible VRAM verified ({} MiB).", bytes >> 20),
+            },
+            _ => RebarStatus {
+                status: "compat_only".to_owned(),
+                eligible: false,
+                windows_build,
+                needs_dev_mode: false,
+                dev_mode_enabled,
+                gpu_name,
+                adapter_luid: None,
+                driver_version: None,
+                reason: "This GPU uses DukkanGames Port v1.0 (Classic Compatibility Engine) automatically.".to_owned(),
+            },
+        };
+    }
+
+    match probe {
+        RebarProbe::WindowsGpuUpload => RebarStatus {
+            status: "ready".to_owned(),
+            eligible: true,
+            windows_build,
+            needs_dev_mode: false,
+            dev_mode_enabled,
+            gpu_name,
+            adapter_luid: None,
+            driver_version: None,
+            reason: format!("Windows GPU_UPLOAD heap verified (build {windows_build})."),
+        },
+        RebarProbe::NvapiCvv(bytes) => RebarStatus {
+            status: "ready".to_owned(),
+            eligible: true,
+            windows_build,
+            needs_dev_mode: false,
+            dev_mode_enabled,
+            gpu_name,
+            adapter_luid: None,
+            driver_version: None,
+            reason: format!("NVIDIA CPU-visible VRAM verified ({} MiB).", bytes >> 20),
+        },
+        RebarProbe::PciLargeBar(_) | RebarProbe::NvapiNotSupported | RebarProbe::Unsupported { .. } => {
+            if older_windows && !dev_mode_enabled {
+                RebarStatus {
+                    status: "dev_mode_needed".to_owned(),
+                    eligible: false,
+                    windows_build,
+                    needs_dev_mode: true,
+                    dev_mode_enabled,
+                    gpu_name,
+                    adapter_luid: None,
+                    driver_version: None,
+                    reason: format!(
+                        "Windows build {windows_build} requires Developer Mode (AllowDevelopmentWithoutDevLicense = 1) for Direct Native Engine."
+                    ),
+                }
+            } else {
+                RebarStatus {
+                    status: "compat_only".to_owned(),
+                    eligible: false,
+                    windows_build,
+                    needs_dev_mode: false,
+                    dev_mode_enabled,
+                    gpu_name,
+                    adapter_luid: None,
+                    driver_version: None,
+                    reason: "Using DukkanGames Port v1.0 (Classic Compatibility Engine) automatically for this PC."
+                        .to_owned(),
+                }
+            }
+        }
+        RebarProbe::NvapiSmallAperture(_) | RebarProbe::PciSmallBar(_) | RebarProbe::Unavailable => {
+            RebarStatus {
+                status: "compat_only".to_owned(),
+                eligible: false,
+                windows_build,
+                needs_dev_mode: false,
+                dev_mode_enabled,
+                gpu_name,
+                adapter_luid: None,
+                driver_version: None,
+                reason: "Using DukkanGames Port v1.0 (Classic Compatibility Engine) automatically for this PC."
+                    .to_owned(),
+            }
+        }
+    }
+}
+
+pub fn detect_rebar_status() -> RebarStatus {
+    let (windows_build, dev_mode_enabled) = detect_windows_rebar_env();
+    #[cfg(windows)]
+    {
+        return run_embedded_gpu_probe(windows_build, dev_mode_enabled);
+    }
+    #[cfg(not(windows))]
+    {
+        RebarStatus {
+            status: "compat_only".to_owned(),
+            eligible: false,
+            windows_build,
+            needs_dev_mode: false,
+            dev_mode_enabled,
+            gpu_name: None,
+            adapter_luid: None,
+            driver_version: None,
+            reason: "Using DukkanGames Port v1.0 (Classic Compatibility Engine) automatically.".to_owned(),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn encode_ps_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Enables Windows Developer Mode (`AllowDevelopmentWithoutDevLicense = 1`) via a single UAC prompt.
+#[cfg(windows)]
+pub fn run_enable_dev_mode_elevated() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let inner = "New-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock' -Name 'AllowDevelopmentWithoutDevLicense' -Value 1 -Type DWord";
+    let quoted_inner = format!("'\"{}\"'", inner.replace('\'', "''"));
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-Command',{quoted_inner}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ exit 1 }}"
+    );
+    let encoded = encode_ps_utf16le_base64(&script);
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+pub fn run_enable_dev_mode_elevated() -> bool {
+    false
+}
+
+pub fn open_windows_developer_settings() -> Result<()> {
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = "ms-settings:developers\0".encode_utf16().collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if rc <= 32 {
+            anyhow::bail!("Could not open Windows Developer Settings (code {rc})");
+        }
+    }
+    Ok(())
+}
+
+pub fn evaluate_rebar_check(rebar: &RebarStatus) -> CheckItem {
+    if rebar.eligible {
+        return CheckItem {
+            id: "rebar".to_owned(),
+            level: "green".to_owned(),
+            title_en: "DukkanGames Port v1.0 (Direct Native Engine)".to_owned(),
+            title_ar: "DukkanGames Port v1.0 (المحرك الأصلي المباشر)".to_owned(),
+            detail_en: "Setup will install DukkanGames Port v1.0 (Direct Native Engine) for this PC."
+                .to_owned(),
+            detail_ar: "سيثبّت المثبّت DukkanGames Port v1.0 (المحرك الأصلي المباشر) لهذا الجهاز."
+                .to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        };
+    }
+
+    match rebar.status.as_str() {
+        "dev_mode_needed" => CheckItem {
+            id: "rebar".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "Direct Native Engine: Enable Windows Support".to_owned(),
+            title_ar: "المحرك الأصلي المباشر: تفعيل دعم ويندوز".to_owned(),
+            detail_en: "Click Auto-Enable to turn on Windows Developer Mode for the Direct Native Engine. Setup still installs Dual-Engine v1.0 and uses the Classic Compatibility Engine automatically otherwise.".to_owned(),
+            detail_ar: "اضغط «تفعيل تلقائي» لتشغيل وضع المطورين للمحرك الأصلي المباشر. سيثبّت المثبّت حزمة v1.0 ثنائية المحرك ويستخدم محرك التوافق الكلاسيكي تلقائياً في حال عدم التفعيل.".to_owned(),
+            action_url: None,
+            action_label_en: Some("Auto-Enable".to_owned()),
+            action_label_ar: Some("تفعيل تلقائي".to_owned()),
+            action_kind: Some("auto_enable_rebar".to_owned()),
+        },
+        _ => CheckItem {
+            id: "rebar".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "DukkanGames Port v1.0 (Classic Compatibility Engine)".to_owned(),
+            title_ar: "DukkanGames Port v1.0 (محرك التوافق الكلاسيكي)".to_owned(),
+            detail_en: "Setup will automatically install DukkanGames Port v1.0 (Classic Compatibility Engine) for this PC.".to_owned(),
+            detail_ar: "سيثبّت المثبّت DukkanGames Port v1.0 (محرك التوافق الكلاسيكي) تلقائياً لهذا الجهاز.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        },
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreflightReport {
     pub can_proceed: bool,
     pub os_summary: String,
@@ -504,6 +1580,7 @@ pub struct PreflightReport {
     pub available_bytes: u64,
     pub required_bytes: u64,
     pub remaining_needed_bytes: u64,
+    pub rebar: RebarStatus,
     pub checks: Vec<CheckItem>,
     pub mirrors: Vec<MirrorProbeResult>,
 }
@@ -701,14 +1778,14 @@ pub fn validate_target_drive_media(kind: DriveMediaKind, any_ssd_present: bool) 
             title_en: "Drive Type: HDD (SSD Required)".to_owned(),
             title_ar: "نوع القرص: HDD (يتطلب قرص SSD فقط)".to_owned(),
             detail_en: if any_ssd_present {
-                "GTA VI must be installed on an SSD, not a mechanical HDD. Select an SSD drive above to continue.".to_owned()
+                "GTA 6 must be installed on an SSD, not a mechanical HDD. Select an SSD drive above to continue.".to_owned()
             } else {
-                "No SSD drive was detected on this PC. GTA VI requires an SSD and cannot be downloaded onto an HDD.".to_owned()
+                "No SSD drive was detected on this PC. GTA 6 requires an SSD and cannot be downloaded onto an HDD.".to_owned()
             },
             detail_ar: if any_ssd_present {
-                "يجب تثبيت GTA VI على قرص SSD سريع وليس على قرص HDD عادي. اختر قرص SSD بالأعلى للمتابعة.".to_owned()
+                "يجب تثبيت GTA 6 على قرص SSD سريع وليس على قرص HDD عادي. اختر قرص SSD بالأعلى للمتابعة.".to_owned()
             } else {
-                "لم يتم اكتشاف أي قرص SSD على جهازك. لعبة GTA VI تتطلب قرص SSD ولا يمكن تحميلها على HDD.".to_owned()
+                "لم يتم اكتشاف أي قرص SSD على جهازك. لعبة GTA 6 تتطلب قرص SSD ولا يمكن تحميلها على HDD.".to_owned()
             },
             action_url: None,
             action_label_en: None,
@@ -722,8 +1799,8 @@ pub fn validate_target_drive_media(kind: DriveMediaKind, any_ssd_present: bool) 
                     level: "red".to_owned(),
                     title_en: "No SSD drive detected on this PC".to_owned(),
                     title_ar: "لم يتم اكتشاف قرص SSD على جهازك".to_owned(),
-                    detail_en: "GTA VI requires an internal SSD with 230+ GB free space. HDDs are not supported.".to_owned(),
-                    detail_ar: "تتطلب GTA VI قرص SSD داخلي بمساحة 230+ غيغابايت حرة. الأقراص التقليدية HDD غير مدعومة.".to_owned(),
+                    detail_en: "GTA 6 requires an internal SSD with 250+ GB free space. HDDs are not supported.".to_owned(),
+                    detail_ar: "تتطلب GTA 6 قرص SSD داخلي بمساحة 250+ غيغابايت حرة. الأقراص التقليدية HDD غير مدعومة.".to_owned(),
                     action_url: None,
                     action_label_en: None,
                     action_label_ar: None,
@@ -1173,6 +2250,9 @@ pub struct HardwareFacts {
 
 pub trait HardwareProvider: Send + Sync {
     fn collect_hardware(&self) -> HardwareFacts;
+    fn rebar_override(&self, _facts: &HardwareFacts) -> Option<RebarStatus> {
+        None
+    }
 }
 
 /// Extracts NVIDIA's user-mode driver version (`572.16`) from DXGI `a.b.c.d`.
@@ -1316,16 +2396,16 @@ pub fn evaluate_hardware_checks(facts: &HardwareFacts) -> (CheckItem, Option<Che
             title_en: format!("Unsupported GPU: {gpu_display}"),
             title_ar: format!("كرت غير مدعوم: {gpu_display}"),
             detail_en: if facts.is_nvidia {
-                "NVIDIA GTX and non-RTX cards are not supported. GTA VI requires an NVIDIA GeForce RTX 20, 30, 40, or 50 series card."
+                "NVIDIA GTX and non-RTX cards are not supported. GTA 6 requires an NVIDIA GeForce RTX 20, 30, 40, or 50 series card."
                     .to_owned()
             } else {
-                "GTA VI requires an NVIDIA GeForce RTX 20, 30, 40, or 50 graphics card (AMD Radeon & Intel GPUs are not supported)."
+                "GTA 6 requires an NVIDIA GeForce RTX 20, 30, 40, or 50 graphics card (AMD Radeon & Intel GPUs are not supported)."
                     .to_owned()
             },
             detail_ar: if facts.is_nvidia {
-                "كروت GTX غير مدعومة — لعبة GTA VI تتطلب كرت NVIDIA GeForce RTX (فئة 20 / 30 / 40 / 50).".to_owned()
+                "كروت GTX غير مدعومة — لعبة GTA 6 تتطلب كرت NVIDIA GeForce RTX (فئة 20 / 30 / 40 / 50).".to_owned()
             } else {
-                "لعبة GTA VI تتطلب كرت NVIDIA GeForce RTX (فئة 20 / 30 / 40 / 50). كروت AMD و Intel غير مدعومة حالياً.".to_owned()
+                "لعبة GTA 6 تتطلب كرت NVIDIA GeForce RTX (فئة 20 / 30 / 40 / 50). كروت AMD و Intel غير مدعومة حالياً.".to_owned()
             },
             action_url: None,
             action_label_en: None,
@@ -1400,7 +2480,7 @@ pub fn evaluate_hardware_checks(facts: &HardwareFacts) -> (CheckItem, Option<Che
             level: "red".to_owned(),
             title_en: "Unsupported CPU: AVX2 Required".to_owned(),
             title_ar: "المعالج غير مدعوم: يتطلب AVX2".to_owned(),
-            detail_en: "Your processor does not support x86-64 AVX2 instructions required by GTA VI.".to_owned(),
+            detail_en: "Your processor does not support x86-64 AVX2 instructions required by GTA 6.".to_owned(),
             detail_ar: "معالج جهازك لا يدعم تعليمات AVX2 الأساسية المطلوبة لتشغيل اللعبة.".to_owned(),
             action_url: None,
             action_label_en: None,
@@ -1604,11 +2684,33 @@ pub async fn run_preflight_checks_with_hardware(
     let media_ok = drive_media_check.level != "red";
     let can_proceed = os_ok && gpu_ok && driver_ok && cpu_ok && fs_ok && space_ok && media_ok;
 
+    let rebar = hw_provider.rebar_override(&hw_facts).unwrap_or_else(|| {
+        let (win_build, dev_mode) = detect_windows_rebar_env();
+        let probe = probe_d3d12_rebar(win_build, dev_mode);
+        classify_rebar_status(
+            hw_facts.gpu_name.as_deref().unwrap_or(""),
+            hw_facts.gpu_vendor,
+            win_build,
+            dev_mode,
+            probe,
+        )
+    });
+    let rebar_check = evaluate_rebar_check(&rebar);
+
     let mut checks = vec![os_check, gpu_check];
     if let Some(drv) = driver_check {
         checks.push(drv);
     }
-    checks.extend([cpu_check, ram_check, vcpp_check, drive_media_check, fs_check, disk_check, mirror_check]);
+    checks.extend([
+        rebar_check,
+        cpu_check,
+        ram_check,
+        vcpp_check,
+        drive_media_check,
+        fs_check,
+        disk_check,
+        mirror_check,
+    ]);
 
     PreflightReport {
         can_proceed,
@@ -1618,6 +2720,7 @@ pub async fn run_preflight_checks_with_hardware(
         available_bytes,
         required_bytes,
         remaining_needed_bytes,
+        rebar,
         checks,
         mirrors,
     }
@@ -1931,5 +3034,156 @@ mod tests {
             derive_gta6_layout("D:\\Games"),
             ("D:\\Games\\GTA 6".to_owned(), "D:\\Games\\GTA 6\\Game Files".to_owned(), "D:\\Games\\GTA 6\\DukkanGames Port".to_owned())
         );
+    }
+
+    #[test]
+    fn rebar_classification_handles_all_os_gpu_and_probe_branches() {
+        let ready_win11 = classify_rebar_status(
+            "NVIDIA GeForce RTX 4070",
+            0x10de,
+            26100,
+            false,
+            RebarProbe::WindowsGpuUpload,
+        );
+        assert!(ready_win11.eligible);
+        assert_eq!(ready_win11.status, "ready");
+        assert_eq!(evaluate_rebar_check(&ready_win11).level, "green");
+
+        let ready_nvapi = classify_rebar_status(
+            "NVIDIA GeForce RTX 3080",
+            0x10de,
+            19045,
+            false,
+            RebarProbe::NvapiCvv(10 * 1024 * 1024 * 1024),
+        );
+        assert!(ready_nvapi.eligible);
+        assert_eq!(ready_nvapi.status, "ready");
+
+        let dev_off = classify_rebar_status(
+            "NVIDIA GeForce RTX 4060",
+            0x10de,
+            22631,
+            false,
+            RebarProbe::NvapiNotSupported,
+        );
+        assert!(!dev_off.eligible);
+        assert_eq!(dev_off.status, "dev_mode_needed");
+        assert!(dev_off.needs_dev_mode);
+        let dev_chk = evaluate_rebar_check(&dev_off);
+        assert_eq!(dev_chk.level, "yellow");
+        assert_eq!(dev_chk.action_kind.as_deref(), Some("auto_enable_rebar"));
+
+        let compat_small = classify_rebar_status(
+            "NVIDIA GeForce RTX 4070 Ti",
+            0x10de,
+            26100,
+            true,
+            RebarProbe::NvapiSmallAperture(256 << 20),
+        );
+        assert!(!compat_small.eligible);
+        assert_eq!(compat_small.status, "compat_only");
+        let compat_chk = evaluate_rebar_check(&compat_small);
+        assert_eq!(compat_chk.level, "yellow");
+        assert_eq!(compat_chk.action_kind, None);
+
+        let rtx20 = classify_rebar_status(
+            "NVIDIA GeForce RTX 2070 SUPER",
+            0x10de,
+            26100,
+            true,
+            RebarProbe::NvapiNotSupported,
+        );
+        assert!(!rtx20.eligible);
+        assert_eq!(rtx20.status, "compat_only");
+        let rtx20_chk = evaluate_rebar_check(&rtx20);
+        assert_eq!(rtx20_chk.level, "yellow");
+        assert_eq!(rtx20_chk.action_kind, None);
+        assert!(rtx20_chk.detail_en.contains("v1.0") && rtx20_chk.detail_en.contains("Classic Compatibility Engine"));
+        assert!(!rtx20_chk.detail_en.to_ascii_lowercase().contains("bios"));
+
+        let amd_ready = classify_rebar_status(
+            "AMD Radeon RX 7900 XTX",
+            0x1002,
+            26100,
+            false,
+            RebarProbe::WindowsGpuUpload,
+        );
+        assert!(amd_ready.eligible);
+        assert_eq!(amd_ready.status, "ready");
+
+        // In-process PCI Large BAR & Unavailable must NOT fail open to "ready".
+        let win10_pci_dev_off = classify_rebar_status(
+            "NVIDIA GeForce RTX 3070",
+            0x10de,
+            19045,
+            false,
+            RebarProbe::PciLargeBar(8 * 1024 * 1024 * 1024),
+        );
+        assert!(!win10_pci_dev_off.eligible);
+        assert_eq!(win10_pci_dev_off.status, "dev_mode_needed");
+        assert!(win10_pci_dev_off.needs_dev_mode);
+
+        let win10_pci_dev_on = classify_rebar_status(
+            "NVIDIA GeForce RTX 3070",
+            0x10de,
+            19045,
+            true,
+            RebarProbe::PciLargeBar(8 * 1024 * 1024 * 1024),
+        );
+        assert!(!win10_pci_dev_on.eligible);
+        assert_eq!(win10_pci_dev_on.status, "compat_only");
+
+        let unavailable = classify_rebar_status(
+            "NVIDIA GeForce RTX 4070",
+            0x10de,
+            26100,
+            true,
+            RebarProbe::Unavailable,
+        );
+        assert!(!unavailable.eligible);
+        assert_eq!(unavailable.status, "compat_only");
+
+        let win10_pci_small = classify_rebar_status(
+            "NVIDIA GeForce RTX 3070",
+            0x10de,
+            19045,
+            true,
+            RebarProbe::PciSmallBar(256 << 20),
+        );
+        assert!(!win10_pci_small.eligible);
+        assert_eq!(win10_pci_small.status, "compat_only");
+
+        // Ampere RTX 2050 & Ada RTX 2000 still use strict 3-outcome classification.
+        let rtx2050 = classify_rebar_status(
+            "NVIDIA GeForce RTX 2050",
+            0x10de,
+            22631,
+            false,
+            RebarProbe::PciLargeBar(4 * 1024 * 1024 * 1024),
+        );
+        assert_eq!(rtx2050.status, "dev_mode_needed");
+        let rtx2000_ada = classify_rebar_status(
+            "NVIDIA RTX 2000 Ada Generation",
+            0x10de,
+            22631,
+            true,
+            RebarProbe::PciLargeBar(8 * 1024 * 1024 * 1024),
+        );
+        assert!(!rtx2000_ada.eligible);
+        assert_eq!(rtx2000_ada.status, "compat_only");
+    }
+
+    #[test]
+    fn pci_memory_resource_id_masks_type_and_skips_ignored_bit() {
+        assert!(is_pci_memory_resource_id(CFG_RES_TYPE_MEM));
+        assert!(is_pci_memory_resource_id(CFG_RES_TYPE_MEM_LARGE));
+        assert!(is_pci_memory_resource_id(CFG_RES_TYPE_MEM | 0x0020));
+        assert!(is_pci_memory_resource_id(CFG_RES_TYPE_MEM_LARGE | 0x0040));
+        // ResType_DevicePrivate (0x8001) & ignored descriptors MUST be skipped
+        assert!(!is_pci_memory_resource_id(CFG_RES_TYPE_MEM | CFG_RES_TYPE_IGNORED_BIT));
+        assert!(!is_pci_memory_resource_id(CFG_RES_TYPE_MEM_LARGE | CFG_RES_TYPE_IGNORED_BIT));
+        assert!(!is_pci_memory_resource_id(0x0000_FFFF)); // ResType_ClassSpecific
+        assert!(!is_pci_memory_resource_id(2)); // ResType_IO
+        assert!(!is_pci_memory_resource_id(0)); // ResType_All / None
     }
 }

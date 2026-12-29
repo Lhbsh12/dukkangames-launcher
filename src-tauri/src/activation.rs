@@ -266,12 +266,27 @@ pub fn load_port_receipt_for_machine(
     }
 }
 
+fn load_legacy_port_receipt_prefix(port_receipt_path: &Path, current_machine_hash: &str) -> Option<String> {
+    let bytes = fs::read(port_receipt_path).ok()?;
+    let receipt: ActivationReceipt = serde_json::from_slice(&bytes).ok()?;
+    if receipt.machine_hash.eq_ignore_ascii_case(current_machine_hash)
+        && !receipt.signature.is_empty()
+        && !receipt.code_prefix.trim().is_empty()
+    {
+        Some(receipt.code_prefix)
+    } else {
+        None
+    }
+}
+
 /// Resolves an Ed25519-signed cached activation for CDN downloads, automatically healing legacy
-/// Setup caches from Port's Ed25519 receipt when present. Returns `(None, Some(prefix))` if only
-/// an older pre-Ed25519 cache exists so Step 3 prompts for a 1-second same-PC refresh.
-pub fn resolve_verified_activation(
+/// Setup caches from Port's Ed25519 receipt when present (checking both `port_receipt_path` and
+/// any discovered `extra_port_receipts`). Returns `(None, Some(prefix))` if only an older
+/// pre-Ed25519 cache/receipt exists so Step 3 prompts for a 1-second same-PC refresh.
+pub fn resolve_verified_activation_with_fallbacks(
     setup_cache_path: &Path,
     port_receipt_path: &Path,
+    extra_port_receipts: &[PathBuf],
     current_machine_hash: &str,
     default_port_repo: &str,
 ) -> (Option<CachedActivation>, Option<String>) {
@@ -289,29 +304,67 @@ pub fn resolve_verified_activation(
         return (Some(cached.clone()), None);
     }
 
-    if let Some(port_receipt) = load_port_receipt_for_machine(port_receipt_path, current_machine_hash) {
-        let mut upgraded = legacy_setup.unwrap_or_else(|| CachedActivation {
-            code_prefix: port_receipt.code_prefix.clone(),
-            machine_hash: port_receipt.machine_hash.clone(),
-            activated_at: port_receipt.activated_at.clone(),
-            receipt: port_receipt.clone(),
-            release: ReleasePointer {
-                repo: default_port_repo.to_owned(),
-                min_version: "0.8.0".to_owned(),
-            },
-        });
-        upgraded.code_prefix = port_receipt.code_prefix.clone();
-        upgraded.machine_hash = port_receipt.machine_hash.clone();
-        upgraded.activated_at = port_receipt.activated_at.clone();
-        upgraded.receipt = port_receipt;
-        if let Ok(mut encoded) = serde_json::to_vec_pretty(&upgraded) {
-            encoded.push(b'\n');
-            let _ = atomic_write_bytes(setup_cache_path, &encoded);
+    let mut receipt_candidates: Vec<&Path> = Vec::with_capacity(1 + extra_port_receipts.len());
+    receipt_candidates.push(port_receipt_path);
+    for extra in extra_port_receipts {
+        if !extra.as_os_str().is_empty() && extra.as_path() != port_receipt_path {
+            receipt_candidates.push(extra.as_path());
         }
-        return (Some(upgraded), None);
     }
 
-    (None, legacy_setup.map(|c| c.code_prefix))
+    for candidate in &receipt_candidates {
+        if let Some(port_receipt) = load_port_receipt_for_machine(candidate, current_machine_hash) {
+            let mut upgraded = legacy_setup.unwrap_or_else(|| CachedActivation {
+                code_prefix: port_receipt.code_prefix.clone(),
+                machine_hash: port_receipt.machine_hash.clone(),
+                activated_at: port_receipt.activated_at.clone(),
+                receipt: port_receipt.clone(),
+                release: ReleasePointer {
+                    repo: default_port_repo.to_owned(),
+                    min_version: "0.8.0".to_owned(),
+                },
+            });
+            upgraded.code_prefix = port_receipt.code_prefix.clone();
+            upgraded.machine_hash = port_receipt.machine_hash.clone();
+            upgraded.activated_at = port_receipt.activated_at.clone();
+            upgraded.receipt = port_receipt.clone();
+            if let Ok(mut encoded) = serde_json::to_vec_pretty(&upgraded) {
+                encoded.push(b'\n');
+                let _ = atomic_write_bytes(setup_cache_path, &encoded);
+            }
+            if *candidate != port_receipt_path
+                && port_receipt_path.parent().is_some()
+                && load_port_receipt_for_machine(port_receipt_path, current_machine_hash).is_none()
+                && let Ok(mut encoded) = serde_json::to_vec_pretty(&port_receipt)
+            {
+                encoded.push(b'\n');
+                let _ = atomic_write_bytes(port_receipt_path, &encoded);
+            }
+            return (Some(upgraded), None);
+        }
+    }
+
+    let legacy_prefix = legacy_setup.map(|c| c.code_prefix).or_else(|| {
+        receipt_candidates
+            .iter()
+            .find_map(|p| load_legacy_port_receipt_prefix(p, current_machine_hash))
+    });
+    (None, legacy_prefix)
+}
+
+pub fn resolve_verified_activation(
+    setup_cache_path: &Path,
+    port_receipt_path: &Path,
+    current_machine_hash: &str,
+    default_port_repo: &str,
+) -> (Option<CachedActivation>, Option<String>) {
+    resolve_verified_activation_with_fallbacks(
+        setup_cache_path,
+        port_receipt_path,
+        &[],
+        current_machine_hash,
+        default_port_repo,
+    )
 }
 
 pub fn load_verified_cdn_receipt(
@@ -323,6 +376,24 @@ pub fn load_verified_cdn_receipt(
     resolve_verified_activation(
         setup_cache_path,
         port_receipt_path,
+        current_machine_hash,
+        default_port_repo,
+    )
+    .0
+    .map(|cached| cached.receipt)
+}
+
+pub fn load_verified_cdn_receipt_with_fallbacks(
+    setup_cache_path: &Path,
+    port_receipt_path: &Path,
+    extra_port_receipts: &[PathBuf],
+    current_machine_hash: &str,
+    default_port_repo: &str,
+) -> Option<ActivationReceipt> {
+    resolve_verified_activation_with_fallbacks(
+        setup_cache_path,
+        port_receipt_path,
+        extra_port_receipts,
         current_machine_hash,
         default_port_repo,
     )
@@ -695,5 +766,44 @@ mod tests {
         assert_eq!(healed.receipt.ed25519_sig.as_deref(), Some(valid_ed_sig.as_str()));
         let persisted = load_cached_activation(&setup_cache, &machine).unwrap();
         assert_eq!(persisted.receipt.ed25519_sig.as_deref(), Some(valid_ed_sig.as_str()));
+    }
+
+    #[test]
+    fn heals_setup_cache_from_portable_detected_port_receipt_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup_cache = tmp.path().join("Setup").join("activation.json");
+        let default_port_receipt = tmp.path().join("LocalPort").join("activation-receipt.json");
+        let detected_port_receipt = tmp.path().join("G_GTA6_Port").join("activation-receipt.json");
+        let machine = "d".repeat(64);
+        let valid_ed_sig = "e".repeat(128);
+
+        let portable_receipt = ActivationReceipt {
+            version: Some(1),
+            code_prefix: "DKN-PORT".to_owned(),
+            machine_hash: machine.clone(),
+            activated_at: "2026-12-20T12:00:00Z".to_owned(),
+            issued_at: Some("2026-12-20T12:01:00Z".to_owned()),
+            signature: "hmac".to_owned(),
+            ed25519_sig: Some(valid_ed_sig.clone()),
+        };
+        atomic_write_bytes(
+            &detected_port_receipt,
+            &serde_json::to_vec_pretty(&portable_receipt).unwrap(),
+        )
+        .unwrap();
+
+        let (resolved, legacy_prefix) = resolve_verified_activation_with_fallbacks(
+            &setup_cache,
+            &default_port_receipt,
+            &[detected_port_receipt.clone()],
+            &machine,
+            "Lhbsh12/dukkangames-port",
+        );
+        assert!(legacy_prefix.is_none());
+        let cached = resolved.expect("portable detected_port_dir receipt must heal setup_cache");
+        assert_eq!(cached.code_prefix, "DKN-PORT");
+        assert_eq!(cached.receipt.ed25519_sig.as_deref(), Some(valid_ed_sig.as_str()));
+        assert!(load_cached_activation(&setup_cache, &machine).is_some());
+        assert!(load_port_receipt_for_machine(&default_port_receipt, &machine).is_some());
     }
 }

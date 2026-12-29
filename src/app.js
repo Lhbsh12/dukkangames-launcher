@@ -14,12 +14,21 @@ const state = {
   drives: [],
   selectedGameDir: '',
   selectedPortDir: '',
+  hasExistingGameFiles: false,
+  userPickedFolder: false,
   preflightOk: false,
+  rebarEligible: true,
   downloading: false,
   downloadPaused: false,
   downloadDone: false,
   portInstalled: false,
+  portInstalledCompat: false,
   portInstalling: false,
+  bridgePreflight: null,
+  bridgeAccepted: false,
+  bridgeDeclined: false,
+  bridgeCountdownTimer: null,
+  bridgeSecondsLeft: 5,
   setupUpdate: null,
   dict: {},
 };
@@ -236,8 +245,9 @@ function applyTranslations() {
   $('s4Title').textContent = t('s4Title');
   $('s4Lead').textContent = t('s4Lead');
   if (!state.downloading && !state.downloadDone && !state.downloadPaused) {
-    $('dlCurrentFile').textContent = t('dlReady');
+    $('dlCurrentFile').textContent = state.hasExistingGameFiles ? t('dlExistingReady') : t('dlReady');
   }
+  $('btnVerifyExisting').textContent = t('btnVerifyExisting');
   $('btnPauseDownload').textContent = t('btnPause');
   $('btnRepairFiles').textContent = t('btnRepair');
   $('btnBack4').textContent = t('backBtn');
@@ -248,13 +258,22 @@ function applyTranslations() {
   $('s5Lead').textContent = t(state.portInstalled ? 's5LeadDone' : 's5Lead');
   if (state.portInstalled) {
     $('portStageTitle').textContent = t('portReadyTitle');
-    $('portStageDesc').textContent = t('portReadyDesc');
+    $('portStageDesc').textContent = state.portInstalledCompat ? t('portReadyDescCompat') : t('portReadyDesc');
+  } else if (state.bridgeDeclined && state.bridgePreflight) {
+    const fromVer = state.bridgePreflight.existingVersion || '0.8.4';
+    $('portStageTitle').textContent = t('bridgeStayedTitle', { from: fromVer });
+    $('portStageDesc').textContent = t('bridgeStayedDesc');
+    setBanner('portStatusBanner', t('bridgeStayedNotice', { from: fromVer }), 'ok');
   }
   $('lblSumGame').textContent = t('lblLayoutGame');
   $('lblSumPort').textContent = t('lblLayoutPort');
   $('btnRetryPort').textContent = t('portRetry');
   $('btnCloseSetup').textContent = t('btnCloseSetup');
   $('btnLaunchPort').textContent = t('btnLaunchPort');
+
+  if ($('bridgeUpgradeModal')?.open && state.bridgePreflight) {
+    renderBridgeModal();
+  }
 
   $('cardEn').classList.toggle('is-selected', state.lang === 'en');
   $('cardAr').classList.toggle('is-selected', state.lang === 'ar');
@@ -286,10 +305,13 @@ function goStep(n) {
   if (n === 2) void refreshPreflightAndDrives();
   if (n === 4) {
     $('dlTargetPath').textContent = state.selectedGameDir;
+    if (state.hasExistingGameFiles && !state.downloadDone && !state.downloading) {
+      $('dlCurrentFile').textContent = t('dlExistingReady');
+    }
     updateDownloadButtons();
   }
   if (n === 5 && !state.portInstalled && !state.portInstalling) {
-    void installPortStep();
+    void enterStep5();
   }
 }
 
@@ -358,8 +380,16 @@ function renderDriveCards() {
       <span class="drive-meta">${t('driveFree', { gb: freeGb })}${kindTag ? ` · ${kindTag}` : ''} · ${d.filesystem}</span>
     `;
     card.addEventListener('click', () => {
+      if (state.selectedGameDir.toLowerCase() !== d.gameDir.toLowerCase()) {
+        state.userPickedFolder = true;
+        state.selectedPortDir = d.portDir;
+        state.bridgeAccepted = false;
+        state.bridgeDeclined = false;
+      } else if (state.userPickedFolder || !state.wizard?.detectedPortDir) {
+        state.selectedPortDir = d.portDir;
+      }
       state.selectedGameDir = d.gameDir;
-      state.selectedPortDir = d.portDir;
+      state.hasExistingGameFiles = Boolean(d.hasExistingGame);
       updateLayoutPreview();
       renderDriveCards();
       void runPreflightForSelected();
@@ -387,9 +417,10 @@ async function runPreflightForSelected() {
     strip.innerHTML = '';
     const visibleChecks = report.checks.filter(
       (x) =>
-        ['os', 'gpu', 'driver', 'ram', 'cpu', 'vcpp', 'drive_type', 'disk_space'].includes(x.id) ||
+        ['os', 'gpu', 'driver', 'rebar', 'ram', 'cpu', 'vcpp', 'drive_type', 'disk_space'].includes(x.id) ||
         (x.id === 'filesystem' && x.level !== 'green')
     );
+    state.rebarEligible = Boolean(report.rebar?.eligible);
     for (const c of visibleChecks) {
       const div = document.createElement('div');
       const cls = c.level === 'green' ? 'ok' : c.level === 'yellow' ? 'warn' : 'bad';
@@ -408,6 +439,29 @@ async function runPreflightForSelected() {
           try {
             const res = await invoke('install_vcpp_runtime');
             setBanner('preflightStatus', state.lang === 'ar' ? res.messageAr : res.messageEn, res.ok ? 'ok' : 'err');
+            await runPreflightForSelected();
+          } catch (err) {
+            setBanner('preflightStatus', String(err), 'err');
+          } finally {
+            btn.disabled = false;
+          }
+        });
+        div.appendChild(btn);
+      } else if (c.actionKind === 'auto_enable_rebar') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pill-action';
+        btn.textContent = (state.lang === 'ar' ? c.actionLabelAr : c.actionLabelEn) || t('rebarAutoEnableBtn');
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            const status = await invoke('auto_enable_rebar');
+            state.rebarEligible = Boolean(status?.eligible);
+            setBanner(
+              'preflightStatus',
+              status?.eligible ? t('rebarNowReady') : t('compatAutoSelected'),
+              'ok'
+            );
             await runPreflightForSelected();
           } catch (err) {
             setBanner('preflightStatus', String(err), 'err');
@@ -477,16 +531,19 @@ async function refreshPreflightAndDrives() {
     const pickBest = drives.find((d) => d.recommended) || drives.find((d) => d.isSsd) || drives[0];
     if (!state.selectedGameDir && pickBest) {
       state.selectedGameDir = pickBest.gameDir;
-      state.selectedPortDir = pickBest.portDir;
+      state.selectedPortDir = (!state.userPickedFolder && state.wizard?.detectedPortDir) || pickBest.portDir;
+      state.hasExistingGameFiles = Boolean(pickBest.hasExistingGame);
     } else if (state.selectedGameDir) {
       const selectedDrive = drives.find((d) => d.gameDir.toLowerCase() === state.selectedGameDir.toLowerCase());
       if (selectedDrive && !selectedDrive.isSsd && pickBest && pickBest.isSsd) {
         state.selectedGameDir = pickBest.gameDir;
-        state.selectedPortDir = pickBest.portDir;
+        state.selectedPortDir = (!state.userPickedFolder && state.wizard?.detectedPortDir) || pickBest.portDir;
+        state.hasExistingGameFiles = Boolean(pickBest.hasExistingGame);
       } else {
         const layout = await invoke('derive_target_layout', { selectedPath: state.selectedGameDir });
         state.selectedGameDir = layout.gameDir;
-        state.selectedPortDir = layout.portDir;
+        state.selectedPortDir = (!state.userPickedFolder && state.wizard?.detectedPortDir) || layout.portDir;
+        state.hasExistingGameFiles = Boolean(layout.hasExistingGameFiles);
       }
     }
     updateLayoutPreview();
@@ -503,26 +560,33 @@ async function refreshPreflightAndDrives() {
 
 function updateDownloadButtons() {
   const startBtn = $('btnStartDownload');
+  const verifyBtn = $('btnVerifyExisting');
   const pauseBtn = $('btnPauseDownload');
   const repairBtn = $('btnRepairFiles');
   const nextBtn = $('btnNext4');
 
   if (state.downloading) {
     startBtn.hidden = true;
+    verifyBtn.hidden = true;
     pauseBtn.hidden = false;
     repairBtn.hidden = true;
     nextBtn.hidden = true;
     $('btnBack4').disabled = true;
   } else if (state.downloadDone) {
     startBtn.hidden = true;
+    verifyBtn.hidden = true;
     pauseBtn.hidden = true;
     repairBtn.hidden = true;
     nextBtn.hidden = false;
+    nextBtn.disabled = false;
     $('btnBack4').disabled = false;
   } else {
     startBtn.hidden = false;
     startBtn.textContent = state.downloadPaused ? t('btnResume') : t('btnDownload');
+    verifyBtn.hidden = !state.hasExistingGameFiles;
     pauseBtn.hidden = true;
+    nextBtn.hidden = !state.hasExistingGameFiles;
+    nextBtn.disabled = !state.hasExistingGameFiles;
     $('btnBack4').disabled = false;
   }
 }
@@ -642,6 +706,290 @@ async function runRepairFiles() {
   }
 }
 
+async function runVerifyExistingFiles() {
+  state.downloading = true;
+  $('btnRepairFiles').hidden = true;
+  setBanner('downloadStatus', '');
+  $('dlCurrentFile').textContent = t('dlVerifyingExisting');
+  updateDownloadButtons();
+  try {
+    const manifestUrl = state.wizard?.defaultManifestUrl || 'https://cdn.dukkangames.com/data/data-manifest.json';
+    const res = await invoke('verify_existing_folder', {
+      targetDir: state.selectedGameDir,
+      manifestUrl,
+    });
+    state.downloading = false;
+    if (res.ok) {
+      state.downloadDone = true;
+      state.downloadPaused = false;
+      $('dlPctText').textContent = '100%';
+      $('dlProgressFill').style.width = '100%';
+      $('dlEtaText').textContent = '';
+      $('dlCurrentFile').textContent =
+        res.verified?.verifiedOk > 0
+          ? t('dlComplete', { count: res.verified.verifiedOk })
+          : t('dlExistingReady');
+      setBanner('downloadStatus', state.lang === 'ar' ? res.messageAr : res.messageEn, 'ok');
+    } else if (!res.cancelled) {
+      if (res.verified?.missingUnrepaired > 0) {
+        $('btnRepairFiles').hidden = false;
+      }
+      setBanner('downloadStatus', state.lang === 'ar' ? res.messageAr : res.messageEn, 'err');
+    }
+  } catch (err) {
+    state.downloading = false;
+    setBanner('downloadStatus', String(err), 'err');
+  } finally {
+    updateDownloadButtons();
+  }
+}
+
+function clearBridgeCountdown() {
+  if (state.bridgeCountdownTimer) {
+    clearInterval(state.bridgeCountdownTimer);
+    state.bridgeCountdownTimer = null;
+  }
+}
+
+function updateBridgeAcceptButton() {
+  const btn = $('btnBridgeAccept');
+  if (!btn) return;
+  const info = state.bridgePreflight;
+  const toVer = info?.targetVersion || '1.0.0-dukkangames.1';
+  if (state.bridgeSecondsLeft > 0) {
+    btn.disabled = true;
+    btn.textContent = t('bridgeAcceptCountdown', { sec: state.bridgeSecondsLeft });
+  } else if (!info?.spaceOk) {
+    btn.disabled = true;
+    btn.textContent = t('bridgeAcceptBlocked');
+  } else {
+    btn.disabled = false;
+    btn.textContent = t('bridgeAcceptBtn', { to: toVer });
+  }
+}
+
+function renderBridgeModal() {
+  const info = state.bridgePreflight;
+  if (!info) return;
+  const fromVer = info.existingVersion || '0.8.4';
+  const toVer = info.targetVersion || '1.0.0-dukkangames.1';
+  const rebar = info.rebar || { eligible: false, status: 'compat_only', needsDevMode: false, devModeEnabled: false };
+  const isNativeReady = Boolean(rebar.eligible) && rebar.status === 'ready';
+  const isDevModeNeeded =
+    !isNativeReady &&
+    (rebar.status === 'dev_mode_off' ||
+      rebar.status === 'dev_mode_needed' ||
+      (Boolean(rebar.needsDevMode) && !rebar.devModeEnabled));
+
+  $('bridgeModalKicker').textContent = t('bridgeKicker');
+  $('bridgeModalTitle').textContent = t('bridgeTitle', { from: fromVer, to: toVer });
+  $('bridgeModalSub').textContent = t('bridgeSub', { from: fromVer, to: toVer });
+  $('bridgeShaderWarnTitle').textContent = isNativeReady
+    ? t('bridgeShaderWarnTitle')
+    : t('bridgeShaderWarnTitleClassic');
+  $('bridgeShaderWarnBody').textContent = isNativeReady
+    ? t('bridgeShaderWarnBody')
+    : t('bridgeShaderWarnBodyClassic', { from: fromVer });
+  $('bridgeFeaturesTitle').textContent = t('bridgeFeaturesTitle');
+  $('bridgeFeaturePerf').textContent = isNativeReady
+    ? t('bridgeFeaturePerf')
+    : t('bridgeFeaturePerfClassic');
+  $('bridgeFeatureVisuals').textContent = isNativeReady
+    ? t('bridgeFeatureVisuals')
+    : t('bridgeFeatureVisualsClassic');
+  $('bridgeSafeTitle').textContent = t('bridgeSafeTitle');
+  $('bridgeSafeAssurance').textContent = t('bridgeSafeAssurance', { from: fromVer });
+  $('bridgeSpaceLabel').textContent = isNativeReady
+    ? t('bridgeSpaceLabel')
+    : t('bridgeSpaceLabelClassic');
+  $('btnBridgeRecheck').textContent = t('bridgeRecheckBtn');
+  $('btnBridgeStay').textContent = t('bridgeStayBtn', { from: fromVer });
+
+  const rebarBox = $('bridgeRebarBox');
+  const rebarSteps = $('bridgeRebarSteps');
+  const autoBtn = $('btnBridgeAutoRebar');
+  const devBtn = $('btnBridgeDevSettings');
+  $('btnBridgeRecheckRebar').textContent = t('bridgeRebarRecheckBtn');
+  autoBtn.textContent = t('rebarAutoEnableBtn');
+  devBtn.textContent = t('rebarOpenDevSettingsBtn');
+
+  rebarBox.classList.toggle('is-blocked', false);
+  if (isNativeReady) {
+    $('bridgeRebarTitle').textContent = t('bridgeRebarReadyTitle');
+    $('bridgeRebarBody').textContent = t('bridgeRebarReadyBody');
+    rebarSteps.hidden = true;
+    rebarSteps.innerHTML = '';
+    autoBtn.hidden = true;
+    devBtn.hidden = true;
+  } else {
+    $('bridgeRebarTitle').textContent = isDevModeNeeded
+      ? t('bridgeRebarBlockedTitle')
+      : t('bridgeCompatTitle');
+    $('bridgeRebarBody').textContent = t(
+      isDevModeNeeded ? 'bridgeRebarBodyDevMode' : 'bridgeCompatBody',
+      { from: fromVer }
+    );
+
+    const steps = [];
+    if (isDevModeNeeded) {
+      steps.push(t('bridgeRebarStepDevMode'));
+      steps.push(t('bridgeRebarStepRecheck'));
+    } else {
+      steps.push(t('bridgeRebarStepStay', { from: fromVer }));
+    }
+    rebarSteps.innerHTML = '';
+    for (const s of steps) {
+      const li = document.createElement('li');
+      li.textContent = s;
+      rebarSteps.appendChild(li);
+    }
+    rebarSteps.hidden = steps.length === 0;
+    autoBtn.hidden = !isDevModeNeeded;
+    devBtn.hidden = !isDevModeNeeded;
+  }
+
+  const card = $('bridgeSpaceCard');
+  card.classList.toggle('is-low', !info.spaceOk);
+
+  const sameDrive = info.portDriveLabel.toLowerCase() === info.cacheDriveLabel.toLowerCase();
+  if (info.spaceOk) {
+    $('bridgeSpaceDetail').textContent = sameDrive
+      ? t('bridgeSpaceOk', {
+          required: formatGb(info.portRequiredBytes),
+          free: formatGb(info.portFreeBytes),
+          drive: info.portDriveLabel,
+        })
+      : t('bridgeSpaceOkSplit', {
+          portDrive: info.portDriveLabel,
+          portFree: formatGb(info.portFreeBytes),
+          portReq: formatGb(info.portRequiredBytes),
+          cacheDrive: info.cacheDriveLabel,
+          cacheFree: formatGb(info.cacheFreeBytes),
+          cacheReq: formatGb(info.cacheRequiredBytes),
+        });
+  } else {
+    const failDrive = info.failingDriveLabel || info.portDriveLabel;
+    let failFree = info.portFreeBytes;
+    let failReq = info.portRequiredBytes;
+    if (failDrive.toLowerCase() === info.cacheDriveLabel.toLowerCase() && !sameDrive) {
+      failFree = info.cacheFreeBytes;
+      failReq = info.cacheRequiredBytes;
+    } else if (failDrive.toLowerCase() === info.saveMirrorDriveLabel.toLowerCase() && info.saveMirrorRequiredBytes > 0) {
+      failFree = info.saveMirrorFreeBytes;
+      failReq = info.saveMirrorRequiredBytes;
+    }
+    $('bridgeSpaceDetail').textContent = t('bridgeSpaceLow', {
+      drive: failDrive,
+      free: formatGb(failFree),
+      required: formatGb(failReq),
+      shortage: formatGb(info.shortageBytes),
+    });
+  }
+
+  const drivesWrap = $('bridgeSpaceDrives');
+  drivesWrap.innerHTML = '';
+  const entries = [
+    { drive: info.portDriveLabel, free: info.portFreeBytes, req: info.portRequiredBytes },
+  ];
+  if (!sameDrive) {
+    entries.push({ drive: info.cacheDriveLabel, free: info.cacheFreeBytes, req: info.cacheRequiredBytes });
+  }
+  if (
+    info.saveMirrorRequiredBytes > 0 &&
+    !entries.some((e) => e.drive.toLowerCase() === info.saveMirrorDriveLabel.toLowerCase())
+  ) {
+    entries.push({
+      drive: info.saveMirrorDriveLabel,
+      free: info.saveMirrorFreeBytes,
+      req: info.saveMirrorRequiredBytes,
+    });
+  }
+  for (const e of entries) {
+    const chip = document.createElement('span');
+    chip.className = `bridge-drive-chip${e.free < e.req ? ' bad' : ''}`;
+    chip.textContent = t('bridgeSpaceDriveLine', {
+      drive: e.drive,
+      free: formatGb(e.free),
+      required: formatGb(e.req),
+    });
+    drivesWrap.appendChild(chip);
+  }
+
+  updateBridgeAcceptButton();
+}
+
+function openBridgeUpgradeModal(info) {
+  state.bridgePreflight = info;
+  clearBridgeCountdown();
+  state.bridgeSecondsLeft = Number(info.countdownSeconds || 5);
+  renderBridgeModal();
+
+  const dialog = $('bridgeUpgradeModal');
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+  const bodyEl = $('bridgeDialogBody');
+  if (bodyEl) bodyEl.scrollTop = 0;
+  state.bridgeCountdownTimer = setInterval(() => {
+    if (state.bridgeSecondsLeft > 0) {
+      state.bridgeSecondsLeft -= 1;
+      updateBridgeAcceptButton();
+    }
+    if (state.bridgeSecondsLeft <= 0) {
+      clearBridgeCountdown();
+    }
+  }, 1000);
+}
+
+function handleBridgeStay() {
+  clearBridgeCountdown();
+  const dialog = $('bridgeUpgradeModal');
+  if (dialog.open) dialog.close();
+  state.bridgeDeclined = true;
+  state.bridgeAccepted = false;
+  state.portInstalling = false;
+  const fromVer = state.bridgePreflight?.existingVersion || '0.8.4';
+  $('portProgressFill').style.width = '0%';
+  $('portStageTitle').textContent = t('bridgeStayedTitle', { from: fromVer });
+  $('portStageDesc').textContent = t('bridgeStayedDesc');
+  setBanner('portStatusBanner', t('bridgeStayedNotice', { from: fromVer }), 'ok');
+  $('btnCloseSetup').hidden = false;
+  $('btnRetryPort').hidden = false;
+  $('btnLaunchPort').disabled = false;
+}
+
+async function enterStep5() {
+  if (state.portInstalled || state.portInstalling) return;
+  state.bridgeDeclined = false;
+  $('btnRetryPort').hidden = true;
+  $('btnCloseSetup').hidden = true;
+  $('btnLaunchPort').disabled = true;
+  setBanner('portStatusBanner', '');
+  $('portStageTitle').textContent = t('portPreparing');
+  $('portStageDesc').textContent = t('portDownloading');
+  $('portProgressFill').style.width = '10%';
+
+  if (!state.bridgeAccepted && state.selectedPortDir) {
+    try {
+      const minVer = String(state.wizard?.cachedReleaseMinVersion || '').replace(/^v/i, '');
+      const targetHint = parseInt(minVer, 10) >= 1 ? state.wizard.cachedReleaseMinVersion : null;
+      const preflight = await invoke('inspect_port_bridge_upgrade', {
+        portDir: state.selectedPortDir,
+        targetVersionHint: targetHint,
+      });
+      if (preflight?.rebar) {
+        state.rebarEligible = Boolean(preflight.rebar.eligible);
+      }
+      if (preflight?.bridgeRequired) {
+        openBridgeUpgradeModal(preflight);
+        return;
+      }
+    } catch {}
+  }
+
+  await installPortStep();
+}
+
 async function installPortStep() {
   state.portInstalling = true;
   $('btnRetryPort').hidden = true;
@@ -659,14 +1007,16 @@ async function installPortStep() {
       language: state.lang,
       gamePath: state.selectedGameDir,
       createShortcuts: true,
+      preferV1: true,
     });
     state.portInstalling = false;
     state.portInstalled = true;
+    state.portInstalledCompat = !Boolean(state.rebarEligible);
     $('portProgressFill').style.width = '100%';
     $('s5Title').textContent = t('s5TitleDone');
     $('s5Lead').textContent = t('s5LeadDone');
     $('portStageTitle').textContent = t('portReadyTitle');
-    $('portStageDesc').textContent = t('portReadyDesc');
+    $('portStageDesc').textContent = state.portInstalledCompat ? t('portReadyDescCompat') : t('portReadyDesc');
     $('sumGamePath').textContent = state.selectedGameDir;
     $('sumPortPath').textContent = res.installDir || state.selectedPortDir;
     $('portSummaryBox').hidden = false;
@@ -773,8 +1123,12 @@ function wireEvents() {
     const chosen = await open({ directory: true, multiple: false }).catch(() => null);
     if (typeof chosen === 'string' && chosen.trim()) {
       const layout = await invoke('derive_target_layout', { selectedPath: chosen });
+      state.userPickedFolder = true;
       state.selectedGameDir = layout.gameDir;
       state.selectedPortDir = layout.portDir;
+      state.hasExistingGameFiles = Boolean(layout.hasExistingGameFiles);
+      state.bridgeAccepted = false;
+      state.bridgeDeclined = false;
       updateLayoutPreview();
       renderDriveCards();
       await runPreflightForSelected();
@@ -782,22 +1136,89 @@ function wireEvents() {
   });
 
   $('btnStartDownload').addEventListener('click', () => void runGameDownload());
+  $('btnVerifyExisting').addEventListener('click', () => void runVerifyExistingFiles());
   $('btnPauseDownload').addEventListener('click', () => void invoke('cancel_game_download'));
   $('btnRepairFiles').addEventListener('click', () => void runRepairFiles());
-  $('btnRetryPort').addEventListener('click', () => void installPortStep());
+  $('btnRetryPort').addEventListener('click', () => void enterStep5());
+
+  const recheckBridgePreflight = async () => {
+    const minVer = String(state.wizard?.cachedReleaseMinVersion || '').replace(/^v/i, '');
+    const targetHint = parseInt(minVer, 10) >= 1 ? state.wizard.cachedReleaseMinVersion : null;
+    const preflight = await invoke('inspect_port_bridge_upgrade', {
+      portDir: state.selectedPortDir,
+      targetVersionHint: targetHint,
+    });
+    state.bridgePreflight = preflight;
+    state.rebarEligible = Boolean(preflight?.rebar?.eligible);
+    renderBridgeModal();
+  };
+
+  $('btnBridgeRecheck').addEventListener('click', async () => {
+    const btn = $('btnBridgeRecheck');
+    btn.disabled = true;
+    try {
+      await recheckBridgePreflight();
+    } catch {} finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('btnBridgeRecheckRebar').addEventListener('click', async () => {
+    const btn = $('btnBridgeRecheckRebar');
+    btn.disabled = true;
+    try {
+      await recheckBridgePreflight();
+    } catch {} finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('btnBridgeAutoRebar').addEventListener('click', async () => {
+    const btn = $('btnBridgeAutoRebar');
+    btn.disabled = true;
+    try {
+      await invoke('auto_enable_rebar');
+      await recheckBridgePreflight();
+    } catch {} finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('btnBridgeDevSettings').addEventListener('click', () => {
+    void invoke('open_dev_settings').catch(() => {});
+  });
+
+  $('btnBridgeStay').addEventListener('click', () => handleBridgeStay());
+  $('bridgeUpgradeModal').addEventListener('cancel', (e) => {
+    e.preventDefault();
+    handleBridgeStay();
+  });
+  $('btnBridgeAccept').addEventListener('click', () => {
+    if (state.bridgeSecondsLeft > 0 || !state.bridgePreflight?.spaceOk) {
+      return;
+    }
+    clearBridgeCountdown();
+    state.bridgeAccepted = true;
+    state.bridgeDeclined = false;
+    const dialog = $('bridgeUpgradeModal');
+    if (dialog.open) dialog.close();
+    void installPortStep();
+  });
 
   $('btnCloseSetup').addEventListener('click', async () => {
     const btn = $('btnCloseSetup');
     btn.disabled = true;
     audioCtrl.stopAll(150);
-    try {
-      await invoke('finalize_port_config', {
-        language: state.lang,
-        gamePath: state.selectedGameDir,
-        launchNow: false,
-        portDir: state.selectedPortDir,
-      });
-    } catch {}
+    if (!state.bridgeDeclined || state.portInstalled) {
+      try {
+        await invoke('finalize_port_config', {
+          language: state.lang,
+          gamePath: state.selectedGameDir,
+          launchNow: false,
+          portDir: state.selectedPortDir,
+        });
+      } catch {}
+    }
     await getCurrentWindow().close();
   });
 
@@ -811,6 +1232,7 @@ function wireEvents() {
         gamePath: state.selectedGameDir,
         launchNow: true,
         portDir: state.selectedPortDir,
+        preserveExistingConfig: Boolean(state.bridgeDeclined && !state.portInstalled),
       });
       await getCurrentWindow().close();
     } catch (err) {
@@ -889,7 +1311,8 @@ async function init() {
     $('versionPill').textContent = `v${state.wizard.setupVersion}`;
   }
   state.selectedGameDir = state.wizard?.defaultGameDataDir || '';
-  state.selectedPortDir = state.wizard?.defaultPortDir || '';
+  state.selectedPortDir = state.wizard?.detectedPortDir || state.wizard?.defaultPortDir || '';
+  state.hasExistingGameFiles = Boolean(state.wizard?.hasExistingGameFiles);
 
   applyTranslations();
   wireEvents();

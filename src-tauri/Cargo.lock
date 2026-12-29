@@ -712,9 +712,10 @@ dependencies = [
 
 [[package]]
 name = "dukkan-setup"
-version = "2.4.3"
+version = "2.5.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "futures-util",
  "hex",
  "reqwest 0.12.28",

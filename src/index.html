@@ -12,7 +12,7 @@
         <div class="titlebar-left" data-tauri-drag-region>
           <img class="titlebar-logo" src="assets/logo.png" alt="" aria-hidden="true" />
           <span class="titlebar-title" data-tauri-drag-region>DukkanGames Setup</span>
-          <span class="version-pill" id="versionPill">v2.4.3</span>
+          <span class="version-pill" id="versionPill">v2.5.0</span>
         </div>
         <div class="titlebar-actions">
           <button type="button" class="pill-btn" id="btnSetupUpdate" hidden>
@@ -41,10 +41,10 @@
       <div class="studio-shell">
         <aside class="showcase-rail">
           <div class="art-card">
-            <img class="art-card-img" src="assets/gta-vi-hero.webp" alt="Grand Theft Auto VI" />
+            <img class="art-card-img" src="assets/gta-vi-hero.webp" alt="Grand Theft Auto 6" />
             <div class="art-card-shade"></div>
             <div class="art-card-copy">
-              <span class="vice-chip" id="txtShowcaseChip">GRAND THEFT AUTO VI · PC</span>
+              <span class="vice-chip" id="txtShowcaseChip">GRAND THEFT AUTO 6 · PC</span>
               <strong class="art-title" id="txtShowcaseTitle">Ready in 5 Quick Steps</strong>
             </div>
           </div>
@@ -81,7 +81,7 @@
             <div class="pane-head">
               <span class="kicker" id="s1Kicker">WELCOME TO DUKKAN GAMES</span>
               <h1 id="s1Title">Choose Your Language</h1>
-              <p class="lead" id="s1Lead">Fast, automatic GTA VI PC installation — no complicated steps.</p>
+              <p class="lead" id="s1Lead">Fast, automatic GTA 6 PC installation — no complicated steps.</p>
             </div>
             <div class="lang-cards">
               <button type="button" class="choice-card" id="cardEn" data-lang="en">
@@ -200,6 +200,7 @@
 
               <div class="dl-actions">
                 <button type="button" class="btn btn-primary btn-lg" id="btnStartDownload">Download Game</button>
+                <button type="button" class="btn btn-ghost" id="btnVerifyExisting" hidden>Verify Existing Files</button>
                 <button type="button" class="btn btn-ghost" id="btnPauseDownload" hidden>Pause</button>
                 <button type="button" class="btn btn-warning" id="btnRepairFiles" hidden>Repair Files</button>
               </div>
@@ -258,6 +259,64 @@
         </main>
       </div>
     </div>
+
+    <dialog id="bridgeUpgradeModal" class="bridge-dialog" aria-labelledby="bridgeModalTitle" closedby="none">
+      <div class="bridge-dialog-inner">
+        <div class="bridge-dialog-head">
+          <span class="kicker" id="bridgeModalKicker">ENGINE UPGRADE NOTICE</span>
+          <h1 id="bridgeModalTitle">Upgrade DukkanGames Port</h1>
+          <p class="lead" id="bridgeModalSub"></p>
+        </div>
+
+        <div class="bridge-dialog-body" id="bridgeDialogBody">
+          <div class="bridge-notice-box">
+            <strong id="bridgeShaderWarnTitle">30–60 Minute Shader Rebuild Required</strong>
+            <p id="bridgeShaderWarnBody"></p>
+          </div>
+
+          <div class="bridge-grid-two">
+            <div class="bridge-panel">
+              <strong class="bridge-panel-title" id="bridgeFeaturesTitle">What’s New in v1</strong>
+              <ul class="bridge-feature-list">
+                <li id="bridgeFeaturePerf">Better Performance</li>
+                <li id="bridgeFeatureVisuals">Better Visuals</li>
+              </ul>
+            </div>
+            <div class="bridge-panel safe">
+              <strong class="bridge-panel-title" id="bridgeSafeTitle">Saves &amp; Rollback Protected</strong>
+              <p class="bridge-safe-copy" id="bridgeSafeAssurance"></p>
+            </div>
+          </div>
+
+          <div class="bridge-rebar-box" id="bridgeRebarBox">
+            <div class="bridge-rebar-head">
+              <strong id="bridgeRebarTitle">Engine Compatibility</strong>
+              <div class="bridge-rebar-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="btnBridgeAutoRebar" hidden>Auto-Enable Dev Mode</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnBridgeDevSettings" hidden>Open Dev Settings</button>
+                <button type="button" class="link-subtle" id="btnBridgeRecheckRebar">Recheck</button>
+              </div>
+            </div>
+            <p class="bridge-rebar-body" id="bridgeRebarBody"></p>
+            <ol class="bridge-rebar-steps" id="bridgeRebarSteps" hidden></ol>
+          </div>
+
+          <div class="bridge-space-card" id="bridgeSpaceCard">
+            <div class="bridge-space-top">
+              <strong id="bridgeSpaceLabel">v1 Shader &amp; Native Disk Space Check</strong>
+              <button type="button" class="link-subtle" id="btnBridgeRecheck">Recheck Space</button>
+            </div>
+            <p class="bridge-space-detail" id="bridgeSpaceDetail"></p>
+            <div class="bridge-space-drives" id="bridgeSpaceDrives"></div>
+          </div>
+        </div>
+
+        <div class="bridge-dialog-actions">
+          <button type="button" class="btn btn-ghost" id="btnBridgeStay" autofocus>Stay on Current Version</button>
+          <button type="button" class="btn btn-launch" id="btnBridgeAccept" disabled>Please read notice (5s)…</button>
+        </div>
+      </div>
+    </dialog>
 
     <script type="module" src="app.js"></script>
   </body>

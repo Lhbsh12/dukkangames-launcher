@@ -6,8 +6,8 @@ use dukkan_setup::{
     DownloaderRuntimeState, ExistingFolderResult, InitialWizardState, ManifestPreview,
     activation::{
         ActivationReceipt, ActivationResult, DEFAULT_API_BASE, activate_code_with_api,
-        default_activation_cache_path, default_port_receipt_path, load_verified_cdn_receipt,
-        sync_receipt_to_port_cache,
+        default_activation_cache_path, default_port_receipt_path,
+        load_verified_cdn_receipt_with_fallbacks, sync_receipt_to_port_cache,
     },
     build_initial_wizard_state, evaluate_existing_folder,
     fingerprint::collect_fingerprint,
@@ -18,18 +18,22 @@ use dukkan_setup::{
         import_offline_bundle_with_progress, verify_and_repair,
     },
     installer::{
-        DEFAULT_PORT_REPO, DEFAULT_SETUP_REPO, PORT_RELEASE_PUBLIC_KEY, PortInstallResult,
-        SETUP_LATEST_DOWNLOAD_URL, SETUP_VERSION, SetupSelfUpdateInfo, check_min_client_version,
+        BridgeUpgradePreflight, DEFAULT_PORT_REPO, DEFAULT_SETUP_REPO, PORT_RELEASE_PUBLIC_KEY,
+        PortInstallOptions, PortInstallResult, SETUP_LATEST_DOWNLOAD_URL, SETUP_VERSION,
+        SetupSelfUpdateInfo, check_min_client_version,
         check_setup_update as check_setup_update_inner, cleanup_old_setup_binary,
         default_port_config_path, default_port_install_dir, detect_installed_port,
-        install_setup_update as install_setup_update_inner, install_verified_port,
-        load_saved_port_config_primary, port_tag_meets_minimum, save_port_config,
-        save_port_config_full, write_port_portable_launcher_config,
+        discover_existing_port_dir,
+        inspect_port_bridge_upgrade as inspect_port_bridge_upgrade_inner,
+        install_setup_update as install_setup_update_inner, install_verified_port_with_options,
+        load_saved_port_config_primary, prepare_port_launch_config, save_port_config,
+        save_port_config_full, validate_installed_port_minimum,
     },
     preflight::{
-        CheckItem, DriveInfo, OsSystemProvider, PreflightReport, VcppInstallResult,
-        collect_os_gpu_summary, derive_gta6_layout, download_and_install_vcpp,
-        list_fixed_drives, run_preflight_checks,
+        CheckItem, DriveInfo, OsSystemProvider, PreflightReport, RebarStatus, VcppInstallResult,
+        collect_os_gpu_summary, derive_gta6_layout, detect_rebar_status,
+        download_and_install_vcpp, list_fixed_drives, open_windows_developer_settings,
+        run_enable_dev_mode_elevated, run_preflight_checks,
     },
 };
 use tauri::{AppHandle, Emitter, State};
@@ -44,10 +48,15 @@ fn require_non_empty_trimmed(raw: &str, label: &str) -> Result<String, String> {
 }
 
 fn load_current_machine_receipt() -> Option<ActivationReceipt> {
+    let mut extra_receipts = Vec::new();
+    if let Some(port_dir) = discover_existing_port_dir(None) {
+        extra_receipts.push(port_dir.join("activation-receipt.json"));
+    }
     collect_fingerprint().ok().and_then(|fp| {
-        load_verified_cdn_receipt(
+        load_verified_cdn_receipt_with_fallbacks(
             &default_activation_cache_path(),
             &default_port_receipt_path(),
+            &extra_receipts,
             &fp.machine_hash,
             DEFAULT_PORT_REPO,
         )
@@ -67,11 +76,27 @@ fn list_drives(required_bytes: Option<u64>) -> Vec<DriveInfo> {
 #[tauri::command]
 fn derive_target_layout(selected_path: String) -> serde_json::Value {
     let (gta_root, game_dir, port_dir) = derive_gta6_layout(&selected_path);
+    let has_existing_game_files = std::path::Path::new(&game_dir)
+        .join("game_scarlett_master.exe")
+        .is_file();
     serde_json::json!({
         "gtaRoot": gta_root,
         "gameDir": game_dir,
         "portDir": port_dir,
+        "hasExistingGameFiles": has_existing_game_files,
     })
+}
+
+#[tauri::command]
+fn inspect_port_bridge_upgrade(
+    port_dir: String,
+    target_version_hint: Option<String>,
+) -> Result<BridgeUpgradePreflight, String> {
+    let trimmed = require_non_empty_trimmed(&port_dir, "DukkanGames Port install folder")?;
+    Ok(inspect_port_bridge_upgrade_inner(
+        std::path::Path::new(&trimmed),
+        target_version_hint.as_deref(),
+    ))
 }
 
 #[tauri::command]
@@ -270,6 +295,30 @@ async fn install_vcpp_runtime() -> Result<VcppInstallResult, String> {
 }
 
 #[tauri::command]
+fn check_rebar_status() -> RebarStatus {
+    detect_rebar_status()
+}
+
+#[tauri::command]
+async fn auto_enable_rebar() -> Result<RebarStatus, String> {
+    tokio::task::spawn_blocking(|| {
+        let initial = detect_rebar_status();
+        if !initial.eligible && initial.needs_dev_mode && !initial.dev_mode_enabled {
+            let _ = run_enable_dev_mode_elevated();
+        }
+        detect_rebar_status()
+    })
+    .await
+    .map_err(|e| format!("ReBAR helper failed: {e}"))
+}
+
+#[tauri::command]
+fn open_dev_settings() -> Result<(), String> {
+    open_windows_developer_settings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn install_port(
     app: AppHandle,
     state: State<'_, DownloaderRuntimeState>,
@@ -279,6 +328,7 @@ async fn install_port(
     language: String,
     game_path: Option<String>,
     create_shortcuts: bool,
+    prefer_v1: Option<bool>,
 ) -> Result<PortInstallResult, String> {
     let repo_name = repo
         .filter(|s| !s.trim().is_empty())
@@ -294,7 +344,8 @@ async fn install_port(
     let install_path = PathBuf::from(&install_trimmed);
     let cfg_path = default_port_config_path();
     let app_clone = app.clone();
-    let installed = install_verified_port(
+    let want_v1 = prefer_v1.unwrap_or_else(|| detect_rebar_status().eligible);
+    let installed = install_verified_port_with_options(
         &state.client,
         "https://api.github.com",
         &repo_name,
@@ -304,20 +355,24 @@ async fn install_port(
         game_path.as_deref(),
         PORT_RELEASE_PUBLIC_KEY,
         create_shortcuts,
+        PortInstallOptions {
+            prefer_v1: Some(want_v1),
+            enforce_rebar_for_v1_upgrade: true,
+            rebar_override: None,
+            min_port_version: min_port_version.clone(),
+        },
         move |evt| {
             let _ = app_clone.emit("port-install-progress", evt);
         },
     )
     .await
     .map_err(|e| e.to_string())?;
-    if let Some(min_ver) = min_port_version.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(false) = port_tag_meets_minimum(&installed.version, min_ver)
-    {
-        return Err(format!(
-            "Latest published DukkanGames Port release {} is still below minimum supported version {}. Please retry in a few minutes.",
-            installed.version, min_ver
-        ));
-    }
+    let installed_is_v1 = !installed
+        .version
+        .trim_start_matches(['v', 'V'])
+        .starts_with("0.");
+    validate_installed_port_minimum(&installed.version, min_port_version.as_deref(), installed_is_v1)
+        .map_err(|e| e.to_string())?;
     if let Some(receipt) = load_current_machine_receipt() {
         let _ = sync_receipt_to_port_cache(&receipt);
     }
@@ -553,14 +608,13 @@ fn finalize_port_config(
     game_path: String,
     launch_now: bool,
     port_dir: Option<String>,
+    preserve_existing_config: Option<bool>,
 ) -> Result<(), String> {
     let gpath = if game_path.trim().is_empty() {
         None
     } else {
         Some(game_path.trim())
     };
-    save_port_config(&default_port_config_path(), Some(&language), gpath)
-        .map_err(|e| e.to_string())?;
     if let Some(receipt) = load_current_machine_receipt() {
         let _ = sync_receipt_to_port_cache(&receipt);
     }
@@ -570,18 +624,21 @@ fn finalize_port_config(
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(default_port_install_dir);
-        let _ = write_port_portable_launcher_config(&dir, gpath);
-        let Some(candidate) = detect_installed_port(&dir) else {
-            return Err(if language.eq_ignore_ascii_case("ar") {
-                "لم يتم العثور على مشغّل دكّان الألعاب بورت في مجلد التثبيت. ارجع للخطوة 5 لإعادة التثبيت.".to_owned()
-            } else {
-                "DukkanGames Port launcher was not found in the install folder. Re-run Step 5 first.".to_owned()
-            });
-        };
+        let candidate = prepare_port_launch_config(
+            &default_port_config_path(),
+            &dir,
+            &language,
+            gpath,
+            preserve_existing_config.unwrap_or(false),
+        )
+        .map_err(|e| e.to_string())?;
         std::process::Command::new(&candidate)
             .current_dir(&dir)
             .spawn()
             .map_err(|e| format!("Failed launching {}: {e}", candidate.display()))?;
+    } else {
+        save_port_config(&default_port_config_path(), Some(&language), gpath)
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -690,6 +747,7 @@ fn main() {
             get_initial_state,
             list_drives,
             derive_target_layout,
+            inspect_port_bridge_upgrade,
             get_audio_muted,
             set_audio_muted,
             set_webview_zoom,
@@ -700,6 +758,9 @@ fn main() {
             fetch_manifest_info,
             run_preflight,
             install_vcpp_runtime,
+            check_rebar_status,
+            auto_enable_rebar,
+            open_dev_settings,
             install_port,
             check_port_installed,
             start_game_download,

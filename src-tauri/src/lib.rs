@@ -20,7 +20,7 @@ use serde::Serialize;
 use crate::{
     activation::{
         DEFAULT_API_BASE, default_activation_cache_path, default_port_receipt_path,
-        resolve_verified_activation,
+        resolve_verified_activation_with_fallbacks,
     },
     fingerprint::collect_fingerprint,
     gamedownloader::{
@@ -30,8 +30,8 @@ use crate::{
     },
     installer::{
         DEFAULT_PORT_REPO, SETUP_VERSION, default_game_data_dir, default_port_config_path,
-        default_port_install_dir, detect_installed_port, load_saved_port_config_primary,
-        save_port_config,
+        default_port_install_dir, detect_installed_port, discover_existing_port_dir,
+        load_saved_port_config_primary, save_port_config,
     },
     preflight::{FilesystemChecker, derive_gta6_layout, is_fat32_or_fat, list_fixed_drives},
 };
@@ -127,7 +127,9 @@ pub struct InitialWizardState {
     pub default_api_base: String,
     pub default_port_repo: String,
     pub default_port_dir: String,
+    pub detected_port_dir: Option<String>,
     pub is_port_installed: bool,
+    pub has_existing_game_files: bool,
     pub default_game_data_dir: String,
     pub default_manifest_url: String,
     pub has_cached_activation: bool,
@@ -408,9 +410,25 @@ where
 pub fn detect_windows_locale() -> String {
     use windows::{
         Win32::Foundation::ERROR_SUCCESS,
-        Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW},
+        Win32::Globalization::GetUserDefaultUILanguage,
+        Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+            RegQueryValueExW,
+        },
         core::w,
     };
+
+    // Prefer the Windows UI display language: Arabic Windows -> "ar", everything else -> "en".
+    let ui_lang = unsafe { GetUserDefaultUILanguage() };
+    if ui_lang != 0 {
+        let primary_lang = ui_lang & 0x03FF;
+        // 0x01 == LANG_ARABIC
+        return if primary_lang == 0x01 {
+            "ar".to_owned()
+        } else {
+            "en".to_owned()
+        };
+    }
 
     unsafe {
         let mut hkey = HKEY::default();
@@ -512,18 +530,29 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
         default_drive_game,
     );
     let (_, _, computed_port_dir) = derive_gta6_layout(&initial_game_data_dir.to_string_lossy());
-    let port_dir = if !computed_port_dir.is_empty() {
+    let fallback_port_dir = if !computed_port_dir.is_empty() {
         PathBuf::from(computed_port_dir)
     } else {
         default_drive_port
     };
+    let discovered_port = discover_existing_port_dir(Some(&initial_game_data_dir));
+    let detected_port_dir = discovered_port
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let port_dir = discovered_port.clone().unwrap_or(fallback_port_dir);
+
+    let mut extra_receipts = Vec::new();
+    if let Some(ref p) = discovered_port {
+        extra_receipts.push(p.join("activation-receipt.json"));
+    }
 
     let (cached, legacy_prefix) = collect_fingerprint()
         .ok()
         .map(|fp| {
-            resolve_verified_activation(
+            resolve_verified_activation_with_fallbacks(
                 &default_activation_cache_path(),
                 &default_port_receipt_path(),
+                &extra_receipts,
                 &fp.machine_hash,
                 DEFAULT_PORT_REPO,
             )
@@ -531,7 +560,8 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
         .unwrap_or((None, None));
 
     let offline_bundle = detect_offline_bundle(&exe_directory(), MANIFEST_PUBLIC_KEY);
-    let is_port_installed = detect_installed_port(&port_dir).is_some();
+    let is_port_installed = discovered_port.is_some() || detect_installed_port(&port_dir).is_some();
+    let has_existing_game_files = initial_game_data_dir.join("game_scarlett_master.exe").is_file();
 
     InitialWizardState {
         detected_locale,
@@ -540,7 +570,9 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
         default_api_base: DEFAULT_API_BASE.to_owned(),
         default_port_repo: DEFAULT_PORT_REPO.to_owned(),
         default_port_dir: port_dir.to_string_lossy().into_owned(),
+        detected_port_dir,
         is_port_installed,
+        has_existing_game_files,
         default_game_data_dir: initial_game_data_dir.to_string_lossy().into_owned(),
         default_manifest_url: "https://cdn.dukkangames.com/data/data-manifest.json".to_owned(),
         has_cached_activation: cached.is_some(),

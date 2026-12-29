@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.0
+
+- Upgraded the Setup Wizard for **DukkanGames Port v1.0 Single-Package Dual-Engine** (Direct Native Engine + Classic Compatibility Engine): fresh installs now resolve and verify `v1.0.0-dukkangames.1` automatically with Ed25519 signature verification and materialize `DukkanGamesClassic.exe` cleanly.
+- Embedded standalone **Agility SDK 620 GPU probe** (`dukkan-gpu-probe.exe.zlib` + `d3d12core.dll.zlib`) for preflight ReBAR / GPU upload capability detection and safe upgrade preflight checks with zero BIOS/VBIOS nag copy.
+- Refreshed Light-Green Studio EN/AR RTL UI with updated DukkanGames branding icons and default-ON dual Desktop & Start Menu shortcuts (`Grand Theft Auto 6.lnk --quick-play` with `game-icon.ico` + `DukkanGames Port.lnk`).
+- Hardened CI release workflow with Ed25519 post-sign verification and published-release overwrite protection.
+
 ## 2.4.3
 
 - Stabilize R2 edge download throughput and prevent endless slow-chunk reconnect loops: align chunk size to Cloudflare Edge 16 MiB cache blocks (`16 MiB` chunks), tune parallel HTTP/1.1 connections to `8` streams with a `128 KiB/s` slow-chunk floor, and add per-host slow-fallback mode (`180s` cooldown after 2 slow events, `max_slow_swaps = 1`) so genuinely slow or throttled connections finish smoothly without repeatedly aborting active transfers.

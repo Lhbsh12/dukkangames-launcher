@@ -22,10 +22,10 @@ use dukkan_setup::{
         sha256_file_hex_async_cancellable, verify_and_repair,
     },
     installer::{
-        MAX_CHECKSUMS_BYTES, MAX_SIGNATURE_BYTES, PORT_RELEASE_PUBLIC_KEY, install_verified_port,
-        save_port_config,
+        MAX_CHECKSUMS_BYTES, MAX_SIGNATURE_BYTES, PORT_RELEASE_PUBLIC_KEY, PortInstallOptions,
+        install_verified_port, install_verified_port_with_options, save_port_config,
     },
-    preflight::{DiskSpaceProvider, FilesystemChecker},
+    preflight::{DiskSpaceProvider, FilesystemChecker, RebarProbe, classify_rebar_status},
     resolve_initial_locale_and_game_dir,
     telemetry::{TelemetryReport, send_telemetry},
 };
@@ -2573,4 +2573,289 @@ async fn slow_multi_chunk_enters_host_fallback_without_repeating_aborts() {
     assert_eq!(defaults.chunk_size, 16 * 1024 * 1024);
     assert_eq!(defaults.max_concurrency, 8);
     assert_eq!(defaults.slow_chunk_min_bps, 128 * 1024);
+}
+
+#[tokio::test]
+async fn smart_port_release_selects_v1_or_compat_and_enforces_rebar_bridge_gate() {
+    let kp = TestKeypair::generate();
+    let make_zip = |port_bytes: &[u8], changelog: &str, include_native: bool| -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("DukkanGamesPort.exe", opts).unwrap();
+            zw.write_all(port_bytes).unwrap();
+            zw.start_file("DukkanGamesEngine.exe", opts).unwrap();
+            zw.write_all(b"MZ-engine").unwrap();
+            zw.start_file("CHANGELOG.md", opts).unwrap();
+            zw.write_all(changelog.as_bytes()).unwrap();
+            if include_native {
+                zw.start_file("native/tequila_native.dll", opts).unwrap();
+                zw.write_all(b"native-v1").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    };
+
+    let zip_v1 = make_zip(b"MZ-port-v1", "## 1.0.0-dukkangames.1\n", true);
+    let zip_084 = make_zip(b"MZ-port-084", "## 0.8.4-dukkangames.3\n", false);
+    let sums_v1 = format!(
+        "# DukkanGames Port Lhbsh12/dukkangames-port v1.0.0-dukkangames.1\n{}  dukkangames-port-win64.zip\n",
+        sha256_hex(&zip_v1)
+    )
+    .into_bytes();
+    let sig_v1 = kp.sign_bytes_hex(&sums_v1);
+    let sums_084 = format!(
+        "# DukkanGames Port Lhbsh12/dukkangames-port v0.8.4-dukkangames.3\n{}  dukkangames-port-win64.zip\n",
+        sha256_hex(&zip_084)
+    )
+    .into_bytes();
+    let sig_084 = kp.sign_bytes_hex(&sums_084);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let releases_json = serde_json::json!([
+        {
+            "tag_name": "v0.8.4-dukkangames.3",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                { "name": "dukkangames-port-win64.zip", "browser_download_url": format!("{base}/dl/084/zip"), "size": zip_084.len() },
+                { "name": "SHA256SUMS.txt", "browser_download_url": format!("{base}/dl/084/sums"), "size": sums_084.len() },
+                { "name": "SHA256SUMS.txt.sig", "browser_download_url": format!("{base}/dl/084/sig"), "size": sig_084.len() }
+            ]
+        },
+        {
+            "tag_name": "v1.0.0-dukkangames.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                { "name": "dukkangames-port-win64.zip", "browser_download_url": format!("{base}/dl/v1/zip"), "size": zip_v1.len() },
+                { "name": "SHA256SUMS.txt", "browser_download_url": format!("{base}/dl/v1/sums"), "size": sums_v1.len() },
+                { "name": "SHA256SUMS.txt.sig", "browser_download_url": format!("{base}/dl/v1/sig"), "size": sig_v1.len() }
+            ]
+        }
+    ]);
+    let latest_json = releases_json[0].clone();
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/repos/Lhbsh12/dukkangames-port/releases?per_page=30".to_owned(),
+        serde_json::to_vec(&releases_json).unwrap(),
+    );
+    routes.insert(
+        "/repos/Lhbsh12/dukkangames-port/releases/latest".to_owned(),
+        serde_json::to_vec(&latest_json).unwrap(),
+    );
+    routes.insert("/dl/v1/zip".to_owned(), zip_v1);
+    routes.insert("/dl/v1/sums".to_owned(), sums_v1);
+    routes.insert("/dl/v1/sig".to_owned(), sig_v1);
+    routes.insert("/dl/084/zip".to_owned(), zip_084);
+    routes.insert("/dl/084/sums".to_owned(), sums_084);
+    routes.insert("/dl/084/sig".to_owned(), sig_084);
+    let routes = Arc::new(routes);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let r = Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let first = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                if let Some(body) = r.get(path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                } else {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let client = Client::new();
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1) Fresh non-ReBAR PC gets v0.8.4-dukkangames.3 compatibility release
+    let compat_dir = temp.path().join("CompatPort");
+    let compat_cfg = temp.path().join("compat-config.json");
+    let res_compat = install_verified_port_with_options(
+        &client,
+        &base,
+        "Lhbsh12/dukkangames-port",
+        &compat_dir,
+        &compat_cfg,
+        "ar",
+        None,
+        &kp.pub_raw,
+        false,
+        PortInstallOptions {
+            prefer_v1: Some(false),
+            enforce_rebar_for_v1_upgrade: true,
+            rebar_override: None,
+            min_port_version: Some("1.0.0".to_owned()),
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_compat.version, "v0.8.4-dukkangames.3");
+    assert_eq!(fs::read(compat_dir.join("DukkanGamesPort.exe")).unwrap(), b"MZ-port-084");
+
+    // 2) Upgrading that existing v0.8.4 install to Dual-Engine v1.0 succeeds even when ReBAR is off AND captures rollback snapshot!
+    let blocked_rebar = classify_rebar_status(
+        "NVIDIA GeForce RTX 4070",
+        0x10de,
+        26100,
+        true,
+        RebarProbe::NvapiSmallAperture(256 << 20),
+    );
+    let res_v1_compat = install_verified_port_with_options(
+        &client,
+        &base,
+        "Lhbsh12/dukkangames-port",
+        &compat_dir,
+        &compat_cfg,
+        "ar",
+        None,
+        &kp.pub_raw,
+        false,
+        PortInstallOptions {
+            prefer_v1: Some(true),
+            enforce_rebar_for_v1_upgrade: true,
+            rebar_override: Some(blocked_rebar),
+            min_port_version: Some("1.0.0".to_owned()),
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_v1_compat.version, "v1.0.0-dukkangames.1");
+    assert_eq!(fs::read(compat_dir.join("DukkanGamesPort.exe")).unwrap(), b"MZ-port-v1");
+    assert!(compat_dir.join("previous-update-backup/manifest.json").is_file());
+    assert_eq!(
+        fs::read(compat_dir.join("previous-update-backup/DukkanGamesPort.exe")).unwrap(),
+        b"MZ-port-084"
+    );
+
+    // 3) Re-running with ReBAR ready on Dual-Engine v1.0 also succeeds cleanly and preserves the pre-v1 rollback snapshot.
+    let ready_rebar = classify_rebar_status(
+        "NVIDIA GeForce RTX 4070",
+        0x10de,
+        26100,
+        true,
+        RebarProbe::WindowsGpuUpload,
+    );
+    let res_v1 = install_verified_port_with_options(
+        &client,
+        &base,
+        "Lhbsh12/dukkangames-port",
+        &compat_dir,
+        &compat_cfg,
+        "en",
+        None,
+        &kp.pub_raw,
+        false,
+        PortInstallOptions {
+            prefer_v1: Some(true),
+            enforce_rebar_for_v1_upgrade: true,
+            rebar_override: Some(ready_rebar),
+            min_port_version: Some("1.0.0".to_owned()),
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    srv.abort();
+
+    assert_eq!(res_v1.version, "v1.0.0-dukkangames.1");
+    assert_eq!(fs::read(compat_dir.join("DukkanGamesPort.exe")).unwrap(), b"MZ-port-v1");
+    assert!(compat_dir.join("native/tequila_native.dll").is_file());
+    assert!(compat_dir.join("previous-update-backup/manifest.json").is_file());
+    assert_eq!(
+        fs::read(compat_dir.join("previous-update-backup/DukkanGamesPort.exe")).unwrap(),
+        b"MZ-port-084"
+    );
+}
+
+#[tokio::test]
+async fn prefer_compat_never_silently_installs_v1_from_latest_fallback() {
+    let kp = TestKeypair::generate();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let v1_json = format!(
+        r#"{{"tag_name":"v1.0.0-dukkangames.1","draft":false,"prerelease":false,"assets":[{{"name":"dukkangames-port-win64.zip","browser_download_url":"{base}/dl/v1.zip","size":10}},{{"name":"SHA256SUMS.txt","browser_download_url":"{base}/dl/v1.sums","size":10}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"{base}/dl/v1.sig","size":10}}]}}"#
+    );
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let latest_body = v1_json.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                if path.starts_with("/repos/Lhbsh12/dukkangames-port/releases/latest") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        latest_body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(latest_body.as_bytes()).await;
+                } else if path.starts_with("/repos/Lhbsh12/dukkangames-port/releases") {
+                    let body = format!("[{latest_body}]");
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(body.as_bytes()).await;
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                }
+            });
+        }
+    });
+
+    let client = Client::new();
+    let temp = tempfile::tempdir().unwrap();
+    let err = install_verified_port_with_options(
+        &client,
+        &base,
+        "Lhbsh12/dukkangames-port",
+        &temp.path().join("CompatOnly"),
+        &temp.path().join("cfg.json"),
+        "en",
+        None,
+        &kp.pub_raw,
+        false,
+        PortInstallOptions {
+            prefer_v1: Some(false),
+            enforce_rebar_for_v1_upgrade: true,
+            rebar_override: None,
+            min_port_version: Some("1.0.0".to_owned()),
+        },
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    srv.abort();
+    assert!(
+        err.to_string().contains("Compatibility Edition"),
+        "expected compatibility refusal, got: {err}"
+    );
+    assert!(!temp.path().join("CompatOnly/DukkanGamesPort.exe").exists());
 }

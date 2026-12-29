@@ -93,25 +93,57 @@ jobs:
             $cargoMatch = [regex]::Match((Get-Content 'src-tauri/Cargo.toml' -Raw), '(?m)^version\s*=\s*"([^"]+)"')
             if ($cargoMatch.Success) { $cargoVersion = "v$($cargoMatch.Groups[1].Value)" }
           }
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } elseif ($cargoVersion) { $cargoVersion } else { 'v2.4.0' }
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } elseif ($cargoVersion) { $cargoVersion } else { throw 'Could not determine version tag from GITHUB_REF_NAME or src-tauri/Cargo.toml' }
           $manifest = "# DukkanGames Launcher $($env:GITHUB_REPOSITORY) $tag`n$hash  DukkanGamesLauncher.exe`n"
           [IO.File]::WriteAllText((Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'), $manifest, [Text.UTF8Encoding]::new($false))
           if ($env:RELEASE_SIGNING_PRIVATE_KEY) {
             node -e "
               import('node:fs').then(({readFileSync, writeFileSync}) =>
-                import('node:crypto').then(({createPrivateKey, sign}) => {
+                import('node:crypto').then(({createPrivateKey, createPublicKey, sign, verify}) => {
+                  const sums = readFileSync('dist/SHA256SUMS.txt');
                   const key = createPrivateKey(process.env.RELEASE_SIGNING_PRIVATE_KEY);
-                  const sig = sign(null, readFileSync('dist/SHA256SUMS.txt'), key).toString('hex');
-                  writeFileSync('dist/SHA256SUMS.txt.sig', sig + '\n', 'utf8');
+                  const sigHex = sign(null, sums, key).toString('hex');
+                  writeFileSync('dist/SHA256SUMS.txt.sig', sigHex + '\n', 'utf8');
+                  const pub = createPublicKey({
+                    key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), readFileSync('src-tauri/keys/dukkan-port-release.pub')]),
+                    format: 'der',
+                    type: 'spki',
+                  });
+                  if (!verify(null, sums, pub, Buffer.from(sigHex, 'hex'))) {
+                    console.error('Post-sign Ed25519 verification failed against src-tauri/keys/dukkan-port-release.pub');
+                    process.exit(1);
+                  }
                 })
               );
             "
+            if ($LASTEXITCODE -ne 0) { throw 'Ed25519 signing/verification failed' }
+          } elseif ($env:GITHUB_REF -like 'refs/tags/v*') {
+            throw 'RELEASE_SIGNING_PRIVATE_KEY secret is required for tagged release builds.'
           }
 
-      - name: Publish Release artifacts on tag
+      - name: Check if release tag is already published
+        id: check_release
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $raw = & gh release view "${{ github.ref_name }}" -R "${{ github.repository }}" --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0 -and $raw) {
+            $obj = $raw | ConvertFrom-Json
+            if (-not $obj.isDraft) {
+              Write-Host "Release ${{ github.ref_name }} is already published; skipping CI artifact overwrite."
+              "skip=true" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+          }
+          "skip=false" >> $env:GITHUB_OUTPUT
+
+      - name: Publish Release artifacts on tag
+        if: startsWith(github.ref, 'refs/tags/v') && steps.check_release.outputs.skip != 'true'
         uses: softprops/action-gh-release@v3
         with:
+          draft: true
           files: |
             dist/DukkanGamesLauncher.exe
             dist/SHA256SUMS.txt

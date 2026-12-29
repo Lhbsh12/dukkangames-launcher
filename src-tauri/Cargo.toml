@@ -1,6 +1,6 @@
 [package]
 name = "dukkan-setup"
-version = "2.4.3"
+version = "2.5.0"
 edition = "2024"
 description = "DukkanGames Launcher bilingual Windows wizard and hardened game-data downloader"
 license = "MIT"
@@ -22,6 +22,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow = "1"
+flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -40,16 +41,25 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
 windows = { version = "0.61", features = [
   "Wdk_System_SystemServices",
   "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D12",
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Storage_FileSystem",
+  "Win32_System_Com",
   "Win32_System_DataExchange",
+  "Win32_System_Environment",
   "Win32_System_IO",
   "Win32_System_Ioctl",
+  "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]
