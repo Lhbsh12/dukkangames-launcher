@@ -1,16 +1,15 @@
 :root {
-  --bg: #04120b;
-  --surface: #071d12;
-  --glass: rgba(8, 28, 18, 0.86);
-  --glass-hi: rgba(12, 42, 26, 0.94);
-  --border: rgba(110, 231, 183, 0.28);
-  --green: #4ade80;
-  --mint: #86efac;
-  --emerald: #16a34a;
-  --ink-dark: #032110;
-  --fg: #f0fdf4;
-  --muted: #9fd3b3;
-  --ok: #4ade80;
+  --bg: #050914;
+  --navy: #0a1222;
+  --glass: rgba(11, 19, 36, 0.84);
+  --glass-hi: rgba(16, 28, 52, 0.92);
+  --border: rgba(114, 166, 255, 0.22);
+  --pink: #ff5ea8;
+  --cyan: #36d6ff;
+  --blue: #1f65f2;
+  --fg: #f4f7ff;
+  --muted: #9eb3d6;
+  --ok: #38e59d;
   --warn: #fbbf24;
   --bad: #ff6b81;
   --font: "Cairo", "Segoe UI Variable Text", "Segoe UI", Tahoma, system-ui, sans-serif;
@@ -47,15 +46,15 @@ body {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  border: 1px solid rgba(110, 231, 183, 0.34);
+  border: 1px solid rgba(114, 166, 255, 0.24);
   background:
-    radial-gradient(ellipse at 80% 10%, rgba(134, 239, 172, 0.18), transparent 46%),
-    radial-gradient(ellipse at 20% 95%, rgba(74, 222, 128, 0.14), transparent 50%),
-    linear-gradient(180deg, rgba(4, 20, 12, 0.88) 0%, rgba(4, 18, 11, 0.97) 100%),
+    radial-gradient(ellipse at 78% 12%, rgba(255, 94, 168, 0.14), transparent 46%),
+    radial-gradient(ellipse at 25% 95%, rgba(54, 214, 255, 0.12), transparent 50%),
+    linear-gradient(180deg, rgba(6, 11, 22, 0.86) 0%, rgba(5, 9, 20, 0.96) 100%),
     url("../assets/gta-vi-hero.webp") center 22% / cover no-repeat;
 }
 
-/* DukkanGames Setup Light-Green Studio Top Bar */
+/* Custom Dukkan Dark-Navy Top Bar */
 .titlebar {
   height: 40px;
   flex: 0 0 40px;
@@ -63,7 +62,7 @@ body {
   align-items: center;
   justify-content: space-between;
   padding-inline: 12px 0;
-  background: rgba(5, 22, 13, 0.95);
+  background: rgba(8, 14, 28, 0.94);
   border-bottom: 1px solid var(--border);
   backdrop-filter: blur(12px);
 }
@@ -90,12 +89,12 @@ body {
 
 .version-pill {
   font-size: 10.5px;
-  font-weight: 800;
-  padding: 1px 8px;
+  font-weight: 700;
+  padding: 1px 7px;
   border-radius: 999px;
-  background: rgba(74, 222, 128, 0.18);
-  border: 1px solid rgba(134, 239, 172, 0.45);
-  color: var(--mint);
+  background: rgba(31, 101, 242, 0.2);
+  border: 1px solid rgba(114, 166, 255, 0.34);
+  color: #a9c7ff;
   direction: ltr;
 }
 
@@ -113,8 +112,8 @@ body {
   padding: 0 9px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: rgba(11, 38, 24, 0.84);
-  color: #dcfce7;
+  background: rgba(16, 28, 52, 0.78);
+  color: #cfe0ff;
   font-family: inherit;
   font-size: 11px;
   font-weight: 700;
@@ -123,8 +122,8 @@ body {
 }
 
 .pill-btn:hover {
-  border-color: rgba(134, 239, 172, 0.72);
-  background: rgba(20, 62, 39, 0.96);
+  border-color: rgba(255, 94, 168, 0.6);
+  background: rgba(26, 44, 78, 0.95);
   color: #ffffff;
 }
 
@@ -140,19 +139,19 @@ body {
   height: 25px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: rgba(11, 38, 24, 0.84);
-  color: #dcfce7;
+  background: rgba(16, 28, 52, 0.78);
+  color: #cfe0ff;
   cursor: pointer;
   transition: border-color 140ms ease, color 140ms ease;
 }
 
 .icon-btn:hover {
-  border-color: var(--mint);
+  border-color: var(--cyan);
   color: #ffffff;
 }
 
 .icon-btn.is-muted {
-  color: #6b9179;
+  color: #6b7d9b;
 }
 
 .icon-btn svg {
@@ -173,7 +172,7 @@ body {
   justify-content: center;
   background: transparent;
   border: 0;
-  color: #b7e2c7;
+  color: #b7c8df;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
 }
@@ -184,7 +183,7 @@ body {
 }
 
 .win-btn:hover {
-  background: rgba(134, 239, 172, 0.12);
+  background: rgba(255, 255, 255, 0.08);
   color: #ffffff;
 }
 
@@ -209,7 +208,7 @@ body {
   flex-direction: column;
   gap: 14px;
   padding: 16px;
-  background: rgba(5, 22, 13, 0.84);
+  background: rgba(7, 13, 27, 0.78);
   border-inline-end: 1px solid var(--border);
   backdrop-filter: blur(12px);
 }
@@ -219,7 +218,7 @@ body {
   height: 174px;
   border-radius: 14px;
   overflow: hidden;
-  border: 1px solid rgba(134, 239, 172, 0.45);
+  border: 1px solid rgba(255, 94, 168, 0.36);
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
 }
 
@@ -234,7 +233,7 @@ body {
 .art-card-shade {
   position: absolute;
   inset: 0;
-  background: linear-gradient(180deg, rgba(4, 18, 11, 0.14) 0%, rgba(4, 18, 11, 0.94) 100%);
+  background: linear-gradient(180deg, rgba(6, 11, 22, 0.12) 0%, rgba(6, 11, 22, 0.94) 100%);
 }
 
 .art-card-copy {
@@ -250,7 +249,7 @@ body {
   font-size: 9.5px;
   font-weight: 800;
   letter-spacing: 0.08em;
-  color: var(--mint);
+  color: var(--cyan);
 }
 
 .art-title {
@@ -289,40 +288,40 @@ body {
   justify-content: center;
   font-size: 11px;
   font-weight: 800;
-  background: rgba(110, 231, 183, 0.12);
-  border: 1px solid rgba(110, 231, 183, 0.28);
+  background: rgba(114, 166, 255, 0.12);
+  border: 1px solid rgba(114, 166, 255, 0.25);
   color: var(--muted);
 }
 
 .rail-step.is-active {
-  background: linear-gradient(90deg, rgba(74, 222, 128, 0.2), rgba(22, 163, 74, 0.14));
-  border-color: rgba(134, 239, 172, 0.55);
+  background: linear-gradient(90deg, rgba(255, 94, 168, 0.16), rgba(31, 101, 242, 0.16));
+  border-color: rgba(255, 94, 168, 0.42);
   color: #ffffff;
 }
 
 .rail-step.is-active .step-dot {
-  background: linear-gradient(135deg, var(--mint), var(--green));
+  background: linear-gradient(135deg, var(--pink), var(--blue));
   border-color: transparent;
-  color: var(--ink-dark);
+  color: #ffffff;
 }
 
 .rail-step.is-done {
-  color: #dcfce7;
+  color: #cbe7ff;
 }
 
 .rail-step.is-done .step-dot {
-  background: rgba(74, 222, 128, 0.22);
-  border-color: rgba(74, 222, 128, 0.55);
-  color: var(--mint);
+  background: rgba(56, 229, 157, 0.2);
+  border-color: rgba(56, 229, 157, 0.5);
+  color: var(--ok);
 }
 
 .rail-guide-link {
   background: none;
   border: 0;
-  color: var(--mint);
+  color: #7ea8eb;
   font-family: inherit;
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
   text-align: start;
   cursor: pointer;
   padding: 2px 4px;
@@ -371,7 +370,7 @@ body {
   font-size: 10.5px;
   font-weight: 800;
   letter-spacing: 0.09em;
-  color: var(--green);
+  color: var(--pink);
 }
 
 .lead {
@@ -419,14 +418,14 @@ body {
 }
 
 .choice-card:hover {
-  border-color: rgba(134, 239, 172, 0.62);
+  border-color: rgba(54, 214, 255, 0.55);
   background: var(--glass-hi);
 }
 
 .choice-card.is-selected {
-  border-color: var(--green);
-  background: linear-gradient(145deg, rgba(74, 222, 128, 0.2), rgba(12, 42, 26, 0.94));
-  box-shadow: 0 0 0 1px rgba(134, 239, 172, 0.45);
+  border-color: var(--pink);
+  background: linear-gradient(145deg, rgba(255, 94, 168, 0.16), rgba(16, 28, 52, 0.92));
+  box-shadow: 0 0 0 1px rgba(255, 94, 168, 0.35);
 }
 
 .choice-top {
@@ -445,8 +444,8 @@ body {
   font-weight: 800;
   padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(74, 222, 128, 0.18);
-  color: var(--mint);
+  background: rgba(54, 214, 255, 0.16);
+  color: var(--cyan);
 }
 
 .choice-card small {
@@ -458,7 +457,7 @@ body {
 .field-label {
   font-size: 12px;
   font-weight: 700;
-  color: #dcfce7;
+  color: #cfe0ff;
 }
 
 .input-row {
@@ -471,8 +470,8 @@ body {
   height: 42px;
   padding: 0 13px;
   border-radius: 10px;
-  border: 1px solid rgba(110, 231, 183, 0.36);
-  background: rgba(4, 16, 10, 0.9);
+  border: 1px solid rgba(114, 166, 255, 0.32);
+  background: rgba(6, 11, 24, 0.88);
   color: #ffffff;
   font-family: "Cascadia Mono", Consolas, monospace;
   font-size: 14px;
@@ -485,8 +484,8 @@ body {
 
 .code-input:focus {
   outline: none;
-  border-color: var(--green);
-  box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.28);
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 2px rgba(54, 214, 255, 0.22);
 }
 
 .btn {
@@ -500,7 +499,7 @@ body {
   border: 1px solid var(--border);
   font-family: inherit;
   font-size: 13px;
-  font-weight: 800;
+  font-weight: 700;
   cursor: pointer;
   transition: all 140ms ease;
 }
@@ -523,40 +522,39 @@ body {
 }
 
 .btn-primary {
-  background: linear-gradient(135deg, #86efac 0%, #4ade80 100%);
-  border-color: rgba(187, 247, 208, 0.72);
-  color: var(--ink-dark);
-  box-shadow: 0 8px 20px rgba(74, 222, 128, 0.26);
+  background: linear-gradient(135deg, #1f65f2 0%, #1749bd 100%);
+  border-color: rgba(114, 166, 255, 0.5);
+  color: #ffffff;
+  box-shadow: 0 8px 20px rgba(31, 101, 242, 0.3);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: linear-gradient(135deg, #bbf7d0 0%, #6ee7b7 100%);
-  border-color: #dcfce7;
+  background: linear-gradient(135deg, #2b73ff 0%, #1d57dd 100%);
+  border-color: var(--cyan);
 }
 
 .btn-launch {
   height: 44px;
   padding: 0 24px;
   font-size: 14px;
-  font-weight: 850;
-  background: linear-gradient(135deg, #bbf7d0 0%, #4ade80 55%, #22c55e 100%);
-  border-color: rgba(220, 252, 231, 0.78);
-  color: var(--ink-dark);
-  box-shadow: 0 10px 26px rgba(74, 222, 128, 0.34);
+  background: linear-gradient(135deg, #ff5ea8 0%, #1f65f2 100%);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: #ffffff;
+  box-shadow: 0 10px 26px rgba(255, 94, 168, 0.32);
 }
 
 .btn-launch:hover:not(:disabled) {
-  filter: brightness(1.06);
+  filter: brightness(1.08);
 }
 
 .btn-ghost {
-  background: rgba(11, 38, 24, 0.82);
-  color: #dcfce7;
+  background: rgba(16, 28, 52, 0.78);
+  color: #dce9ff;
 }
 
 .btn-ghost:hover:not(:disabled) {
-  background: rgba(18, 56, 36, 0.96);
-  border-color: rgba(134, 239, 172, 0.62);
+  background: rgba(24, 42, 76, 0.94);
+  border-color: rgba(114, 166, 255, 0.5);
 }
 
 .btn-warning {
@@ -568,7 +566,7 @@ body {
 .link-subtle {
   background: none;
   border: 0;
-  color: var(--mint);
+  color: var(--cyan);
   font-family: inherit;
   font-size: 11.5px;
   font-weight: 700;
@@ -599,13 +597,13 @@ body {
 }
 
 .btn-buy-step3 {
-  border-color: rgba(74, 222, 128, 0.55);
-  color: var(--mint);
+  border-color: rgba(56, 229, 157, 0.45);
+  color: #a7f3d0;
 }
 
 .btn-buy-step3:hover:not(:disabled) {
-  border-color: #86efac;
-  background: rgba(74, 222, 128, 0.18);
+  border-color: #34d399;
+  background: rgba(16, 185, 129, 0.16);
   color: #ffffff;
 }
 
@@ -640,23 +638,23 @@ body {
 }
 
 .check-pill.ok {
-  border-color: rgba(74, 222, 128, 0.45);
+  border-color: rgba(56, 229, 157, 0.38);
 }
 
 .check-pill.warn {
-  border-color: rgba(251, 191, 36, 0.5);
+  border-color: rgba(251, 191, 36, 0.45);
 }
 
 .check-pill.bad {
-  border-color: rgba(255, 107, 129, 0.55);
+  border-color: rgba(255, 107, 129, 0.5);
 }
 
 .check-pill .pill-action {
   padding: 2px 8px;
   border-radius: 6px;
-  border: 1px solid rgba(134, 239, 172, 0.65);
-  background: rgba(74, 222, 128, 0.22);
-  color: #ecfdf5;
+  border: 1px solid rgba(54, 214, 255, 0.45);
+  background: rgba(54, 214, 255, 0.16);
+  color: #ffffff;
   font-family: inherit;
   font-size: 10.5px;
   font-weight: 700;
@@ -665,8 +663,8 @@ body {
 }
 
 .check-pill .pill-action:hover:not(:disabled) {
-  background: var(--green);
-  color: var(--ink-dark);
+  background: var(--cyan);
+  color: #050914;
 }
 
 .drive-section {
@@ -705,14 +703,14 @@ body {
 }
 
 .drive-card:hover:not(:disabled) {
-  border-color: rgba(134, 239, 172, 0.62);
+  border-color: rgba(54, 214, 255, 0.55);
   background: var(--glass-hi);
 }
 
 .drive-card.is-selected {
-  border-color: var(--green);
-  background: linear-gradient(145deg, rgba(74, 222, 128, 0.18), rgba(12, 42, 26, 0.94));
-  box-shadow: 0 0 0 1px rgba(134, 239, 172, 0.42);
+  border-color: var(--cyan);
+  background: linear-gradient(145deg, rgba(54, 214, 255, 0.14), rgba(16, 28, 52, 0.94));
+  box-shadow: 0 0 0 1px rgba(54, 214, 255, 0.36);
 }
 
 .drive-card.is-disabled {
@@ -738,8 +736,8 @@ body {
   font-weight: 800;
   padding: 1px 7px;
   border-radius: 999px;
-  background: rgba(74, 222, 128, 0.2);
-  color: var(--mint);
+  background: rgba(56, 229, 157, 0.18);
+  color: var(--ok);
 }
 
 .drive-badge.bad {
@@ -748,8 +746,8 @@ body {
 }
 
 .drive-badge.existing {
-  background: rgba(134, 239, 172, 0.24);
-  color: #bbf7d0;
+  background: rgba(54, 214, 255, 0.2);
+  color: var(--cyan);
 }
 
 .drive-meta {
@@ -763,8 +761,8 @@ body {
   gap: 5px;
   padding: 8px 12px;
   border-radius: 10px;
-  background: rgba(4, 16, 10, 0.88);
-  border: 1px solid rgba(110, 231, 183, 0.24);
+  background: rgba(6, 11, 22, 0.85);
+  border: 1px solid rgba(114, 166, 255, 0.2);
 }
 
 .layout-line {
@@ -777,12 +775,12 @@ body {
 .layout-badge {
   font-size: 11px;
   font-weight: 700;
-  color: var(--mint);
+  color: var(--cyan);
   white-space: nowrap;
 }
 
 .layout-badge.port {
-  color: var(--green);
+  color: var(--pink);
 }
 
 .ltr-path {
@@ -791,7 +789,7 @@ body {
   text-align: left;
   font-family: "Cascadia Mono", Consolas, monospace;
   font-size: 11.5px;
-  color: #dcfce7;
+  color: #dce9ff;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -825,22 +823,22 @@ body {
 }
 
 .dl-metric.accent {
-  color: var(--mint);
+  color: var(--cyan);
 }
 
 .progress-track {
   height: 10px;
   width: 100%;
   border-radius: 999px;
-  background: rgba(4, 16, 10, 0.94);
-  border: 1px solid rgba(110, 231, 183, 0.26);
+  background: rgba(7, 13, 27, 0.94);
+  border: 1px solid rgba(114, 166, 255, 0.22);
   overflow: hidden;
 }
 
 .progress-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--emerald) 0%, var(--green) 55%, var(--mint) 100%);
+  background: linear-gradient(90deg, var(--blue) 0%, var(--cyan) 55%, var(--pink) 100%);
   transition: width 180ms ease;
 }
 
@@ -885,8 +883,8 @@ body {
   width: 9px;
   height: 9px;
   border-radius: 999px;
-  background: var(--green);
-  box-shadow: 0 0 8px var(--green);
+  background: var(--cyan);
+  box-shadow: 0 0 8px var(--cyan);
 }
 
 .summary-grid {
@@ -916,14 +914,14 @@ body {
   font-size: 12px;
   font-weight: 600;
   border: 1px solid var(--border);
-  background: rgba(7, 25, 16, 0.92);
-  color: #ecfdf5;
+  background: rgba(11, 19, 36, 0.9);
+  color: #e4edff;
   user-select: text;
 }
 
 .status-banner.ok {
-  border-color: rgba(74, 222, 128, 0.55);
-  color: #bbf7d0;
+  border-color: rgba(56, 229, 157, 0.45);
+  color: #a7f3d0;
 }
 
 .status-banner.err {
@@ -956,8 +954,8 @@ dialog.bridge-dialog {
   max-height: calc(100vh - 20px);
   padding: 0;
   border-radius: 16px;
-  border: 1px solid rgba(134, 239, 172, 0.48);
-  background: linear-gradient(180deg, rgba(7, 26, 16, 0.98) 0%, rgba(4, 16, 10, 0.99) 100%);
+  border: 1px solid rgba(114, 166, 255, 0.36);
+  background: linear-gradient(180deg, rgba(10, 18, 34, 0.98) 0%, rgba(5, 9, 20, 0.99) 100%);
   color: var(--fg);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
   overflow: hidden;
@@ -975,7 +973,7 @@ dialog.bridge-dialog:modal {
 dialog.bridge-dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
-  background: rgba(2, 10, 6, 0.8);
+  background: rgba(3, 6, 14, 0.8);
   backdrop-filter: blur(8px);
 }
 
@@ -1054,8 +1052,8 @@ dialog.bridge-dialog::backdrop {
 }
 
 .bridge-panel.safe {
-  border-color: rgba(74, 222, 128, 0.42);
-  background: rgba(10, 36, 22, 0.65);
+  border-color: rgba(56, 229, 157, 0.38);
+  background: rgba(11, 28, 38, 0.65);
 }
 
 .bridge-panel-title {
@@ -1070,7 +1068,7 @@ dialog.bridge-dialog::backdrop {
   flex-direction: column;
   gap: 5px;
   font-size: 11.6px;
-  color: #dcfce7;
+  color: #dce9ff;
 }
 
 .bridge-feature-list li {
@@ -1083,14 +1081,14 @@ dialog.bridge-dialog::backdrop {
   content: "✦";
   position: absolute;
   inset-inline-start: 0;
-  color: var(--mint);
+  color: var(--cyan);
   font-size: 10px;
   top: 1px;
 }
 
 .bridge-safe-copy {
   font-size: 11.6px;
-  color: #d1fae5;
+  color: #cfe0ff;
   line-height: 1.44;
 }
 
@@ -1101,8 +1099,8 @@ dialog.bridge-dialog::backdrop {
   gap: 6px;
   padding: 10px 12px;
   border-radius: 11px;
-  background: rgba(8, 30, 18, 0.9);
-  border: 1px solid rgba(74, 222, 128, 0.42);
+  background: rgba(11, 19, 36, 0.9);
+  border: 1px solid rgba(114, 166, 255, 0.32);
 }
 
 .bridge-rebar-box.is-blocked {
@@ -1120,7 +1118,7 @@ dialog.bridge-dialog::backdrop {
 
 .bridge-rebar-head strong {
   font-size: 12.2px;
-  color: #bbf7d0;
+  color: #a9c7ff;
 }
 
 .bridge-rebar-box.is-blocked .bridge-rebar-head strong {
@@ -1136,7 +1134,7 @@ dialog.bridge-dialog::backdrop {
 
 .bridge-rebar-body {
   font-size: 11.6px;
-  color: #d1fae5;
+  color: #dce9ff;
   line-height: 1.45;
 }
 
@@ -1161,8 +1159,8 @@ dialog.bridge-dialog::backdrop {
   gap: 6px;
   padding: 10px 12px;
   border-radius: 11px;
-  background: rgba(6, 22, 14, 0.92);
-  border: 1px solid rgba(74, 222, 128, 0.4);
+  background: rgba(8, 15, 29, 0.92);
+  border: 1px solid rgba(56, 229, 157, 0.38);
 }
 
 .bridge-space-card.is-low {
@@ -1180,7 +1178,7 @@ dialog.bridge-dialog::backdrop {
 
 .bridge-space-detail {
   font-size: 11.8px;
-  color: #bbf7d0;
+  color: #a7f3d0;
   font-weight: 600;
 }
 
@@ -1200,8 +1198,8 @@ dialog.bridge-dialog::backdrop {
   padding: 3px 8px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: rgba(11, 38, 24, 0.88);
-  color: #dcfce7;
+  background: rgba(16, 28, 52, 0.88);
+  color: #dce9ff;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1217,5 +1215,5 @@ dialog.bridge-dialog::backdrop {
   justify-content: space-between;
   gap: 10px;
   padding-top: 8px;
-  border-top: 1px solid rgba(110, 231, 183, 0.22);
+  border-top: 1px solid var(--border);
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.5.1
+
+- Restored the original Vice Dark-Navy / Pink / Cyan / Blue Setup UI theme while keeping only the green DukkanGames Setup app icons so customers can tell Setup apart from DukkanGames Port.
+- Fixed Agility SDK 620 PE data exports (`D3D12SDKVersion` and `D3D12SDKPath`) in the embedded `dukkan-gpu-probe` helper so Windows 10 and Windows 11 builds before 24H2 load the bundled `D3D12Core.dll` accurately.
+
 ## 2.5.0
 
 - Upgraded the Setup Wizard for **DukkanGames Port v1.0 Single-Package Dual-Engine** (Direct Native Engine + Classic Compatibility Engine): fresh installs now resolve and verify `v1.0.0-dukkangames.1` automatically with Ed25519 signature verification and materialize `DukkanGamesClassic.exe` cleanly.
