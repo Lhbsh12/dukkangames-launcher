@@ -3910,18 +3910,24 @@ mod tests {
             (s(&t_buf), s(&a_buf), s(&i_buf), idx)
         };
 
+        let norm_path = |p: &Path| -> String {
+            let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let s = resolved.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase()
+        };
+
         for gta_lnk in [&desk_gta, &sm_gta] {
             let (target, args, ico, idx) = read_lnk(gta_lnk);
-            assert_eq!(target.to_lowercase(), exe.to_string_lossy().to_lowercase());
+            assert_eq!(norm_path(Path::new(&target)), norm_path(&exe));
             assert_eq!(args, "--quick-play");
-            assert_eq!(ico.to_lowercase(), icon.to_string_lossy().to_lowercase());
+            assert_eq!(norm_path(Path::new(&ico)), norm_path(&icon));
             assert_eq!(idx, 0);
         }
         for port_lnk in [&desk_port, &sm_port] {
             let (target, args, ico, idx) = read_lnk(port_lnk);
-            assert_eq!(target.to_lowercase(), exe.to_string_lossy().to_lowercase());
+            assert_eq!(norm_path(Path::new(&target)), norm_path(&exe));
             assert_eq!(args, "");
-            assert_eq!(ico.to_lowercase(), exe.to_string_lossy().to_lowercase());
+            assert_eq!(norm_path(Path::new(&ico)), norm_path(&exe));
             assert_eq!(idx, 0);
         }
 
@@ -3931,14 +3937,14 @@ mod tests {
         create_windows_shortcuts_in_dirs(Some(&desk), Some(&progs), &exe, &icon).unwrap();
 
         let (t1, a1, i1, _) = read_lnk(&desk_gta);
-        assert_eq!(t1.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        assert_eq!(norm_path(Path::new(&t1)), norm_path(&exe));
         assert_eq!(a1, "--quick-play");
-        assert_eq!(i1.to_lowercase(), icon.to_string_lossy().to_lowercase());
+        assert_eq!(norm_path(Path::new(&i1)), norm_path(&icon));
 
         let (t2, a2, i2, _) = read_lnk(&desk_port);
-        assert_eq!(t2.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        assert_eq!(norm_path(Path::new(&t2)), norm_path(&exe));
         assert_eq!(a2, "");
-        assert_eq!(i2.to_lowercase(), exe.to_string_lossy().to_lowercase());
+        assert_eq!(norm_path(Path::new(&i2)), norm_path(&exe));
     }
 
     #[test]
